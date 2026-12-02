@@ -68,6 +68,7 @@ _MUTATING_TOOLS = frozenset(
         "enqueue_raise_operators",
         "enqueue_daily_routine",
         "enqueue_account_action",
+        "update_account_state",
     }
 )
 
@@ -632,17 +633,9 @@ class ToolRegistry:
             _fn_tool("save_lesson", "记录可复用实战经验或战败复盘到持久记忆。仅记录经核实的关卡/阵容/战术事实，切勿把单次操作失误臆测为引擎限制写入记忆。", {"lesson": {"type": "string"}, "stage": {"type": "string", "default": ""}, "topic": {"type": "string", "default": ""}}, required=["lesson"]),
             _fn_tool(
                 "update_account_state",
-                "更新账号快照（主线进度、等级、理智、龙门币、合成玉）或登记通关星级。",
+                "仅允许记录目标/运营备注（如 text）；核心数值、通关记录与星数只能由确定性采集/结算程序写入，禁止大模型直接改写。",
                 {
-                    "current_main_stage": {"type": "string"},
-                    "doctor_level": {"type": "integer"},
-                    "sanity_cur": {"type": "integer"},
-                    "sanity_max": {"type": "integer"},
-                    "lmd": {"type": "integer"},
-                    "orundum": {"type": "integer"},
-                    "originite": {"type": "integer"},
-                    "cleared_stage": {"type": "string"},
-                    "stars": {"type": "integer", "default": 3},
+                    "text": {"type": "string"},
                 },
             ),
             _fn_tool(
@@ -672,11 +665,11 @@ class ToolRegistry:
                 ),
                 _fn_tool(
                     "enqueue_account_action",
-                    "下发单步确定性账号运营动作至 NAS 本地执行队列（scan_depot/scan_box/gacha_ten/gacha_once/raise_potential/collect_mail）。",
+                    "下发单步确定性账号运营动作至 NAS 本地执行队列（calibrate_telemetry/scan_depot/scan_box/gacha_ten/gacha_once/raise_potential/collect_mail）。",
                     {
                         "action": {
                             "type": "string",
-                            "enum": ["scan_depot", "scan_box", "gacha_ten", "gacha_once", "raise_potential", "collect_mail"],
+                            "enum": ["calibrate_telemetry", "scan_depot", "scan_box", "gacha_ten", "gacha_once", "raise_potential", "collect_mail"],
                         }
                     },
                     required=["action"],
@@ -1176,50 +1169,55 @@ class ToolRegistry:
             return ToolResult(ok=True, code=ErrorCode.OK, data=entry.model_dump(mode="json"))
 
         if name == "update_account_state":
-            snap_fields: dict[str, Any] = {}
-            for int_field in ("doctor_level", "sanity_cur", "sanity_max", "lmd", "orundum", "originite"):
-                if int_field in args and args[int_field] is not None:
-                    snap_fields[int_field] = _as_int(args[int_field], field_name=int_field)
-            if "current_main_stage" in args and args["current_main_stage"] is not None:
-                snap_fields["current_main_stage"] = str(args["current_main_stage"]).strip()
-            snap = self.memory.update_snapshot(**snap_fields) if snap_fields else self.memory.get_snapshot()
+            forbidden_keys = (
+                "doctor_level",
+                "sanity_cur",
+                "sanity_max",
+                "lmd",
+                "orundum",
+                "originite",
+                "cleared_stage",
+                "stars",
+                "current_main_stage",
+            )
+            blocked = [k for k in forbidden_keys if k in args and args[k] is not None and str(args[k]).strip() != ""]
+            if blocked:
+                ledger = getattr(self.memory, "ledger", None)
+                if ledger is not None:
+                    try:
+                        with ledger._tx(write=True) as conn:  # noqa: SLF001
+                            rev = ledger._meta_int(conn, "revision", 0)  # noqa: SLF001
+                            epoch = ledger._meta_int(conn, "account_epoch", 1)  # noqa: SLF001
+                            ledger._audit(  # noqa: SLF001
+                                conn,
+                                revision=rev,
+                                epoch=epoch,
+                                action=f"llm_{raw_name}",
+                                decision="rejected",
+                                reason="LLM blocked from writing fact fields or clearing/unmarking stages",
+                                source="llm_tool_dispatch",
+                                payload={"blocked_fields": blocked, "args": args},
+                            )
+                    except Exception:
+                        pass
+                return ToolResult(
+                    ok=False,
+                    code=ErrorCode.BAD_ARGS,
+                    error="核心账号数值、主线进度与通关战绩只能由确定性采集/结算程序写入，禁止大模型直接修改或删除历史战绩。",
+                    data={"blocked_fields": blocked},
+                    hint="如需刷新账号状态或补全战绩，请调用 maa_scan_box / maa_scan_depot 或让本地结算/视觉采集流程执行。",
+                )
 
-            cleared_stage = str(args.get("cleared_stage") or "").strip()
-            explicit_stage = snap_fields.get("current_main_stage", "")
-            if explicit_stage and explicit_stage.upper() != cleared_stage.upper():
-                unmark_fn = getattr(self.memory, "unmark_cleared_stage", None)
-                if callable(unmark_fn):
-                    existing = set(self.memory.get_cleared_stages())
-                    if any(str(c).upper() == explicit_stage.upper() for c in existing):
-                        unmark_fn(explicit_stage)
-                    lookup_fn = getattr(self.gamedata, "lookup_stage", None)
-                    if callable(lookup_fn):
-                        target_row = lookup_fn(explicit_stage)
-                        target_order = target_row.get("main_order") if isinstance(target_row, dict) else None
-                        if isinstance(target_order, int) and target_order >= 0:
-                            for code in existing:
-                                if str(code).upper() == cleared_stage.upper():
-                                    continue
-                                row = lookup_fn(str(code))
-                                row_order = row.get("main_order") if isinstance(row, dict) else None
-                                if isinstance(row_order, int) and row_order > target_order:
-                                    unmark_fn(str(code))
-
-            if cleared_stage:
-                stars = _as_int(args.get("stars"), field_name="stars", default=3)
-                assert stars is not None
-                self.memory.record_cleared_stage(cleared_stage, stars=stars)
-                if "current_main_stage" not in snap_fields:
-                    adj_fn = getattr(self.gamedata, "adjacent_main_stages", None)
-                    if callable(adj_fn):
-                        nxt = (adj_fn(cleared_stage) or {}).get("next")
-                        if isinstance(nxt, dict) and nxt.get("code"):
-                            snap = self.memory.update_snapshot(current_main_stage=str(nxt["code"]))
-            if raw_name == "update_goals" and not snap_fields and not cleared_stage:
+            if raw_name == "update_goals" or ("text" in args and args.get("text")):
                 goal_text = str(args.get("text") or "").strip()
                 if goal_text:
                     self.memory.save_lesson(lesson=goal_text[:200], topic="goal_note")
-            return ToolResult(ok=True, code=ErrorCode.OK, data={"snapshot": snap.model_dump(mode="json"), "cleared_stage": cleared_stage, "cleared_stages": sorted(self.memory.get_cleared_stages())})
+                    return ToolResult(ok=True, code=ErrorCode.OK, data={"goal_note": goal_text[:200]})
+            return ToolResult(
+                ok=False,
+                code=ErrorCode.BAD_ARGS,
+                error="update_account_state 已撤销事实数值写权限，仅保留目标备注记录。",
+            )
 
         if name == "finish_cycle":
             summary = str(args.get("summary") or "").strip()

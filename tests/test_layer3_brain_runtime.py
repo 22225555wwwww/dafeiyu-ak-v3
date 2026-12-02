@@ -514,27 +514,28 @@ class TestToolRegistryAndSkills:
         op_lookup = registry.dispatch("game_lookup", {"kind": "operator", "query": "芬"})
         assert op_lookup.ok and op_lookup.data["operator"]["maa_role"] == "Pioneer"
         assert registry.dispatch("save_lesson", {"lesson": "先放先锋", "stage": "0-7", "topic": "开局"}).ok
-        assert registry.dispatch("update_account_state", {"current_main_stage": "0-8", "cleared_stage": "0-7", "stars": 3}).ok
-        assert mem.is_stage_3star_cleared("0-7") is True
+        # LLM is strictly blocked from writing scalar telemetry, stars, or rolling back/deleting stage clears!
+        blk_clear = registry.dispatch("update_account_state", {"current_main_stage": "0-8", "cleared_stage": "0-7", "stars": 3})
+        assert blk_clear.ok is False and blk_clear.code == ErrorCode.BAD_ARGS
+        assert mem.is_stage_3star_cleared("0-7") is False
 
-        # Rolling back current_main_stage unmarks mistakenly recorded current/later main stages, keeping earlier ones.
         mem.record_cleared_stage("0-11", stars=3)
         mem.record_cleared_stage("1-1", stars=3)
         mem.record_cleared_stage("1-2", stars=3)
         mem.record_cleared_stage("1-3", stars=3)
         rb_res = tile_registry.dispatch("update_account_state", {"current_main_stage": "1-2"})
-        assert rb_res.ok is True
+        assert rb_res.ok is False and rb_res.code == ErrorCode.BAD_ARGS
         assert mem.is_stage_3star_cleared("0-11") is True
         assert mem.is_stage_3star_cleared("1-1") is True
-        assert "1-2" not in mem.get_cleared_stages()
-        assert "1-3" not in mem.get_cleared_stages()
-        assert mem.get_snapshot().current_main_stage == "1-2"
+        assert "1-2" in mem.get_cleared_stages()
+        assert "1-3" in mem.get_cleared_stages()
 
         # Legacy aliases.
         assert registry.dispatch("look_som", {}).ok
         assert registry.dispatch("act_ui", {"steps": [{"type": "back"}]}).ok
         ui.ui_act.assert_called_with(actions=[{"type": "back"}], mode="full", draw_grid=True)
         assert registry.dispatch("update_goals", {"text": "推完第零章"}).ok
+        assert registry.dispatch("update_goals", {"lmd": 999999}).ok is False
 
         # Path traversal blocking on load_skill.
         for evil in ("../etc/passwd", "/etc/passwd", "..\\secret", "battle_strategy/../../x", ""):

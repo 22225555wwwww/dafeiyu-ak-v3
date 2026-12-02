@@ -638,7 +638,8 @@ def test_maa_toolkit_prts_search_bipartite_matching_and_anti_3star_replay_gate(t
     forced = toolkit.maa_copilot("prts://201", force_replay=True)
     assert forced.ok is True
     assert not guard.is_halted()
-    memory.record_cleared_stage.assert_called_once_with("0-7", stars=3)
+    # Without HUD settlement star evidence (hud_parser=None), maa_copilot never fabricates 3★.
+    memory.record_cleared_stage.assert_called_once_with("0-7", stars=0)
 
 
 # ============================================================================
@@ -2471,8 +2472,9 @@ def test_copilot_post_run_verification_and_nav_error_snapshot(tmp_path: Path) ->
     # DEFEAT recorded copilot failure for prts://48653.
     assert "48653" in toolkit._load_failed_copilots()
 
-    # 3. Genuine VICTORY records stars=3, advances current_main_stage to 1-3, clears copilot failure, and attaches image_b64.
+    # 3. Genuine VICTORY with verified settlement stars records 3★, advances current_main_stage to 1-3, clears copilot failure, and attaches image_b64.
     hud_parser.parse_hud.return_value = BattleHUDState(sub_state=BattleSubState.VICTORY)
+    hud_parser.detect_settlement_stars.return_value = 3
     win_res = toolkit.maa_copilot("prts://48653", auto_navigate=False)
     assert win_res.ok is True
     assert win_res.data["battle_outcome"] == "victory"
@@ -2702,6 +2704,7 @@ def test_batch2_maa_verification_nav_and_backend_fallback_guards(tmp_path: Path)
     ctrl.screencap_bgr.return_value = _frame((60, 60, 60))
     perc.observe.return_value = _make_obs([], ["开始行动"])
     hud_parser.parse_hud.return_value = BattleHUDState(sub_state=BattleSubState.VICTORY)
+    hud_parser.detect_settlement_stars.return_value = 3
     runner.run_cli.return_value = (0, 'copilot title: 防止作战失败低配\nAllTasksCompleted', "")
     res_title = toolkit.maa_copilot(str(job_13), auto_navigate=False)
     assert res_title.ok is True

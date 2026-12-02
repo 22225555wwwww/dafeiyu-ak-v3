@@ -329,7 +329,7 @@ class ContextManager:
                 "【操作铁律】",
                 "1. 坐标与编号：有 `[id]` 优先 `ui_act(actions=[{\"type\":\"click_mark\",\"mark_id\":id}])`；无编号按钮/地图微调使用 **1280×720 原生坐标** `tap`/`drag`/`back`，严禁乘任何缩放比例；返回核心页面优先 `maa_navigate`（1~3秒直达）。",
                 "2. 战中处理：遇剧情对话直接点右上角「跳过▶」`tap(1184, 53)`；遇教学聚光灯按绿色高亮或箭头完成引导；一旦进入 `sub_state=\"free_combat\"`，暂停态可直接 `battle_deploy`（近卫/重装/先锋放地面 `melee`，狙击/术师/医疗放高台 `ranged`），若场上有可激活装置（如震撼装置/侦测器/指挥终端），等敌人进范围且费用充足时调 `battle_skill(stage_code, tile=[col, row])` 启动；布阵完调 `battle_wait(until_end=true, auto_skill=true)` 一路盯到结算。严禁在自由战斗态用 `ui_act(tap)` 点手牌或 `ui_act(wait)` 干等！",
-                "3. 结算登记：只要在救援过程中看到胜利结算（如 `行动结束` / 3★ 过关，非战败），必须在点走结算画面前（或同时）调用 `update_account_state(cleared_stage=\"关卡代号\", stars=3)` 登记通关，防止系统回到战略层后重复再打同一关。",
+                "3. 结算处理：只要在救援过程中看到胜利结算（如 `行动结束` / 战果页），点掉结算画面回到选关/终端页即可，系统会自动由程序依据像素与战果校验并登记通关，严禁猜测或伪造星数。",
                 "4. 红线：绝不充值、买礼包、花至纯源石，遇登录/验证码/实名认证立刻停手汇报。`finish_cycle.summary` 用 1~3 句口语化中文（禁 Markdown/表格）。",
             ]
         )

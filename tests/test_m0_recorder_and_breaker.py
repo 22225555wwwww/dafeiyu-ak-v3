@@ -301,6 +301,7 @@ def test_stage_failure_circuit_breaker_trips_blocks_retries_and_resets_on_levelu
     ])
     assert toolkit.get_stage_failure_status("1-3")["tripped"] is False
     hud_parser.parse_hud.return_value = BattleHUDState(sub_state=BattleSubState.VICTORY)
+    hud_parser.detect_settlement_stars.return_value = 3
     win = toolkit.maa_copilot("prts://1003", auto_navigate=False)
     assert win.ok is True
     assert "1-3" in mem.get_3star_cleared_stages()

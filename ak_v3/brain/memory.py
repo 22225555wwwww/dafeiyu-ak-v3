@@ -35,6 +35,8 @@ from ak_v3.persistence import (
 )
 from ak_v3.timeutil import now_iso
 
+from .ledger import AccountLedgerService, LedgerSnapshot, _default_items
+
 _UNSAFE_SEGMENT_RE = re.compile(r"[^\w.\-\u4e00-\u9fff]+")
 
 _EXP_CARD_VALUES_BY_ID: dict[str, int] = {
@@ -49,7 +51,8 @@ _EXP_CARD_VALUES_BY_NAME: dict[str, int] = {
     "中级作战记录": 1000,
     "高级作战记录": 2000,
 }
-_SELECTOR_TICKET_RE = re.compile(r"(?:自选|干员聘用|特训邀请函)")
+_TRAINING_VOUCHER_RE = re.compile(r"(?:特训邀请函|特训装置|技巧集)")
+_SELECTOR_TICKET_RE = re.compile(r"(?:干员自选|干员聘用|干员兑换券|调用凭证|庆典干员凭证|资深干员.*凭证)")
 
 
 def _compute_depot_derived(items: list[DepotItem]) -> tuple[int, int, int, list[str]]:
@@ -57,19 +60,24 @@ def _compute_depot_derived(items: list[DepotItem]) -> tuple[int, int, int, list[
     permits_single = 0
     permits_ten = 0
     selectors: list[str] = []
+    official_items = _default_items()
     for item in items:
         if item.count <= 0:
             continue
         item_id = str(item.id or "").strip()
-        name = str(item.name or "").strip()
-        exp_unit = _EXP_CARD_VALUES_BY_ID.get(item_id) or _EXP_CARD_VALUES_BY_NAME.get(name) or 0
+        meta = official_items.get(item_id)
+        name = str((meta or {}).get("name") or item.name or "").strip()
+        exp_unit = int((meta or {}).get("exp_value") or _EXP_CARD_VALUES_BY_ID.get(item_id) or _EXP_CARD_VALUES_BY_NAME.get(name) or 0)
         if exp_unit > 0:
             total_exp += exp_unit * item.count
         if item_id == "7003" or name == "寻访凭证":
             permits_single += item.count
         elif item_id == "7004" or name == "十连寻访凭证":
             permits_ten += item.count
-        elif name and _SELECTOR_TICKET_RE.search(name):
+        elif meta is not None:
+            if meta.get("is_selector_ticket"):
+                selectors.append(f"{name}×{item.count}" if item.count > 1 else name)
+        elif name and _SELECTOR_TICKET_RE.search(name) and not _TRAINING_VOUCHER_RE.search(name):
             selectors.append(f"{name}×{item.count}" if item.count > 1 else name)
     return total_exp, permits_single, permits_ten, selectors
 
@@ -113,7 +121,14 @@ def _copilot_has_deploy_action(document: Any) -> bool:
 class CoalaMemory(MemoryStoreProtocol):
     """Durable file-backed CoALA memory for Dafeiyu Arknights v3."""
 
-    def __init__(self, base_dir: Path | str, *, migrate_from: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        base_dir: Path | str,
+        *,
+        migrate_from: Path | str | None = None,
+        gamedata: Any | None = None,
+        maa_item_index_path: Path | str | None = None,
+    ) -> None:
         self.base_dir = Path(base_dir).resolve()
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self.copilots_dir = self.base_dir / "copilots"
@@ -134,6 +149,16 @@ class CoalaMemory(MemoryStoreProtocol):
 
         if migrate_from is not None:
             self._migrate_from_v2(Path(migrate_from))
+
+        self.ledger = AccountLedgerService(
+            self.base_dir,
+            gamedata=gamedata,
+            maa_item_index_path=maa_item_index_path,
+        )
+
+    def read_ledger_snapshot(self, *, now_dt: datetime | None = None) -> LedgerSnapshot:
+        """Read a consistent single-revision ledger view."""
+        return self.ledger.read_snapshot(now_dt=now_dt)
 
     # ------------------------------------------------------------------
     # One-time safe migration from v2 memory directory
@@ -220,101 +245,58 @@ class CoalaMemory(MemoryStoreProtocol):
     # ------------------------------------------------------------------
 
     def get_snapshot(self) -> AccountSnapshot:
-        with self._lock:
-            raw = read_json_safe(self._account_path, default={})
-            if not isinstance(raw, dict):
-                return AccountSnapshot()
-            try:
-                return AccountSnapshot.model_validate(raw)
-            except Exception:
-                return AccountSnapshot()
+        return self.ledger.read_snapshot().to_account_snapshot()
 
     def update_snapshot(self, **fields: Any) -> AccountSnapshot:
-        with self._lock:
-            current = self.get_snapshot()
-            updates: dict[str, Any] = {}
-            for key, value in fields.items():
-                if key not in AccountSnapshot.model_fields or value is None:
-                    continue
-                if key == "current_main_stage":
-                    updates[key] = str(value).strip()
-                else:
-                    updates[key] = value
-            if not updates:
-                return current
-            updates.setdefault("updated_at", _utc_now_iso())
-            updated = current.model_copy(update=updates)
-            validated = AccountSnapshot.model_validate(updated.model_dump())
-            atomic_write_json(self._account_path, validated.model_dump(mode="json"))
-            return validated
+        valid_kwargs = {
+            k: v
+            for k, v in fields.items()
+            if k in AccountSnapshot.model_fields and k != "updated_at" and v is not None
+        }
+        if valid_kwargs:
+            self.ledger.commit_telemetry(
+                source="system_update_snapshot",
+                confidence=0.85,
+                **valid_kwargs,
+            )
+        return self.ledger.read_snapshot().to_account_snapshot()
 
     # ------------------------------------------------------------------
     # Cleared stages (stage_code -> max stars)
     # ------------------------------------------------------------------
 
-    def _read_cleared_map(self) -> dict[str, int]:
-        raw = read_json_safe(self._cleared_path, default={})
-        if not isinstance(raw, dict):
-            return {}
-        cleaned: dict[str, int] = {}
-        for key, value in raw.items():
-            norm = _normalize_stage_code(str(key))
-            if not norm:
-                continue
-            try:
-                stars = max(0, min(3, int(value)))
-            except (TypeError, ValueError):
-                continue
-            cleaned[norm] = max(cleaned.get(norm, 0), stars)
-        return cleaned
-
     def get_cleared_stages_map(self) -> dict[str, int]:
-        with self._lock:
-            return self._read_cleared_map()
+        return self.ledger.read_snapshot().cleared_stars_map()
 
     def get_cleared_stages(self) -> set[str]:
-        with self._lock:
-            return {code for code, stars in self._read_cleared_map().items() if stars >= 1}
+        return self.ledger.read_snapshot().cleared_stage_codes()
 
     def get_3star_cleared_stages(self) -> set[str]:
-        with self._lock:
-            return {code for code, stars in self._read_cleared_map().items() if stars >= 3}
+        return self.ledger.read_snapshot().verified_3star_codes()
 
-    def record_cleared_stage(self, stage_code: str, stars: int = 3) -> None:
+    def record_cleared_stage(self, stage_code: str, stars: int | None = 3) -> None:
         norm = _normalize_stage_code(stage_code)
         if not norm:
             return
-        clamped_stars = max(0, min(3, int(stars)))
-        with self._lock:
-            mapping = self._read_cleared_map()
-            prev = mapping.get(norm, 0)
-            new_val = max(prev, clamped_stars)
-            if mapping.get(norm) != new_val:
-                mapping[norm] = new_val
-                atomic_write_json(self._cleared_path, mapping)
+        stars_val = None if (stars is None or int(stars) <= 0) else max(1, min(3, int(stars)))
+        self.ledger.commit_stage_result(
+            stage_code=norm,
+            victory=True,
+            stars=stars_val,
+            used_support=False,
+            is_drill=False,
+            source="memory_record_cleared_stage",
+        )
 
     def unmark_cleared_stage(self, stage_code: str) -> bool:
         """Remove a mistakenly recorded cleared stage from persisted memory."""
-        norm = _normalize_stage_code(stage_code)
-        if not norm:
-            return False
-        with self._lock:
-            mapping = self._read_cleared_map()
-            removed = False
-            for key in list(mapping):
-                if key.upper() == norm.upper():
-                    mapping.pop(key, None)
-                    removed = True
-            if removed:
-                atomic_write_json(self._cleared_path, mapping)
-            return removed
+        return self.ledger.unmark_stage(stage_code, source="memory_unmark_cleared_stage")
 
     def is_stage_3star_cleared(self, stage_code: str) -> bool:
         norm = _normalize_stage_code(stage_code)
         if not norm:
             return False
-        with self._lock:
-            return self._read_cleared_map().get(norm, 0) >= 3
+        return norm in self.ledger.read_snapshot().verified_3star_codes()
 
     # ------------------------------------------------------------------
     # Operator Box
@@ -324,17 +306,17 @@ class CoalaMemory(MemoryStoreProtocol):
         if not isinstance(operators, list):
             raise ValueError("operators must be a list of dicts")
         cleaned = [dict(row) for row in operators if isinstance(row, dict)]
-        with self._lock:
-            atomic_write_json(self._box_path, cleaned)
+        if not cleaned:
+            return
+        self.ledger.commit_box_scan(
+            cleaned,
+            scan_status="complete",
+            source="memory_save_box",
+            enforce_monotonic=False,
+        )
 
     def get_box(self) -> list[dict[str, Any]]:
-        with self._lock:
-            raw = read_json_safe(self._box_path, default=[])
-            if isinstance(raw, dict) and isinstance(raw.get("operators"), list):
-                raw = raw["operators"]
-            if not isinstance(raw, list):
-                return []
-            return [row for row in raw if isinstance(row, dict)]
+        return [dict(row) for row in self.ledger.read_snapshot().roster]
 
     # ------------------------------------------------------------------
     # Lessons & Diary JSONL journals
@@ -517,101 +499,27 @@ class CoalaMemory(MemoryStoreProtocol):
         else:
             raise ValueError("depot payload must be DepotSnapshot, dict, or list")
 
-        items: list[DepotItem] = []
-        for row in raw_items or []:
-            if isinstance(row, DepotItem):
-                if row.count >= 0:
-                    items.append(row)
-                continue
-            if not isinstance(row, dict):
-                continue
-            try:
-                count = int(row.get("count", row.get("have", row.get("num", 0))))
-            except (TypeError, ValueError):
-                continue
-            if count < 0:
-                continue
-            item_id = str(row.get("id") or row.get("itemId") or "").strip()
-            name = str(row.get("name") or item_id).strip()
-            if item_id or name:
-                items.append(DepotItem(id=item_id, name=name, count=count))
-
-        total_exp, permits_single, permits_ten, selectors = _compute_depot_derived(items)
-        snap = DepotSnapshot(
-            items=items,
-            updated_at=explicit_updated_at or _utc_now_iso(),
-            total_exp=total_exp,
-            permits_single=permits_single,
-            permits_ten=permits_ten,
-            selector_tickets=selectors,
+        raw_list = [
+            it.model_dump() if isinstance(it, DepotItem) else dict(it)
+            for it in (raw_items or [])
+            if isinstance(it, (DepotItem, dict))
+        ]
+        res = self.ledger.commit_depot_scan(
+            raw_list,
+            scan_status="complete",
+            source="memory_save_depot",
+            updated_at=explicit_updated_at,
         )
-        with self._lock:
-            atomic_write_json(self._depot_path, snap.model_dump(mode="json"))
-        return snap
+        if res.get("ok") and isinstance(res.get("snapshot"), DepotSnapshot):
+            return res["snapshot"]
+        return self.ledger.build_depot_snapshot()
 
     def get_depot(self) -> DepotSnapshot:
-        with self._lock:
-            raw = read_json_safe(self._depot_path, default={})
-            if not isinstance(raw, dict):
-                return DepotSnapshot()
-            try:
-                snap = DepotSnapshot.model_validate(raw)
-            except Exception:
-                return DepotSnapshot()
-            if snap.items and snap.total_exp == 0 and snap.permits_single == 0 and snap.permits_ten == 0:
-                total_exp, permits_single, permits_ten, selectors = _compute_depot_derived(snap.items)
-                snap = snap.model_copy(
-                    update={
-                        "total_exp": total_exp,
-                        "permits_single": permits_single,
-                        "permits_ten": permits_ten,
-                        "selector_tickets": selectors,
-                    }
-                )
-            return snap
+        return self.ledger.build_depot_snapshot()
 
     def consume_depot_exp(self, used_exp: int) -> DepotSnapshot:
-        """Optimistically decrement cached EXP cards after local operator leveling."""
-        remaining = max(0, int(used_exp or 0))
-        with self._lock:
-            snap = self.get_depot()
-            if remaining <= 0 or not snap.items:
-                return snap
-            items = [it.model_copy() for it in snap.items]
-            # Spend largest/lowest-waste cards greedily from 2004 down to 2001.
-            for card_id, card_name, card_val in (
-                ("2004", "高级作战记录", 2000),
-                ("2003", "中级作战记录", 1000),
-                ("2002", "初级作战记录", 400),
-                ("2001", "基础作战记录", 200),
-            ):
-                if remaining <= 0:
-                    break
-                for it in items:
-                    if it.count <= 0:
-                        continue
-                    if it.id == card_id or it.name == card_name:
-                        can_use = min(it.count, remaining // card_val)
-                        if can_use > 0:
-                            it.count -= can_use
-                            remaining -= can_use * card_val
-            # If small remainder < 200, consume one smallest remaining card.
-            if remaining > 0:
-                for card_id, card_name in (
-                    ("2001", "基础作战记录"),
-                    ("2002", "初级作战记录"),
-                    ("2003", "中级作战记录"),
-                    ("2004", "高级作战记录"),
-                ):
-                    used_small = False
-                    for it in items:
-                        if it.count > 0 and (it.id == card_id or it.name == card_name):
-                            it.count -= 1
-                            used_small = True
-                            break
-                    if used_small:
-                        break
-            return self.save_depot({"items": [it.model_dump() for it in items], "updated_at": snap.updated_at})
+        """Optimistically decrement cached EXP cards (explicitly marked estimated)."""
+        return self.ledger.consume_depot_exp(used_exp, reason="local_levelup")
 
     def save_campaign_state(self, state: CampaignState | dict[str, Any]) -> CampaignState:
         if not isinstance(state, CampaignState):

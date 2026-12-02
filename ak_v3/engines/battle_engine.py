@@ -344,13 +344,42 @@ class TacticalBattleEngine:
         if self._victory_recorded or not stage_code:
             return
         self._victory_recorded = True
-        stars = (
-            2
-            if (self._initial_hp is not None and self._min_hp is not None and self._min_hp < self._initial_hp)
-            else 3
-        )
+
+        stars: int | None = None
+        if self._initial_hp is not None and self._min_hp is not None:
+            stars = 2 if self._min_hp < self._initial_hp else 3
+        else:
+            last_frame = self._last_frames_ring[-1] if self._last_frames_ring else None
+            detect_fn = getattr(self.hud_parser, "detect_settlement_stars", None)
+            if last_frame is not None and callable(detect_fn):
+                try:
+                    det = detect_fn(last_frame)
+                    if type(det) is int and 1 <= det <= 3:
+                        stars = det
+                except Exception:
+                    pass
+            if stars is None and hasattr(self.gamedata, "lookup_stage_routes"):
+                try:
+                    rdoc = self.gamedata.lookup_stage_routes(stage_code)
+                    if isinstance(rdoc, dict) and int(rdoc.get("max_life") or 0) == 1:
+                        stars = 3
+                except Exception:
+                    pass
+
         try:
-            self.memory.record_cleared_stage(stage_code, stars=stars)
+            ledger = getattr(self.memory, "ledger", None)
+            if ledger is not None:
+                ledger.commit_stage_result(
+                    stage_code=stage_code,
+                    victory=True,
+                    stars=stars,
+                    used_support=False,
+                    is_drill=False,
+                    source="battle_engine",
+                )
+                ledger.invalidate_fields(("sanity_cur", "lmd"), reason="battle_victory")
+            else:
+                self.memory.record_cleared_stage(stage_code, stars=stars if stars is not None else 0)
         except Exception:
             pass
         adj_fn = getattr(self.gamedata, "adjacent_main_stages", None)

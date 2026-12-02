@@ -88,22 +88,22 @@ def _extract_rescue_victory_info(
     data: Any,
     gamedata: Any | None = None,
     fallback_stage: str = "",
-) -> tuple[bool, str, int]:
-    """Detect whether UI/battle data depicts a victory settlement (never defeat) and resolve stage + stars."""
+) -> tuple[bool, str, int | None]:
+    """Detect whether UI/battle data depicts a victory settlement (never defeat) and resolve stage + verified stars."""
     if not isinstance(data, dict):
-        return False, "", 3
+        return False, "", None
     sub_state = str(data.get("sub_state") or "").strip().lower()
     battle_outcome = str(data.get("battle_outcome") or "").strip().lower()
     if sub_state == "defeat" or battle_outcome == "defeat":
-        return False, "", 3
+        return False, "", None
     scene = str(data.get("scene") or "").strip()
     if scene == "DEFEAT_REFUND":
-        return False, "", 3
+        return False, "", None
 
     ocr_lines = [str(line or "").strip() for line in (data.get("ocr_lines") or []) if str(line or "").strip()]
     ocr_blob = " ".join(ocr_lines)
     if any(tok in ocr_blob for tok in _DEFEAT_OCR_MARKERS):
-        return False, "", 3
+        return False, "", None
 
     is_victory = (
         scene in _VICTORY_RESULT_SCENES
@@ -112,7 +112,7 @@ def _extract_rescue_victory_info(
         or any(tok in ocr_blob for tok in _VICTORY_OCR_MARKERS)
     )
     if not is_victory:
-        return False, "", 3
+        return False, "", None
 
     resolved_stage = ""
     lookup_fn = getattr(gamedata, "lookup_stage", None)
@@ -135,8 +135,13 @@ def _extract_rescue_victory_info(
         if isinstance(row, dict) and row.get("code"):
             resolved_stage = str(row["code"])
 
-    stars = 3
-    if scene == "VICTORY_SUB3":
+    stars: int | None = None
+    explicit_stars = data.get("stars")
+    if isinstance(explicit_stars, int) and not isinstance(explicit_stars, bool) and 1 <= explicit_stars <= 3:
+        stars = explicit_stars
+    elif scene == "VICTORY_3STAR":
+        stars = 3
+    elif scene == "VICTORY_SUB3":
         stars = 2
     if resolved_stage and hasattr(gamedata, "lookup_stage_routes"):
         try:
@@ -558,7 +563,7 @@ class DafeiyuReActAgent:
             "4. 思考输出要求：每次调用工具时请在消息正文附带简短一句中文思路说明（例如当前在做什么、下一步为什么这么操作），避免沉默连点。\n\n"
             "【三层作业准则】\n"
             "0. 坐标与进度铁律：所有截图与 `ui_act` 的 `tap(x,y)`/`drag`/`swipe` 均直接使用 **1280×720 原生像素坐标**，严禁乘以 `1.333` 或任何缩放比例；"
-            "游戏界面是唯一真相，若终端/地图显示 `进度 X-Y` 或目标关卡未解锁且账号快照超前于实际画面，立刻调用 `update_account_state(current_main_stage=\"X-Y\")` 回正进度并推进 `X-Y`，仅在亲眼确认战斗胜利后才登记 `cleared_stage`。\n"
+            "核心数值与通关战绩由系统程序自动校验登记，严禁猜测手改数值或虚报 3★。\n"
             "1. 确定性导航与界面操作：回首页/进终端/直达上次作战(`last_battle`)/找章节或具体主线活动关卡节点优先调用 `maa_navigate`（如进教学关先 `maa_navigate(target=\"stage\", stage=\"TR-7\")`）；"
             "处理返回的带编号界面时，有 `[id]` 优先 `ui_act(actions=[{\"type\":\"click_mark\",\"mark_id\":id}])`，仅无编号控件或地图微调时用 `draw_grid=True` 坐标 `tap`/`drag`/`back`/`wait`。\n"
             "2. MAA 抄作业优先并自带寻路与战内跳过剧情：【DeepSeek 只负责战术决策，实际拖拽/等费/释放技能全交 MAA 执行！】\n"
@@ -591,10 +596,22 @@ class DafeiyuReActAgent:
         mission_report: dict[str, Any] | None = None,
         queue_status: dict[str, Any] | None = None,
     ) -> str:
-        snap = self.memory.get_snapshot()
-        box = self.memory.get_box()
-        cleared_stages = self.memory.get_cleared_stages()
-        cleared_3star = self._get_3star_stages()
+        read_ledger_fn = getattr(self.memory, "read_ledger_snapshot", None)
+        ledger_snap = read_ledger_fn() if callable(read_ledger_fn) else None
+        if ledger_snap is not None:
+            snap = ledger_snap.to_account_snapshot()
+            box = [dict(r) for r in ledger_snap.roster]
+            cleared_stages = ledger_snap.cleared_stage_codes()
+            cleared_3star = ledger_snap.verified_3star_codes()
+            quarantined_fields = set(ledger_snap.quarantined_fields)
+            server = ledger_snap.server
+        else:
+            snap = self.memory.get_snapshot()
+            box = self.memory.get_box()
+            cleared_stages = self.memory.get_cleared_stages()
+            cleared_3star = self._get_3star_stages()
+            quarantined_fields = set()
+            server = "CN_Official"
 
         depot = None
         get_depot = getattr(self.memory, "get_depot", None)
@@ -645,6 +662,16 @@ class DafeiyuReActAgent:
             except Exception:
                 stage_failures = None
 
+        all_resources_open = False
+        act_fn = getattr(getattr(self.tools, "maa_toolkit", None), "maa_activity", None)
+        if callable(act_fn):
+            try:
+                act_res = act_fn()
+                if getattr(act_res, "ok", False) and isinstance(getattr(act_res, "data", None), dict):
+                    all_resources_open = bool(act_res.data.get("all_resources_open"))
+            except Exception:
+                all_resources_open = False
+
         strategist_brief: dict[str, Any] | None = None
         if self.strategist is not None:
             try:
@@ -660,6 +687,9 @@ class DafeiyuReActAgent:
                     stage_failures=stage_failures,
                     allow_orundum_gacha=guard_allow_gacha,
                     persist_campaign_state=True,
+                    quarantined_fields=quarantined_fields,
+                    all_resources_open=all_resources_open,
+                    server=server,
                 )
                 strategist_brief = plan.to_compact_brief()
             except Exception:
@@ -1090,7 +1120,7 @@ class DafeiyuReActAgent:
 
         saw_victory_result = False
         victory_stage_code = ""
-        victory_stars = 3
+        victory_stars: int | None = None
         recorded_clear_in_cycle = False
         rescue_fallback_stage = ""
         if mode == "rescue":
@@ -1120,7 +1150,8 @@ class DafeiyuReActAgent:
             if is_vic:
                 if stg_code:
                     victory_stage_code = stg_code
-                victory_stars = stg_stars if not saw_victory_result else max(victory_stars, stg_stars)
+                if stg_stars is not None:
+                    victory_stars = stg_stars if victory_stars is None else max(victory_stars, stg_stars)
                 saw_victory_result = True
 
         def _track_reflex_report(rep: Any) -> None:
@@ -1142,7 +1173,22 @@ class DafeiyuReActAgent:
             nonlocal recorded_clear_in_cycle
             if mode != "rescue" or not saw_victory_result or recorded_clear_in_cycle or not victory_stage_code:
                 return base_summary
-            self.memory.record_cleared_stage(victory_stage_code, stars=victory_stars)
+            ledger = getattr(self.memory, "ledger", None)
+            if ledger is not None:
+                ledger.commit_stage_result(
+                    stage_code=victory_stage_code,
+                    victory=True,
+                    stars=victory_stars,
+                    used_support=False,
+                    is_drill=False,
+                    source="rescue_settlement",
+                )
+                ledger.invalidate_fields(("sanity_cur", "lmd"), reason="rescue_victory")
+            else:
+                self.memory.record_cleared_stage(
+                    victory_stage_code,
+                    stars=victory_stars if victory_stars is not None else 0,
+                )
             recorded_clear_in_cycle = True
             adj_fn = getattr(self.gamedata, "adjacent_main_stages", None)
             if callable(adj_fn):
@@ -1152,7 +1198,8 @@ class DafeiyuReActAgent:
                         self.memory.update_snapshot(current_main_stage=str(nxt["code"]))
                 except Exception:
                     pass
-            return f"{base_summary}（已自动补记 {victory_stage_code} {victory_stars}★ 通关）"
+            star_txt = f"{victory_stars}★" if victory_stars is not None else "星数待核"
+            return f"{base_summary}（已自动补记 {victory_stage_code} {star_txt} 通关）"
 
         self._emit(
             emit_event,

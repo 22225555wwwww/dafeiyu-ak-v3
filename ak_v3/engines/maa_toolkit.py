@@ -454,8 +454,11 @@ def _normalize_depot_items(container: Any) -> list[dict[str, Any]]:
         for row in container:
             if not isinstance(row, dict):
                 continue
+            raw_count = row.get("have", row.get("count", row.get("num")))
+            if raw_count is None or isinstance(raw_count, bool):
+                continue
             try:
-                count = int(row.get("have", row.get("count", row.get("num", 0))))
+                count = int(raw_count)
             except (TypeError, ValueError):
                 continue
             if count < 0:
@@ -469,8 +472,11 @@ def _normalize_depot_items(container: Any) -> list[dict[str, Any]]:
             if isinstance(val, (int, float)) and not isinstance(val, bool) and int(val) >= 0:
                 items.append({"id": str(key), "name": str(key), "count": int(val)})
             elif isinstance(val, dict):
+                raw_count = val.get("have", val.get("count", val.get("num")))
+                if raw_count is None or isinstance(raw_count, bool):
+                    continue
                 try:
-                    count = int(val.get("have", val.get("count", 0)))
+                    count = int(raw_count)
                 except (TypeError, ValueError):
                     continue
                 if count >= 0:
@@ -507,6 +513,7 @@ def _extract_depot_info(output: str) -> dict[str, Any] | None:
         candidates[-1],
     )
     details = chosen["details"] if isinstance(chosen.get("details"), dict) else chosen
+    done_flag = bool(details.get("done") is True) if isinstance(chosen.get("details"), dict) else bool(details.get("done", True))
     parsed_items: list[dict[str, Any]] = []
 
     arkplanner = details.get("arkplanner")
@@ -536,12 +543,142 @@ def _extract_depot_info(output: str) -> dict[str, Any] | None:
     if not parsed_items and "items" in chosen:
         parsed_items = _normalize_depot_items(chosen["items"])
 
+    if done_flag and parsed_items:
+        scan_status = "complete"
+    elif parsed_items:
+        scan_status = "partial"
+    else:
+        scan_status = "failed"
+
     return {
-        "done": bool(details.get("done", True)),
+        "done": done_flag,
+        "scan_status": scan_status,
         "item_count": len(parsed_items),
         "total_quantity": sum(row["count"] for row in parsed_items),
         "items": parsed_items,
         "raw": chosen,
+    }
+
+
+def _is_activity_window_active(
+    start_s: Any,
+    expire_s: Any,
+    tz_hours: Any = 8,
+    *,
+    now_utc: datetime | None = None,
+) -> bool:
+    """Strictly validate MAA activity timestamps (fail-closed on missing or malformed dates)."""
+    if not start_s or not expire_s:
+        return False
+    try:
+        tz = timezone(timedelta(hours=int(tz_hours))) if tz_hours is not None else timezone(timedelta(hours=8))
+        dt_start = datetime.strptime(str(start_s).strip(), "%Y/%m/%d %H:%M:%S").replace(tzinfo=tz)
+        dt_end = datetime.strptime(str(expire_s).strip(), "%Y/%m/%d %H:%M:%S").replace(tzinfo=tz)
+        cur = now_utc or datetime.now(timezone.utc)
+        return dt_start <= cur <= dt_end
+    except (TypeError, ValueError):
+        return False
+
+
+def parse_stage_activity_v2(
+    raw: Any,
+    *,
+    server: str = "Official",
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Parse MAA StageActivityV2.json supporting single-layer & nested ``resourceCollection``."""
+    cur_utc = now_utc or datetime.now(timezone.utc)
+    if not isinstance(raw, dict):
+        return {"active_side_stories": [], "active_minigames": [], "active_resources": [], "all_resources_open": False}
+
+    official = raw.get(server) if isinstance(raw.get(server), dict) else (raw.get("Official") if isinstance(raw.get("Official"), dict) else {})
+    side_stories: list[dict[str, Any]] = []
+    raw_ss = official.get("sideStoryStage")
+    if isinstance(raw_ss, dict):
+        for key, entry in raw_ss.items():
+            if not isinstance(entry, dict):
+                continue
+            act_info = entry.get("Activity") if isinstance(entry.get("Activity"), dict) else {}
+            if not _is_activity_window_active(
+                act_info.get("UtcStartTime"), act_info.get("UtcExpireTime"), act_info.get("TimeZone", 8), now_utc=cur_utc
+            ):
+                continue
+            stages = [
+                {"display": s.get("Display"), "value": s.get("Value"), "drop": s.get("Drop")}
+                for s in (entry.get("Stages") or ())
+                if isinstance(s, dict)
+            ]
+            side_stories.append(
+                {
+                    "key": str(key),
+                    "title": str(act_info.get("Tip") or act_info.get("StageName") or key),
+                    "expire_at": str(act_info.get("UtcExpireTime") or ""),
+                    "stages": stages,
+                }
+            )
+
+    minigames: list[dict[str, Any]] = []
+    raw_mg = official.get("miniGame")
+    if isinstance(raw_mg, list):
+        for entry in raw_mg:
+            if not isinstance(entry, dict):
+                continue
+            if not _is_activity_window_active(
+                entry.get("UtcStartTime"), entry.get("UtcExpireTime"), entry.get("TimeZone", 8), now_utc=cur_utc
+            ):
+                continue
+            minigames.append(
+                {
+                    "activity": str(entry.get("Activity") or ""),
+                    "display": str(entry.get("Display") or ""),
+                    "task_name": str(entry.get("Value") or ""),
+                    "expire_at": str(entry.get("UtcExpireTime") or ""),
+                }
+            )
+
+    resources: list[dict[str, Any]] = []
+    raw_rc = official.get("resourceCollection")
+    if isinstance(raw_rc, dict):
+        # Single-layer official MAA format: {"Tip", "UtcStartTime", "UtcExpireTime", "TimeZone", "IsResourceCollection"}
+        if any(k in raw_rc for k in ("UtcStartTime", "UtcExpireTime", "IsResourceCollection")):
+            rc_enabled = raw_rc.get("IsResourceCollection", True)
+            if bool(rc_enabled) and _is_activity_window_active(
+                raw_rc.get("UtcStartTime"), raw_rc.get("UtcExpireTime"), raw_rc.get("TimeZone", 8), now_utc=cur_utc
+            ):
+                resources.append(
+                    {
+                        "key": "resourceCollection",
+                        "activity": str(raw_rc.get("Tip") or "资源收集关卡全开"),
+                        "expire_at": str(raw_rc.get("UtcExpireTime") or ""),
+                        "stages": [
+                            s.get("Value") if isinstance(s, dict) else str(s)
+                            for s in (raw_rc.get("Stages") or ())
+                        ],
+                    }
+                )
+        else:
+            for key, entry in raw_rc.items():
+                if not isinstance(entry, dict):
+                    continue
+                act_info = entry.get("Activity") if isinstance(entry.get("Activity"), dict) else entry
+                if not _is_activity_window_active(
+                    act_info.get("UtcStartTime"), act_info.get("UtcExpireTime"), act_info.get("TimeZone", 8), now_utc=cur_utc
+                ):
+                    continue
+                resources.append(
+                    {
+                        "key": str(key),
+                        "activity": str(act_info.get("Tip") or key),
+                        "expire_at": str(act_info.get("UtcExpireTime") or ""),
+                        "stages": [s.get("Value") for s in (entry.get("Stages") or ()) if isinstance(s, dict)],
+                    }
+                )
+
+    return {
+        "active_side_stories": side_stories,
+        "active_minigames": minigames,
+        "active_resources": resources,
+        "all_resources_open": bool(resources),
     }
 
 
@@ -1394,35 +1531,76 @@ class MaaToolkit:
             return _err(ErrorCode.MAA_FAILED, str(exc), t0)
 
     def maa_scan_box(self) -> ToolResult:
-        """Run MAA ``OperBox`` scan and persist owned operators via ``memory.save_box``."""
+        """Run MAA ``OperBox`` scan and persist owned operators via ledger / memory gate."""
         t0 = time.perf_counter()
 
         def _op() -> ToolResult:
+            ledger = getattr(self.memory, "ledger", None)
+            epoch, op_seq = ledger.begin_device_op() if ledger is not None else (None, None)
             output, err = self._run_task_toml(_task_toml("OperBox", {"enable": True}), timeout_s=300, t0=t0, verbose=True)
             if err is not None or output is None:
                 return err  # type: ignore[return-value]
             opers = _extract_own_opers(output)
-            if opers is None:
+            if opers is None or len(opers) == 0:
                 return _err(ErrorCode.MAA_FAILED, "MAA 日志缺少有效的 own_opers 阵容", t0)
-            self.memory.save_box(opers)
+            if ledger is not None:
+                commit_res = ledger.commit_box_scan(
+                    opers,
+                    scan_status="complete",
+                    source="maa_scan_box",
+                    account_epoch=epoch,
+                    device_op_seq=op_seq,
+                    enforce_monotonic=True,
+                )
+                if not commit_res.get("ok"):
+                    return _err(ErrorCode.VERIFICATION_FAILED, str(commit_res.get("error") or "OperBox 校验失败"), t0)
+            else:
+                self.memory.save_box(opers)
             return ToolResult(ok=True, code=ErrorCode.OK, data={"count": len(opers), "operators": opers}, latency_ms=_elapsed_ms(t0))
 
         return self._device_operation("maa_scan_box", t0, _op)
 
     def maa_scan_depot(self) -> ToolResult:
-        """Run MAA ``Depot`` scan and return normalized warehouse item summary."""
+        """Run MAA ``Depot`` scan and validate complete payload before committing."""
         t0 = time.perf_counter()
 
         def _op() -> ToolResult:
+            ledger = getattr(self.memory, "ledger", None)
+            epoch, op_seq = ledger.begin_device_op() if ledger is not None else (None, None)
             output, err = self._run_task_toml(_task_toml("Depot", {"enable": True}), timeout_s=300, t0=t0, verbose=True)
             if err is not None or output is None:
                 return err  # type: ignore[return-value]
             depot = _extract_depot_info(output)
             if depot is None:
                 return _err(ErrorCode.MAA_FAILED, "MAA 日志缺少有效的 DepotInfo 仓库数据", t0)
-            save_depot = getattr(self.memory, "save_depot", None)
-            if callable(save_depot):
-                try:
+            if depot.get("scan_status") != "complete" or not depot.get("done") or not depot.get("items"):
+                return _err(
+                    ErrorCode.VERIFICATION_FAILED,
+                    f"DepotInfo 扫描未完成或无有效物品（done={depot.get('done')}, status={depot.get('scan_status')}）",
+                    t0,
+                    data={"done": depot.get("done"), "scan_status": depot.get("scan_status")},
+                )
+            if ledger is not None:
+                commit_res = ledger.commit_depot_scan(
+                    depot["items"],
+                    scan_status="complete",
+                    source="maa_scan_depot",
+                    account_epoch=epoch,
+                    device_op_seq=op_seq,
+                )
+                if not commit_res.get("ok"):
+                    return _err(ErrorCode.VERIFICATION_FAILED, str(commit_res.get("error") or "仓库账本落盘校验失败"), t0)
+                saved = commit_res.get("snapshot")
+                if hasattr(saved, "model_dump"):
+                    depot["summary"] = {
+                        "total_exp": int(saved.total_exp),
+                        "permits_single": int(saved.permits_single),
+                        "permits_ten": int(saved.permits_ten),
+                        "selector_tickets": list(saved.selector_tickets),
+                    }
+            else:
+                save_depot = getattr(self.memory, "save_depot", None)
+                if callable(save_depot):
                     saved = save_depot(depot)
                     if hasattr(saved, "model_dump"):
                         depot["summary"] = {
@@ -1431,8 +1609,6 @@ class MaaToolkit:
                             "permits_ten": int(saved.permits_ten),
                             "selector_tickets": list(saved.selector_tickets),
                         }
-                except Exception:
-                    pass
             return ToolResult(ok=True, code=ErrorCode.OK, data=depot, latency_ms=_elapsed_ms(t0))
 
         return self._device_operation("maa_scan_depot", t0, _op)
@@ -2085,34 +2261,14 @@ class MaaToolkit:
             if not cand.is_file():
                 continue
             raw = read_json_safe(cand, default=None)
-            if not isinstance(raw, dict):
-                continue
-            official = raw.get("Official") if isinstance(raw.get("Official"), dict) else {}
-            raw_rc = official.get("resourceCollection")
-            if not isinstance(raw_rc, dict):
-                continue
-            for entry in raw_rc.values():
-                if not isinstance(entry, dict):
-                    continue
-                act = entry.get("Activity") if isinstance(entry.get("Activity"), dict) else {}
-                start_s, expire_s = act.get("UtcStartTime"), act.get("UtcExpireTime")
-                if start_s and expire_s:
-                    try:
-                        tz = timezone(timedelta(hours=int(act.get("TimeZone", 8))))
-                        dt_start = datetime.strptime(str(start_s).strip(), "%Y/%m/%d %H:%M:%S").replace(tzinfo=tz)
-                        dt_end = datetime.strptime(str(expire_s).strip(), "%Y/%m/%d %H:%M:%S").replace(tzinfo=tz)
-                        if not (dt_start <= now_utc <= dt_end):
-                            continue
-                    except (TypeError, ValueError):
-                        pass
-                stages = entry.get("Stages") or ()
+            parsed_act = parse_stage_activity_v2(raw, now_utc=now_utc)
+            for entry in parsed_act["active_resources"]:
+                stages = entry.get("stages") or ()
                 if not stages:
                     return None
-                for st in stages:
-                    if not isinstance(st, dict):
-                        continue
-                    val = str(st.get("Value") or "").strip().upper()
-                    if val == code_upper or val.startswith(f"{family}-") or val == f"STAGE{family}":
+                for val in stages:
+                    v_up = str(val or "").strip().upper()
+                    if v_up == code_upper or v_up.startswith(f"{family}-") or v_up == f"STAGE{family}":
                         return None
 
         return _err(
@@ -2599,8 +2755,9 @@ class MaaToolkit:
         drones: str = "_NotUse",
         expiring_medicine: int = 0,
         medicine: int = 0,
+        fight_times: int | None = None,
     ) -> ToolResult:
-        """Run validated MAA daily modules with ``stone = 0`` hard-locked."""
+        """Run validated MAA daily modules with ``stone = 0`` and optional explicit ``times`` cap."""
         t0 = time.perf_counter()
         if not isinstance(modules, list) or not modules:
             return _err(ErrorCode.BAD_ARGS, "请提供有效的日常模块", t0)
@@ -2652,6 +2809,16 @@ class MaaToolkit:
             )
         )
         fight_task_stage = "" if explicit_nav_for_fight else stage
+        fight_params: dict[str, Any] = {
+            "stage": fight_task_stage,
+            "medicine": medicine,
+            "stone": 0,
+        }
+        if expiring_medicine > 0:
+            fight_params["expiring_medicine"] = expiring_medicine
+        if fight_times is not None and int(fight_times) > 0:
+            fight_params["times"] = int(fight_times)
+
         specific: dict[str, dict[str, Any]] = {
             "startup": {"client_type": "Official", "start_game_enabled": True},
             "closedown": {"client_type": "Official"},
@@ -2674,8 +2841,8 @@ class MaaToolkit:
                 "force_shopping_if_credit_full": True,
                 "credit_fight": False,
             },
-            "fight": {"stage": fight_task_stage, "medicine": medicine, "expiring_medicine": expiring_medicine, "stone": 0},
-            "annihilation": {"stage": "Annihilation", "medicine": 0, "expiring_medicine": 0, "stone": 0},
+            "fight": fight_params,
+            "annihilation": {"stage": "Annihilation", "medicine": 0, "stone": 0},
             "award": {
                 "award": True,
                 "mail": True,
@@ -2692,9 +2859,12 @@ class MaaToolkit:
                 _, err = self._run_task_toml(toml, timeout_s=2700, t0=t0)
                 if err is not None:
                     return err
+                ledger = getattr(self.memory, "ledger", None)
+                if ledger is not None and ({"fight", "award", "mall", "annihilation"} & set(dedup)):
+                    ledger.invalidate_fields(("sanity_cur", "lmd", "orundum"), reason="maa_daily")
                 return ToolResult(
                     ok=True, code=ErrorCode.OK,
-                    data={"modules": dedup, "fight_stage": stage, "drones": drones, "stone": 0},
+                    data={"modules": dedup, "fight_stage": stage, "fight_times": fight_times, "drones": drones, "stone": 0},
                     latency_ms=_elapsed_ms(t0),
                 )
 
@@ -2728,9 +2898,12 @@ class MaaToolkit:
                 _, err = self._run_task_toml(after_toml, timeout_s=2700, t0=t0)
                 if err is not None:
                     return err
+            ledger = getattr(self.memory, "ledger", None)
+            if ledger is not None:
+                ledger.invalidate_fields(("sanity_cur", "lmd", "orundum"), reason="maa_daily")
             return ToolResult(
                 ok=True, code=ErrorCode.OK,
-                data={"modules": dedup, "fight_stage": stage, "drones": drones, "stone": 0},
+                data={"modules": dedup, "fight_stage": stage, "fight_times": fight_times, "drones": drones, "stone": 0},
                 latency_ms=_elapsed_ms(t0),
             )
 
@@ -3204,7 +3377,7 @@ class MaaToolkit:
                         image_b64=post_img_b64,
                     )
 
-            stars = 3
+            stars: int | None = None
             route_doc = None
             if final_code and hasattr(self.gamedata, "lookup_stage_routes"):
                 try:
@@ -3212,7 +3385,8 @@ class MaaToolkit:
                 except Exception:
                     route_doc = None
             max_life = int(route_doc.get("max_life") or 0) if isinstance(route_doc, dict) else 0
-            if max_life == 1 and int(support_usage or 0) == 0:
+            used_support = bool(int(support_usage or 0) > 0)
+            if max_life == 1 and not used_support:
                 stars = 3
             elif post_frame is not None and self._hud_parser is not None:
                 detect_stars_fn = getattr(self._hud_parser, "detect_settlement_stars", None)
@@ -3242,7 +3416,20 @@ class MaaToolkit:
                 self._clear_copilot_failure(pid)
             if final_code:
                 self._clear_stage_failure(final_code)
-                self.memory.record_cleared_stage(final_code, stars=stars)
+                ledger = getattr(self.memory, "ledger", None)
+                if ledger is not None:
+                    ledger.commit_stage_result(
+                        stage_code=final_code,
+                        victory=True,
+                        stars=stars,
+                        used_support=used_support,
+                        is_drill=False,
+                        run_id=str(final_meta.get("pid") or pid or ""),
+                        source="maa_copilot",
+                    )
+                    ledger.invalidate_fields(("sanity_cur", "lmd"), reason="maa_copilot_victory")
+                else:
+                    self.memory.record_cleared_stage(final_code, stars=stars if stars is not None else 0)
                 adj_fn = getattr(self.gamedata, "adjacent_main_stages", None)
                 if callable(adj_fn):
                     nxt = (adj_fn(final_code) or {}).get("next")
@@ -3262,6 +3449,7 @@ class MaaToolkit:
                     "auto_navigate": use_auto_nav,
                     "battle_outcome": post_hud.sub_state.value if post_hud is not None else "unknown",
                     "stars": stars,
+                    "used_support": used_support,
                     "cleared_recorded": bool(final_code),
                     "auto_skipped_cutscenes": watcher_stats["skips"],
                     "battle_progress": battle_progress,
@@ -3850,85 +4038,20 @@ class MaaToolkit:
                     "active_side_stories": [],
                     "active_minigames": [],
                     "active_resources": [],
+                    "all_resources_open": False,
                     "navigable_event_stage_count": len(event_stage_map),
                 },
                 hint="暂未找到 StageActivityV2.json 活动缓存，仅返回本地可导航活动关数量。",
                 latency_ms=_elapsed_ms(t0),
             )
 
-        official = raw.get("Official") if isinstance(raw.get("Official"), dict) else {}
-        now_utc = datetime.now(timezone.utc)
-
-        def _is_active(start_s: Any, expire_s: Any, tz_hours: Any = 8) -> bool:
-            if not start_s or not expire_s:
-                return True
-            try:
-                tz = timezone(timedelta(hours=int(tz_hours))) if tz_hours is not None else timezone(timedelta(hours=8))
-                dt_start = datetime.strptime(str(start_s).strip(), "%Y/%m/%d %H:%M:%S").replace(tzinfo=tz)
-                dt_end = datetime.strptime(str(expire_s).strip(), "%Y/%m/%d %H:%M:%S").replace(tzinfo=tz)
-                return dt_start <= now_utc <= dt_end
-            except (TypeError, ValueError):
-                return True
-
-        side_stories: list[dict[str, Any]] = []
-        raw_ss = official.get("sideStoryStage")
-        if isinstance(raw_ss, dict):
-            for key, entry in raw_ss.items():
-                if not isinstance(entry, dict):
-                    continue
-                act_info = entry.get("Activity") if isinstance(entry.get("Activity"), dict) else {}
-                if not _is_active(act_info.get("UtcStartTime"), act_info.get("UtcExpireTime"), act_info.get("TimeZone", 8)):
-                    continue
-                stages = [
-                    {"display": s.get("Display"), "value": s.get("Value"), "drop": s.get("Drop")}
-                    for s in (entry.get("Stages") or ())
-                    if isinstance(s, dict)
-                ]
-                side_stories.append({
-                    "key": str(key),
-                    "title": str(act_info.get("Tip") or act_info.get("StageName") or key),
-                    "expire_at": str(act_info.get("UtcExpireTime") or ""),
-                    "stages": stages,
-                })
-
-        minigames: list[dict[str, Any]] = []
-        raw_mg = official.get("miniGame")
-        if isinstance(raw_mg, list):
-            for entry in raw_mg:
-                if not isinstance(entry, dict):
-                    continue
-                if not _is_active(entry.get("UtcStartTime"), entry.get("UtcExpireTime"), entry.get("TimeZone", 8)):
-                    continue
-                minigames.append({
-                    "activity": str(entry.get("Activity") or ""),
-                    "display": str(entry.get("Display") or ""),
-                    "task_name": str(entry.get("Value") or ""),
-                    "expire_at": str(entry.get("UtcExpireTime") or ""),
-                })
-
-        resources: list[dict[str, Any]] = []
-        raw_rc = official.get("resourceCollection")
-        if isinstance(raw_rc, dict):
-            for key, entry in raw_rc.items():
-                if not isinstance(entry, dict):
-                    continue
-                act_info = entry.get("Activity") if isinstance(entry.get("Activity"), dict) else {}
-                if not _is_active(act_info.get("UtcStartTime"), act_info.get("UtcExpireTime"), act_info.get("TimeZone", 8)):
-                    continue
-                resources.append({
-                    "key": str(key),
-                    "activity": str(act_info.get("Tip") or key),
-                    "stages": [s.get("Value") for s in (entry.get("Stages") or ()) if isinstance(s, dict)],
-                })
-
+        parsed = parse_stage_activity_v2(raw)
         return ToolResult(
             ok=True,
             code=ErrorCode.OK,
             data={
                 "source": source_path,
-                "active_side_stories": side_stories,
-                "active_minigames": minigames,
-                "active_resources": resources,
+                **parsed,
                 "navigable_event_stage_count": len(event_stage_map),
             },
             latency_ms=_elapsed_ms(t0),

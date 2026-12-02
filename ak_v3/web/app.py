@@ -347,10 +347,15 @@ async def _run_manual_locked(
 def _resolve_gamedata_dir(data_dir: Path) -> Path:
     explicit = os.environ.get("GAMEDATA_DIR", "").strip()
     if explicit:
-        return Path(explicit)
+        cand = Path(explicit)
+        if (cand / "operators_compact.json").is_file() and (cand / "stages_compact.json").is_file():
+            return cand
     bundled = _REPO_ROOT / "data"
     if (bundled / "operators_compact.json").is_file():
         return bundled
+    docker_bundled = Path("/app/gamedata")
+    if (docker_bundled / "operators_compact.json").is_file():
+        return docker_bundled
     return data_dir
 
 
@@ -400,11 +405,17 @@ def _build_default_stack(app: FastAPI) -> None:
         app.state.video_hub = H264StreamHub(adb_target)
     if app.state.perception is None:
         app.state.perception = PerceptionEngine(model_dir=model_dir)
+    gamedata = GameDataIndex(
+        _resolve_gamedata_dir(data_dir),
+        tile_pos_dir=tile_pos_dir if tile_pos_dir.is_dir() else None,
+    )
     if app.state.memory is None:
         legacy_v2 = data_dir / "v2_memory"
         app.state.memory = CoalaMemory(
             base_dir=data_dir / "v3_memory",
             migrate_from=legacy_v2 if legacy_v2.is_dir() else None,
+            gamedata=gamedata,
+            maa_item_index_path=maa_data_dir / "resource" / "item_index.json",
         )
 
     prts_cache_dir = maa_cache_dir / "copilot"
@@ -417,10 +428,6 @@ def _build_default_stack(app: FastAPI) -> None:
         )
 
     if app.state.runtime is None:
-        gamedata = GameDataIndex(
-            _resolve_gamedata_dir(data_dir),
-            tile_pos_dir=tile_pos_dir if tile_pos_dir.is_dir() else None,
-        )
         hud_parser = BattleHUDParser(
             ocr=getattr(app.state.perception, "ocr", None),
             maa_resource_dir=maa_data_dir / "resource",

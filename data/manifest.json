@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "license_compliance": "MIT-clean (derived exclusively from ArknightsGameData; zero MaaResource redistribution)",
+  "source_repo": "Kengxxiao/ArknightsGameData",
+  "source_commit": "9a71210244df6a1db918b9637a43418c4727a5fd",
+  "generated_at": "2026-12-02T10:16:27+00:00",
+  "files": {
+    "enemies_compact.json": {
+      "sha256": "0ba56ef0348fc3b74ac1247d54557c7eeb9c704870240618796f0c77d8e70699",
+      "bytes": 685735,
+      "entry_count": 1791
+    },
+    "items_compact.json": {
+      "sha256": "97910e010af16ac6df1d96edaca8fe2cf8c96a7d4751328a4b36dbc21cae38b6",
+      "bytes": 431529,
+      "entry_count": 1603
+    },
+    "mechanics_compact.json": {
+      "sha256": "083bacfca39f065b0d341d347e624dbab4a5064690d9b52edb136b46ec6cd18b",
+      "bytes": 396474,
+      "entry_count": 985
+    },
+    "operators_compact.json": {
+      "sha256": "74a54685d8109bebdbbf7c3c1fda1d0b8bee4265e2ffaeec0df5244bcf4abbe9",
+      "bytes": 499402,
+      "entry_count": 438
+    },
+    "progression_rules_compact.json": {
+      "sha256": "892f18e60adde929418af81c03fc2f9a780371bf52ba5b6370fafa97732344cb",
+      "bytes": 4439,
+      "entry_count": 10
+    },
+    "range_table_compact.json": {
+      "sha256": "ff9de4699ae819f7a87d9457b6ac76052ad4a7f940f2a0ce7ed2dd17d24819e5",
+      "bytes": 6070,
+      "entry_count": 75
+    },
+    "stage_routes_compact.json": {
+      "sha256": "73e81090bbd8c2c178e828e8b9b5c9e53dc8881aaf5a9925575269da0476127c",
+      "bytes": 1457207,
+      "entry_count": 434
+    },
+    "stages_compact.json": {
+      "sha256": "e2bb217d00084f5d56dbc00e1226eb3745c8d9e2fdcec5cd4efea81b207810bb",
+      "bytes": 1023496,
+      "entry_count": 2120
+    }
+  }
+}

@@ -13,9 +13,11 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone, tzinfo
+from functools import lru_cache
 import json
 import math
+from pathlib import Path
 import re
 from typing import Any
 
@@ -28,25 +30,45 @@ from ak_v3.contracts import (
 )
 from ak_v3.timeutil import local_tz, now_local
 
+_REPO_DATA_DIR = Path(__file__).resolve().parents[2] / "data"
+
 E0_LEVEL_CAPS: dict[int, int] = {1: 30, 2: 30, 3: 40, 4: 45, 5: 50, 6: 50}
 E1_LEVEL_CAPS: dict[int, int] = {3: 55, 4: 60, 5: 70, 6: 80}
+E2_LEVEL_CAPS: dict[int, int] = {4: 70, 5: 80, 6: 90}
 E1_PROMOTE_LMD: dict[int, int] = {3: 10000, 4: 15000, 5: 20000, 6: 30000}
+E2_PROMOTE_LMD: dict[int, int] = {4: 60000, 5: 120000, 6: 180000}
 
-# Smooth per-level EXP / LMD cost curves calibrated to Arknights official totals:
-# E0 1->30 ≈ 9,800 EXP / 4,940 LMD; 1->40 ≈ 21,800 / 11,480; 1->50 ≈ 40,000 / 22,580.
-# E1 1->55 ≈ 114,500 EXP / 81,700 LMD; 1->80 ≈ 278,300 EXP / 214,800 LMD.
-_E0_STEP_EXP: tuple[int, ...] = tuple(
-    int(round(100 + 8.5 * lv + 0.42 * (lv ** 2))) for lv in range(1, 50)
-)
-_E0_STEP_LMD: tuple[int, ...] = tuple(
-    int(round(30 + 3.2 * lv + 0.34 * (lv ** 2))) for lv in range(1, 50)
-)
-_E1_STEP_EXP: tuple[int, ...] = tuple(
-    int(round(650 + 48.0 * lv + 0.25 * (lv ** 2))) for lv in range(1, 80)
-)
-_E1_STEP_LMD: tuple[int, ...] = tuple(
-    int(round(400 + 38.0 * lv + 0.22 * (lv ** 2))) for lv in range(1, 80)
-)
+_DANGER_ELITE_RE = re.compile(r"(?:精英|E)\s*([0-9])", re.IGNORECASE)
+_DANGER_LV_RE = re.compile(r"LV\.?\s*(\d+)", re.IGNORECASE)
+
+_SERVER_UTC_OFFSET_HOURS: dict[str, int] = {
+    "CN_Official": 8,
+    "CN_Bilibili": 8,
+    "Official": 8,
+    "Bilibili": 8,
+    "TW": 8,
+    "JP": 9,
+    "KR": 9,
+    "EN": -7,
+}
+
+
+@lru_cache(maxsize=4)
+def _load_official_rules(rules_path: str) -> dict[str, Any]:
+    path = Path(rules_path)
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+        except Exception:
+            pass
+    return {}
+
+
+def _get_rules() -> dict[str, Any]:
+    return _load_official_rules(str(_REPO_DATA_DIR / "progression_rules_compact.json"))
+
 
 # Arknights role quota for balanced 12-op progression squad.
 CORE_ROLE_QUOTAS: tuple[tuple[str, int], ...] = (
@@ -113,64 +135,142 @@ META_LOW_STAR_CORE: frozenset[str] = frozenset(
 )
 LOW_VALUE_EARLY_OPS: frozenset[str] = frozenset({"夜刀", "黑角", "巡林者", "杜林", "12F", "安德切尔", "史都华德", "香草"})
 
-_DANGER_ELITE_RE = re.compile(r"(?:精英|E)\s*([0-9])", re.IGNORECASE)
-_DANGER_LV_RE = re.compile(r"LV\.?\s*(\d+)", re.IGNORECASE)
-
 
 @dataclass(frozen=True, slots=True)
 class ResourceStageSpec:
     code: str
-    kind: str  # "LS" or "CE"
+    kind: str  # "LS", "CE", "SK", "CA", "AP", "PR-A".."PR-D"
     tier: int
     ap_cost: int
     expected_yield: int
     prereq_stage: str
-    open_weekdays: frozenset[int]  # 0=Mon..6=Sun (Arknights 04:00 BJT day)
+    open_weekdays: frozenset[int]  # 0=Mon..6=Sun (Arknights 04:00 server day)
 
+
+_ALL_DAYS = frozenset(range(7))
+_CE_DAYS = frozenset({1, 3, 5, 6})
+_SK_DAYS = frozenset({0, 2, 4, 5})
+_AP_DAYS = frozenset({0, 3, 5, 6})
+_CA_DAYS = frozenset({1, 2, 4, 6})
+_PRA_DAYS = frozenset({0, 3, 4, 6})
+_PRB_DAYS = frozenset({0, 1, 4, 5})
+_PRC_DAYS = frozenset({2, 3, 5, 6})
+_PRD_DAYS = frozenset({1, 2, 5, 6})
 
 RESOURCE_STAGES: tuple[ResourceStageSpec, ...] = (
-    ResourceStageSpec("LS-1", "LS", 1, 10, 1600, "0-1", frozenset(range(7))),
-    ResourceStageSpec("LS-2", "LS", 2, 15, 2800, "0-10", frozenset(range(7))),
-    ResourceStageSpec("LS-3", "LS", 3, 20, 4400, "1-10", frozenset(range(7))),
-    ResourceStageSpec("LS-4", "LS", 4, 25, 6000, "2-7", frozenset(range(7))),
-    ResourceStageSpec("LS-5", "LS", 5, 30, 7400, "2-10", frozenset(range(7))),
-    ResourceStageSpec("CE-1", "CE", 1, 10, 1700, "0-1", frozenset({1, 3, 5, 6})),
-    ResourceStageSpec("CE-2", "CE", 2, 15, 2800, "0-10", frozenset({1, 3, 5, 6})),
-    ResourceStageSpec("CE-3", "CE", 3, 20, 4100, "1-10", frozenset({1, 3, 5, 6})),
-    ResourceStageSpec("CE-4", "CE", 4, 25, 5700, "2-7", frozenset({1, 3, 5, 6})),
-    ResourceStageSpec("CE-5", "CE", 5, 30, 7500, "2-10", frozenset({1, 3, 5, 6})),
+    # Battle Records (LS)
+    ResourceStageSpec("LS-1", "LS", 1, 10, 1600, "0-1", _ALL_DAYS),
+    ResourceStageSpec("LS-2", "LS", 2, 15, 2800, "0-10", _ALL_DAYS),
+    ResourceStageSpec("LS-3", "LS", 3, 20, 4400, "1-10", _ALL_DAYS),
+    ResourceStageSpec("LS-4", "LS", 4, 25, 6000, "2-7", _ALL_DAYS),
+    ResourceStageSpec("LS-5", "LS", 5, 30, 7400, "2-10", _ALL_DAYS),
+    ResourceStageSpec("LS-6", "LS", 6, 36, 10000, "LS-5", _ALL_DAYS),
+    # LMD (CE)
+    ResourceStageSpec("CE-1", "CE", 1, 10, 1700, "0-1", _CE_DAYS),
+    ResourceStageSpec("CE-2", "CE", 2, 15, 2800, "0-10", _CE_DAYS),
+    ResourceStageSpec("CE-3", "CE", 3, 20, 4100, "1-10", _CE_DAYS),
+    ResourceStageSpec("CE-4", "CE", 4, 25, 5700, "2-7", _CE_DAYS),
+    ResourceStageSpec("CE-5", "CE", 5, 30, 7500, "2-10", _CE_DAYS),
+    ResourceStageSpec("CE-6", "CE", 6, 36, 10000, "CE-5", _CE_DAYS),
+    # Carbon / Base Materials (SK)
+    ResourceStageSpec("SK-1", "SK", 1, 10, 1, "0-1", _SK_DAYS),
+    ResourceStageSpec("SK-2", "SK", 2, 15, 2, "0-10", _SK_DAYS),
+    ResourceStageSpec("SK-3", "SK", 3, 20, 3, "1-10", _SK_DAYS),
+    ResourceStageSpec("SK-4", "SK", 4, 25, 4, "2-7", _SK_DAYS),
+    ResourceStageSpec("SK-5", "SK", 5, 30, 5, "2-10", _SK_DAYS),
+    # Skill Summaries (CA)
+    ResourceStageSpec("CA-1", "CA", 1, 10, 1, "0-1", _CA_DAYS),
+    ResourceStageSpec("CA-2", "CA", 2, 15, 2, "0-10", _CA_DAYS),
+    ResourceStageSpec("CA-3", "CA", 3, 20, 3, "1-10", _CA_DAYS),
+    ResourceStageSpec("CA-4", "CA", 4, 25, 4, "2-7", _CA_DAYS),
+    ResourceStageSpec("CA-5", "CA", 5, 30, 5, "2-10", _CA_DAYS),
+    # Red Certificates (AP)
+    ResourceStageSpec("AP-1", "AP", 1, 10, 4, "0-1", _AP_DAYS),
+    ResourceStageSpec("AP-2", "AP", 2, 15, 7, "0-10", _AP_DAYS),
+    ResourceStageSpec("AP-3", "AP", 3, 20, 10, "1-10", _AP_DAYS),
+    ResourceStageSpec("AP-4", "AP", 4, 25, 14, "2-7", _AP_DAYS),
+    ResourceStageSpec("AP-5", "AP", 5, 30, 20, "2-10", _AP_DAYS),
+    # Chips (PR-A / PR-B / PR-C / PR-D)
+    ResourceStageSpec("PR-A-1", "PR-A", 1, 18, 1, "1-10", _PRA_DAYS),
+    ResourceStageSpec("PR-A-2", "PR-A", 2, 36, 1, "PR-A-1", _PRA_DAYS),
+    ResourceStageSpec("PR-B-1", "PR-B", 1, 18, 1, "1-10", _PRB_DAYS),
+    ResourceStageSpec("PR-B-2", "PR-B", 2, 36, 1, "PR-B-1", _PRB_DAYS),
+    ResourceStageSpec("PR-C-1", "PR-C", 1, 18, 1, "1-10", _PRC_DAYS),
+    ResourceStageSpec("PR-C-2", "PR-C", 2, 36, 1, "PR-C-1", _PRC_DAYS),
+    ResourceStageSpec("PR-D-1", "PR-D", 1, 18, 1, "1-10", _PRD_DAYS),
+    ResourceStageSpec("PR-D-2", "PR-D", 2, 36, 1, "PR-D-1", _PRD_DAYS),
 )
 
 
 def estimate_levelup_cost(rarity: int, elite: int, cur_level: int, target_level: int) -> tuple[int, int]:
-    """Estimate ``(exp_needed, lmd_needed)`` to level an operator within ``elite``."""
+    """Return exact official ``(exp_needed, lmd_needed)`` from ``progression_rules_compact.json``."""
     r = max(1, min(6, int(rarity or 3)))
     e = max(0, min(2, int(elite or 0)))
     cur = max(1, int(cur_level or 1))
-    if e == 0:
-        cap = E0_LEVEL_CAPS.get(r, 40)
-        step_exp, step_lmd = _E0_STEP_EXP, _E0_STEP_LMD
-    elif e == 1:
-        cap = E1_LEVEL_CAPS.get(r, 60)
-        step_exp, step_lmd = _E1_STEP_EXP, _E1_STEP_LMD
-    else:
-        return 0, 0
+    rules = _get_rules()
+    max_levels = rules.get("max_level")
+    exp_map = rules.get("character_exp_map")
+    gold_map = rules.get("character_upgrade_cost_map")
+    if (
+        isinstance(max_levels, list)
+        and isinstance(exp_map, list)
+        and isinstance(gold_map, list)
+        and len(max_levels) >= r
+        and len(max_levels[r - 1]) > e
+        and len(exp_map) > e
+        and len(gold_map) > e
+    ):
+        cap = int(max_levels[r - 1][e])
+        tgt = min(cap, max(cur, int(target_level or cur)))
+        if tgt <= cur:
+            return 0, 0
+        exp_row = exp_map[e]
+        gold_row = gold_map[e]
+        end_idx = min(tgt - 1, len(exp_row), len(gold_row))
+        start_idx = max(0, cur - 1)
+        if end_idx <= start_idx:
+            return 0, 0
+        return int(sum(int(x) for x in exp_row[start_idx:end_idx])), int(sum(int(x) for x in gold_row[start_idx:end_idx]))
+
+    # Minimal structural fallback only if compact rules file is absent.
+    cap_map = {0: E0_LEVEL_CAPS, 1: E1_LEVEL_CAPS, 2: E2_LEVEL_CAPS}.get(e, E0_LEVEL_CAPS)
+    cap = cap_map.get(r, 40)
     tgt = min(cap, max(cur, int(target_level or cur)))
     if tgt <= cur:
         return 0, 0
-    exp_sum = sum(step_exp[cur - 1 : tgt - 1])
-    lmd_sum = sum(step_lmd[cur - 1 : tgt - 1])
-    return exp_sum, lmd_sum
+    steps = tgt - cur
+    return steps * (150 + e * 600), steps * (80 + e * 400)
 
 
 def estimate_promotion_e1_cost(rarity: int) -> int:
-    """Return LMD needed for Elite 1 promotion (0 for 1★/2★)."""
-    return int(E1_PROMOTE_LMD.get(int(rarity or 0), 0))
+    """Return official LMD needed for Elite 1 promotion (0 for 1★/2★)."""
+    return estimate_promotion_cost(rarity, 1)
 
 
-def arknights_server_weekday(now_dt: datetime | None = None) -> int:
-    """Return Arknights server weekday (0=Mon..6=Sun) accounting for 04:00 BJT daily reset."""
-    dt = now_dt.astimezone(local_tz()) if now_dt is not None else now_local()
+def estimate_promotion_cost(rarity: int, target_elite: int) -> int:
+    """Return official LMD needed for promotion to ``target_elite`` (1 or 2)."""
+    r = max(1, min(6, int(rarity or 3)))
+    e = int(target_elite or 1)
+    if e not in (1, 2):
+        return 0
+    rules = _get_rules()
+    evolve_map = rules.get("evolve_gold_cost")
+    if isinstance(evolve_map, list) and len(evolve_map) >= r and len(evolve_map[r - 1]) >= e:
+        return max(0, int(evolve_map[r - 1][e - 1]))
+    return int((E1_PROMOTE_LMD if e == 1 else E2_PROMOTE_LMD).get(r, 0))
+
+
+def arknights_server_tz(server: str = "CN_Official") -> tzinfo:
+    offset_h = _SERVER_UTC_OFFSET_HOURS.get(str(server or "CN_Official").strip(), 8)
+    if offset_h == 8:
+        return local_tz()
+    return timezone(timedelta(hours=offset_h))
+
+
+def arknights_server_weekday(now_dt: datetime | None = None, *, server: str = "CN_Official") -> int:
+    """Return Arknights server weekday (0=Mon..6=Sun) accounting for 04:00 daily reset."""
+    tz = arknights_server_tz(server)
+    dt = now_dt.astimezone(tz) if now_dt is not None else datetime.now(tz)
     return (dt - timedelta(hours=4)).weekday()
 
 
@@ -193,17 +293,19 @@ def best_resource_stage(
     cleared_stages: Iterable[str],
     *,
     now_dt: datetime | None = None,
+    all_resources_open: bool = False,
+    server: str = "CN_Official",
 ) -> ResourceStageSpec | None:
-    """Return highest unlocked & open ``LS`` or ``CE`` resource stage for today."""
+    """Return highest unlocked & open supply/chip resource stage for today."""
     cleared = {str(s or "").strip().upper() for s in cleared_stages if str(s or "").strip()}
-    weekday = arknights_server_weekday(now_dt)
+    weekday = arknights_server_weekday(now_dt, server=server)
     clean_kind = str(kind or "").strip().upper()
 
     best: ResourceStageSpec | None = None
     for spec in RESOURCE_STAGES:
         if spec.kind != clean_kind:
             continue
-        if weekday not in spec.open_weekdays:
+        if not all_resources_open and weekday not in spec.open_weekdays:
             continue
         if spec.prereq_stage.upper() in cleared or spec.code in cleared:
             best = spec
@@ -430,6 +532,9 @@ class ArknightsStrategist:
         allow_orundum_gacha: bool = True,
         now_dt: datetime | None = None,
         persist_campaign_state: bool = True,
+        quarantined_fields: Iterable[str] = (),
+        all_resources_open: bool = False,
+        server: str = "CN_Official",
     ) -> StrategicPlan:
         """Compute deterministic 0-token progression plan and update CampaignState."""
         depot = depot or DepotSnapshot()
@@ -438,6 +543,7 @@ class ArknightsStrategist:
         q_status = queue_status or {}
         shortage_info = q_status.get("operator_resource_shortage")
         squad = self.evaluate_core_squad(box)
+        quarantined = {str(f).strip() for f in (quarantined_fields or ()) if str(f).strip()}
 
         frontier: list[dict[str, Any]] = []
         frontier_fn = getattr(self.gamedata, "campaign_frontier", None)
@@ -471,10 +577,16 @@ class ArknightsStrategist:
             "gaps": squad.role_gaps[:3],
         }
 
-        sanity_cur = max(0, int(snapshot.sanity_cur if snapshot.sanity_cur >= 0 else 0))
-        sanity_max = max(1, int(snapshot.sanity_max if snapshot.sanity_max > 0 else 100))
-        lmd_cur = max(0, int(snapshot.lmd if snapshot.lmd >= 0 else 0))
-        orundum_cur = max(0, int(snapshot.orundum if snapshot.orundum >= 0 else 0))
+        sanity_known = snapshot.sanity_cur >= 0 and "sanity_cur" not in quarantined
+        sanity_max_known = snapshot.sanity_max > 0 and "sanity_max" not in quarantined
+        lmd_known = snapshot.lmd >= 0 and "lmd" not in quarantined
+        orundum_known = snapshot.orundum >= 0 and "orundum" not in quarantined
+
+        sanity_cur = int(snapshot.sanity_cur) if sanity_known else 0
+        sanity_max = int(snapshot.sanity_max) if sanity_max_known else 0
+        lmd_cur = int(snapshot.lmd) if lmd_known else 0
+        orundum_cur = int(snapshot.orundum) if orundum_known else 0
+        telemetry_needs_calibration = not (sanity_known and sanity_max_known and lmd_known)
 
         actions: list[dict[str, Any]] = []
         milestone_id = "push_mainline"
@@ -502,6 +614,22 @@ class ArknightsStrategist:
                 {"tool": "enqueue_daily_routine", "args": {"modules": ["award"]}},
                 {"tool": "enqueue_account_action", "args": {"action": "scan_depot"}},
             ]
+        elif telemetry_needs_calibration and not is_tutorial:
+            missing_names = [
+                label
+                for ok, label in (
+                    (sanity_known, "当前理智"),
+                    (sanity_max_known, "理智上限"),
+                    (lmd_known, "龙门币"),
+                )
+                if not ok
+            ]
+            milestone_id = "calibrate_telemetry"
+            milestone_title = "先校准核心账号状态再规划行动"
+            rationale = f"核心遥测（{'/'.join(missing_names)}）处于未知或隔离态，严禁拍脑袋假设数值，先回首页双帧校准并按需重扫仓库。"
+            actions = [{"tool": "enqueue_account_action", "args": {"action": "calibrate_telemetry"}}]
+            if not lmd_known:
+                actions.append({"tool": "enqueue_account_action", "args": {"action": "scan_depot"}})
 
         # Rule 2: Newbie 6★ power spike (strictly no originite!).
         elif (
@@ -604,7 +732,7 @@ class ArknightsStrategist:
                     "lmd_short": lmd_deficit,
                 }
 
-                if can_support_carry and (stage_tripped or lmd_deficit > 0 and best_resource_stage("CE", cleared_set, now_dt=now_dt) is None):
+                if can_support_carry and (stage_tripped or lmd_deficit > 0 and best_resource_stage("CE", cleared_set, now_dt=now_dt, all_resources_open=all_resources_open, server=server) is None):
                     milestone_id = f"support_carry_{next_stage}"
                     milestone_title = f"借好友助战破局 {next_stage}"
                     support_mode = "prefer"
@@ -627,22 +755,23 @@ class ArknightsStrategist:
                     milestone_id = "farm_resources_for_core"
                     milestone_title = "补齐经验书/龙门币再拉核心练度"
                     if exp_deficit >= lmd_deficit:
-                        stage_spec = best_resource_stage("LS", cleared_set, now_dt=now_dt)
+                        stage_spec = best_resource_stage("LS", cleared_set, now_dt=now_dt, all_resources_open=all_resources_open, server=server)
                         shortage_val = exp_deficit
                         kind_label = "作战记录"
                     else:
-                        stage_spec = best_resource_stage("CE", cleared_set, now_dt=now_dt)
+                        stage_spec = best_resource_stage("CE", cleared_set, now_dt=now_dt, all_resources_open=all_resources_open, server=server)
                         if stage_spec is None:
-                            stage_spec = best_resource_stage("LS", cleared_set, now_dt=now_dt)
+                            stage_spec = best_resource_stage("LS", cleared_set, now_dt=now_dt, all_resources_open=all_resources_open, server=server)
                         shortage_val = lmd_deficit
                         kind_label = "龙门币"
 
-                    if stage_spec is not None and sanity_cur >= stage_spec.ap_cost:
+                    if stage_spec is not None and sanity_known and sanity_cur >= stage_spec.ap_cost:
                         max_afford = max(1, sanity_cur // stage_spec.ap_cost)
                         runs = max(1, min(6, max_afford, math.ceil(shortage_val / stage_spec.expected_yield)))
+                        sanity_disp = f"{sanity_cur}/{sanity_max}" if sanity_max_known else f"{sanity_cur}/未知"
                         rationale = (
                             f"升级核心 {len(raise_plan)} 名干员缺 {kind_label}（缺口 {shortage_val}），"
-                            f"当前最高可刷 {stage_spec.code}（理智 {sanity_cur}/{sanity_max}），先刷 {runs} 把再升级，严禁空耗步数硬点升级。"
+                            f"当前最高可刷 {stage_spec.code}（理智 {sanity_disp}），先刷 {runs} 把再升级，严禁空耗步数硬点升级。"
                         )
                         actions = [
                             {"tool": "enqueue_daily_routine", "args": {"modules": ["award", "infrast", "recruit"], "fight_stage": stage_spec.code, "repeat": runs}},
@@ -717,14 +846,15 @@ class ArknightsStrategist:
                         }
                     ]
             else:
-                # Normal progression: burn overflowing sanity by bundling frontier stages!
-                push_stages = [str(f["code"]) for f in frontier[: (3 if sanity_cur > sanity_max else 2)] if f.get("code")]
+                # Normal progression: burn overflowing sanity only when sanity_max is validly known.
+                is_overflow = sanity_known and sanity_max_known and sanity_cur > sanity_max
+                push_stages = [str(f["code"]) for f in frontier[: (3 if is_overflow else 2)] if f.get("code")]
                 if not push_stages:
                     push_stages = [next_stage]
                 support_mode = "prefer" if can_support_carry else "auto"
                 milestone_id = f"push_{'_'.join(push_stages[:2])}"
                 milestone_title = f"连续推进主线 {' → '.join(push_stages)}"
-                overflow_note = f"当前理智溢出({sanity_cur}/{sanity_max})，" if sanity_cur > sanity_max else ""
+                overflow_note = f"当前理智溢出({sanity_cur}/{sanity_max})，" if is_overflow else ""
                 rationale = f"{overflow_note}主力均等 {squad.avg_effective_level} 可稳步推进 {' → '.join(push_stages)}。"
                 actions = [
                     {

@@ -32,7 +32,7 @@ _VALID_CATEGORIES = {cat.value for cat in FailureCategory}
 
 
 _SUPPORTED_ACCOUNT_ACTIONS = frozenset(
-    {"scan_depot", "scan_box", "gacha_ten", "gacha_once", "raise_potential", "collect_mail"}
+    {"calibrate_telemetry", "scan_depot", "scan_box", "gacha_ten", "gacha_once", "raise_potential", "collect_mail"}
 )
 _VALID_SUPPORT_MODES = frozenset({"auto", "prefer", "off"})
 
@@ -468,7 +468,7 @@ class LocalMissionOrchestrator:
         rep = max(1, int(repeat or 1))
         created_at = _now_iso()
         items: list[MissionItem] = []
-        daily_mods = [m for m in clean_mods if m != "fight"] if (clean_stage and rep > 1) else list(clean_mods)
+        daily_mods = [m for m in clean_mods if m != "fight"] if clean_stage else list(clean_mods)
         if daily_mods:
             items.append(
                 MissionItem(
@@ -476,14 +476,14 @@ class LocalMissionOrchestrator:
                     kind="daily_routine",
                     params={
                         "modules": daily_mods,
-                        "fight_stage": clean_stage if rep == 1 else "",
+                        "fight_stage": "",
                         "drones": str(drones or "_NotUse").strip() or "_NotUse",
                     },
                     stop_on_failure=False,
                     created_at=created_at,
                 )
             )
-        if clean_stage and (rep > 1 or not daily_mods):
+        if clean_stage:
             items.append(
                 MissionItem(
                     id=_new_mission_id(),
@@ -716,6 +716,18 @@ class LocalMissionOrchestrator:
 
         return res, attempts
 
+    def _current_operator_elite(self, op_name: str) -> int:
+        get_box = getattr(self.memory, "get_box", None)
+        if not callable(get_box):
+            return 0
+        try:
+            for row in get_box() or ():
+                if isinstance(row, dict) and str(row.get("name") or "").strip() == op_name:
+                    return max(0, int(row.get("elite", 0) or 0))
+        except Exception:
+            pass
+        return 0
+
     def _sync_operator_progress_to_box(
         self,
         op_name: str,
@@ -723,12 +735,21 @@ class LocalMissionOrchestrator:
         new_level: int | None = None,
         new_elite: int | None = None,
     ) -> None:
-        """Keep operator_box.json fresh after local leveling/promotion so stage breakers unlock."""
+        """Keep operator ledger/box fresh incrementally after local leveling/promotion."""
+        if new_level is None and new_elite is None:
+            return
+        ledger = getattr(self.memory, "ledger", None)
+        if ledger is not None:
+            try:
+                res = ledger.commit_operator_delta(op_name, new_elite=new_elite, new_level=new_level, source="orchestrator_raise")
+                ledger.invalidate_fields(("lmd",), reason="operator_raise")
+                if res.get("ok"):
+                    return
+            except Exception:
+                pass
         get_box = getattr(self.memory, "get_box", None)
         save_box = getattr(self.memory, "save_box", None)
         if not callable(get_box) or not callable(save_box):
-            return
-        if new_level is None and new_elite is None:
             return
         try:
             rows = list(get_box() or [])
@@ -774,6 +795,7 @@ class LocalMissionOrchestrator:
                 return self._leveling_blocked(shortage, deferred=True), attempts
             if self.fast_skills is None:
                 return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="fast_skills 未初始化"), attempts
+            cur_elite = self._current_operator_elite(op_name)
             last_res = self.fast_skills.fast_levelup_operator(operator_name=op_name, target_level=int(target_level))
             attempts.append(
                 {
@@ -795,7 +817,7 @@ class LocalMissionOrchestrator:
 
                         gd_op = self.gamedata.lookup_operator(op_name) if hasattr(self.gamedata, "lookup_operator") else None
                         rarity = int((gd_op or {}).get("rarity", 3) or 3)
-                        used_exp, _ = estimate_levelup_cost(rarity, 0, before_lv, after_lv)
+                        used_exp, _ = estimate_levelup_cost(rarity, cur_elite, before_lv, after_lv)
                         consume_fn(used_exp)
                     except Exception:
                         pass
@@ -829,7 +851,20 @@ class LocalMissionOrchestrator:
                         }
                     )
                     if last_res.ok and isinstance(last_res.data, dict) and isinstance(last_res.data.get("after_lv"), int):
-                        self._sync_operator_progress_to_box(op_name, new_level=int(last_res.data["after_lv"]))
+                        after_lv_post = int(last_res.data["after_lv"])
+                        self._sync_operator_progress_to_box(op_name, new_level=after_lv_post)
+                        consume_fn = getattr(self.memory, "consume_depot_exp", None)
+                        before_lv_post = last_res.data.get("before_lv")
+                        if callable(consume_fn) and isinstance(before_lv_post, int) and after_lv_post > before_lv_post:
+                            try:
+                                from .strategist import estimate_levelup_cost
+
+                                gd_op = self.gamedata.lookup_operator(op_name) if hasattr(self.gamedata, "lookup_operator") else None
+                                rarity = int((gd_op or {}).get("rarity", 3) or 3)
+                                used_exp, _ = estimate_levelup_cost(rarity, int(target_elite), before_lv_post, after_lv_post)
+                                consume_fn(used_exp)
+                            except Exception:
+                                pass
 
         rem_elite = None if elite_done else (int(target_elite) if target_elite is not None else None)
         if last_res.ok and (rem_elite is not None or target_skill is not None or skill_mastery is not None):
@@ -875,11 +910,15 @@ class LocalMissionOrchestrator:
         repeat = max(1, int(item.params.get("repeat") or 1))
         row = self.gamedata.lookup_stage(stage) if (stage and hasattr(self.gamedata, "lookup_stage")) else None
         canonical_stage = str(row.get("code") or stage).strip() if isinstance(row, dict) else (stage.strip() or stage)
-        is_3star_fn = getattr(self.memory, "is_stage_3star_cleared", None)
-        already_3star = bool(is_3star_fn(canonical_stage)) if (canonical_stage and callable(is_3star_fn)) else True
+        read_ledger_fn = getattr(self.memory, "read_ledger_snapshot", None)
+        if callable(read_ledger_fn):
+            auto_unlocked = canonical_stage.upper() in {c.upper() for c in read_ledger_fn().auto_deploy_codes()}
+        else:
+            is_3star_fn = getattr(self.memory, "is_stage_3star_cleared", None)
+            auto_unlocked = bool(is_3star_fn(canonical_stage)) if (canonical_stage and callable(is_3star_fn)) else True
 
         last_res = ToolResult(ok=True, code=ErrorCode.OK, data={"stage": canonical_stage})
-        if canonical_stage and not already_3star:
+        if canonical_stage and not auto_unlocked:
             first_item = MissionItem(
                 id=item.id,
                 kind="push_stage",
@@ -903,16 +942,32 @@ class LocalMissionOrchestrator:
             if repeat == 0:
                 return last_res, attempts
 
+        import inspect
+
+        daily_fn = self.maa_toolkit.maa_daily
+        supports_times = False
+        try:
+            sig = inspect.signature(daily_fn)
+            supports_times = "fight_times" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            supports_times = False
+
         for idx in range(repeat):
             if stop_event is not None and stop_event.is_set():
                 return ToolResult(ok=False, code=ErrorCode.CANCELLED, error="刷关循环收到停止信号"), attempts
-            last_res = self.maa_toolkit.maa_daily(modules=["fight"], fight_stage=canonical_stage, drones=drones)
+            call_kwargs: dict[str, Any] = {"modules": ["fight"], "fight_stage": canonical_stage, "drones": drones}
+            if supports_times:
+                call_kwargs["fight_times"] = 1
+            last_res = daily_fn(**call_kwargs)
             attempts.append(
                 {
                     "source": f"farm_stage#{idx + 1}",
                     "ok": last_res.ok,
                     "code": last_res.code.value,
                     "error": last_res.error,
+                    "fight_times": 1,
                 }
             )
             if not last_res.ok:
@@ -929,7 +984,30 @@ class LocalMissionOrchestrator:
         attempts: list[dict[str, Any]] = []
         if stop_event is not None and stop_event.is_set():
             return ToolResult(ok=False, code=ErrorCode.CANCELLED, error="任务执行前收到停止信号"), attempts
-        if action == "scan_depot":
+        if action == "calibrate_telemetry":
+            nav_res = self.maa_toolkit.maa_navigate(target="home")
+            attempts.append({"source": "navigate_home", "ok": nav_res.ok, "code": nav_res.code.value, "error": nav_res.error})
+            if not nav_res.ok:
+                return nav_res, attempts
+            ctrl = getattr(self.ui_toolkit, "ctrl", None) or getattr(self.maa_toolkit, "ctrl", None)
+            ocr = getattr(getattr(self.ui_toolkit, "perception", None), "ocr", None) or getattr(self.maa_toolkit, "ocr", None)
+            ledger = getattr(self.memory, "ledger", None)
+            if ctrl is None or ocr is None or ledger is None:
+                res = ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="缺少控制器/OCR/账本，无法执行首页遥测校准")
+            else:
+                from ..perception.account_hud import AccountHUDReader
+
+                cal = AccountHUDReader(ocr).capture_consensus_telemetry(ctrl, ledger, scene="HOME")
+                if cal.get("ok"):
+                    res = ToolResult(ok=True, code=ErrorCode.OK, data=cal)
+                else:
+                    res = ToolResult(
+                        ok=False,
+                        code=ErrorCode.VERIFICATION_FAILED,
+                        error=str(cal.get("error") or "首页双帧遥测校准失败"),
+                        data=cal,
+                    )
+        elif action == "scan_depot":
             res = self.maa_toolkit.maa_scan_depot()
         elif action == "scan_box":
             res = self.maa_toolkit.maa_scan_box()

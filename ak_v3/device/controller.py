@@ -109,6 +109,7 @@ class DeviceController(DeviceControllerProtocol):
         self._last_jpeg_quality: int | None = None
         self._last_ts: float = 0.0
         self._freshness_gen: int = 0
+        self._frame_seq: int = 0
         self._phys_width: int = 0
         self._phys_height: int = 0
 
@@ -193,6 +194,7 @@ class DeviceController(DeviceControllerProtocol):
         if bgr.ndim >= 2 and bgr.shape[0] > 0 and bgr.shape[1] > 0:
             self._phys_height, self._phys_width = int(bgr.shape[0]), int(bgr.shape[1])
         with self._freshness_lock:
+            self._frame_seq += 1
             if start_gen is None or self._freshness_gen == start_gen:
                 self._last_ts = time.monotonic()
             else:
@@ -274,17 +276,35 @@ class DeviceController(DeviceControllerProtocol):
         *,
         bypass_throttle: bool = False,
     ) -> np.ndarray | None:
+        frame, _, _ = self.screencap_bgr_with_seq(
+            max_age=max_age,
+            allow_stale=allow_stale,
+            bypass_throttle=bypass_throttle,
+        )
+        return frame
+
+    def screencap_bgr_with_seq(
+        self,
+        max_age: float = 0.0,
+        allow_stale: bool = False,
+        *,
+        bypass_throttle: bool = False,
+    ) -> tuple[np.ndarray | None, int, float]:
+        """Return ``(frame_bgr, monotonic_frame_seq, captured_monotonic_ts)``."""
         eff_age = max(0.0, float(max_age))
         if self.external_maa_busy and not bypass_throttle:
             eff_age = max(eff_age, self._maa_throttle_age_s)
 
         with self._capture_lock:
             refreshed = self._ensure_frame_locked(eff_age)
+            with self._freshness_lock:
+                seq = int(self._frame_seq)
+                ts = float(self._last_ts)
             if refreshed and self._last_bgr is not None:
-                return self._last_bgr.copy()
+                return self._last_bgr.copy(), seq, ts
             if allow_stale and self._last_bgr is not None:
-                return self._last_bgr.copy()
-            return None
+                return self._last_bgr.copy(), seq, ts
+            return None, seq, ts
 
     def screencap_jpeg(
         self,

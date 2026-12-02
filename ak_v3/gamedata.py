@@ -207,6 +207,23 @@ class GameDataIndex:
                 if isinstance(mval, dict) and mval.get("name"):
                     self._mech_by_name.setdefault(_key(str(mval["name"])), (section, str(mkey)))
 
+        items_path = self.data_dir / "items_compact.json"
+        raw_items = _read_json(items_path) if items_path.is_file() else {}
+        self._items: dict[str, dict[str, Any]] = raw_items if isinstance(raw_items, dict) else {}
+        self._items_by_name: dict[str, str] = {}
+        for iid, row in self._items.items():
+            if isinstance(row, dict):
+                self._items_by_name[_key(iid)] = str(iid)
+                if row.get("name"):
+                    self._items_by_name.setdefault(_key(str(row["name"])), str(iid))
+
+        rules_path = self.data_dir / "progression_rules_compact.json"
+        raw_rules = _read_json(rules_path) if rules_path.is_file() else {}
+        self._progression_rules: dict[str, Any] = raw_rules if isinstance(raw_rules, dict) else {}
+        manifest_path = self.data_dir / "manifest.json"
+        raw_manifest = _read_json(manifest_path) if manifest_path.is_file() else {}
+        self._manifest: dict[str, Any] = raw_manifest if isinstance(raw_manifest, dict) else {}
+
         order = 0
         for code, stage in self._stages.items():
             for field in ("code", "stage_id", "level_id"):
@@ -298,6 +315,124 @@ class GameDataIndex:
         out["kind"] = "tile" if section == "tiles" else "device"
         out["key"] = mkey
         return out
+
+    def lookup_item(self, item_id_or_name: str) -> dict[str, Any] | None:
+        """Look up an item by official itemId or Chinese name from ``items_compact.json``."""
+        iid = self._items_by_name.get(_key(item_id_or_name))
+        if iid is None:
+            return None
+        row = self._items.get(iid)
+        return deepcopy(row) if isinstance(row, dict) else None
+
+    def known_ap_offsets(self) -> tuple[int, ...]:
+        """Return official global AP-cap patch offsets (base=0, Oct 2024=+45, 2025/2026 CN=+75)."""
+        raw = self._progression_rules.get("known_ap_offsets")
+        if isinstance(raw, list) and raw:
+            offsets = tuple(int(x) for x in raw if isinstance(x, (int, float)))
+            if offsets:
+                return offsets
+        return (0, 45, 75)
+
+    def valid_ap_max_values(self) -> frozenset[int]:
+        """Return official valid doctor AP max values across known AP-cap patch offsets."""
+        pre = self._progression_rules.get("valid_ap_max_values")
+        ap_map = self._progression_rules.get("player_ap_map")
+        offsets = self.known_ap_offsets()
+        vals: set[int] = set()
+        if isinstance(ap_map, list) and ap_map:
+            for x in ap_map:
+                if isinstance(x, (int, float)):
+                    for off in offsets:
+                        vals.add(int(x) + off)
+        if not vals and isinstance(pre, list) and pre:
+            vals.update(int(x) for x in pre if isinstance(x, (int, float)))
+        return frozenset(vals)
+
+    def expected_ap_max(self, doctor_level: int, *, ap_offset: int = 0) -> int | None:
+        """Return exact official max sanity for ``doctor_level`` (1-based) plus ``ap_offset``."""
+        ap_map = self._progression_rules.get("player_ap_map")
+        if not isinstance(ap_map, list) or not ap_map:
+            return None
+        lv = int(doctor_level)
+        if lv < 1 or lv > len(ap_map):
+            return None
+        return int(ap_map[lv - 1]) + int(ap_offset)
+
+    def expected_ap_max_candidates(self, doctor_level: int) -> frozenset[int]:
+        """Return all valid official AP max values for ``doctor_level`` across patch offsets."""
+        base = self.expected_ap_max(doctor_level, ap_offset=0)
+        if base is None:
+            return frozenset()
+        return frozenset(base + off for off in self.known_ap_offsets())
+
+    def is_valid_ap_pair(self, doctor_level: int, sanity_max: int) -> bool:
+        """Validate whether ``(doctor_level, sanity_max)`` matches official ``playerApMap + offset``."""
+        lv = int(doctor_level)
+        mx = int(sanity_max)
+        if not (1 <= lv <= 120):
+            return False
+        candidates = self.expected_ap_max_candidates(lv)
+        if candidates:
+            return mx in candidates
+        return 82 <= mx <= 210
+
+    def min_doctor_level_for_ap_max(self, ap_max: int) -> int | None:
+        """Return lowest doctor level corresponding to ``ap_max``, or None if invalid."""
+        ap_map = self._progression_rules.get("player_ap_map")
+        if not isinstance(ap_map, list) or not ap_map:
+            return None
+        target = int(ap_max)
+        offsets = self.known_ap_offsets()
+        for idx, val in enumerate(ap_map, start=1):
+            base = int(val)
+            if any(base + off == target for off in offsets):
+                return idx
+        return None
+
+    def exact_levelup_cost(self, rarity: int, elite: int, cur_level: int, target_level: int) -> tuple[int, int]:
+        """Return exact official ``(exp_needed, lmd_needed)`` from ``progression_rules_compact.json``."""
+        r = max(1, min(6, int(rarity or 3)))
+        e = max(0, min(2, int(elite or 0)))
+        cur = max(1, int(cur_level or 1))
+        max_levels = self._progression_rules.get("max_level")
+        exp_map = self._progression_rules.get("character_exp_map")
+        gold_map = self._progression_rules.get("character_upgrade_cost_map")
+        if (
+            isinstance(max_levels, list)
+            and isinstance(exp_map, list)
+            and isinstance(gold_map, list)
+            and len(max_levels) >= r
+            and len(max_levels[r - 1]) > e
+            and len(exp_map) > e
+            and len(gold_map) > e
+        ):
+            cap = int(max_levels[r - 1][e])
+            tgt = min(cap, max(cur, int(target_level or cur)))
+            if tgt <= cur:
+                return 0, 0
+            exp_row = exp_map[e]
+            gold_row = gold_map[e]
+            end_idx = min(tgt - 1, len(exp_row), len(gold_row))
+            start_idx = max(0, cur - 1)
+            if end_idx <= start_idx:
+                return 0, 0
+            return int(sum(int(x) for x in exp_row[start_idx:end_idx])), int(sum(int(x) for x in gold_row[start_idx:end_idx]))
+        return 0, 0
+
+    def exact_promotion_cost(self, rarity: int, target_elite: int) -> int:
+        """Return exact official LMD promotion cost for ``rarity`` to ``target_elite`` (1 or 2)."""
+        r = max(1, min(6, int(rarity or 3)))
+        e = int(target_elite or 1)
+        if e not in (1, 2):
+            return 0
+        evolve_map = self._progression_rules.get("evolve_gold_cost")
+        if isinstance(evolve_map, list) and len(evolve_map) >= r and len(evolve_map[r - 1]) >= e:
+            cost = int(evolve_map[r - 1][e - 1])
+            return max(0, cost)
+        return 0
+
+    def manifest_info(self) -> dict[str, Any]:
+        return deepcopy(self._manifest)
 
     def lookup_stage_mechanics(self, stage_query: str) -> dict[str, Any]:
         """Return unified terrain/device/caution knowledge for ``stage_query``."""
