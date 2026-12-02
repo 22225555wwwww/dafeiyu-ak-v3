@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dafeiyu-ak-v3"
+version = "3.0.0"
+description = "Clean-room v3 autonomous Arknights agent framework for Dafeiyu"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+    "pydantic>=2.6",
+    "pillow>=10.0",
+    "opencv-python-headless>=4.9",
+    "numpy>=1.26",
+    "onnxruntime>=1.20",
+    "openai>=1.40",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"

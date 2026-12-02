@@ -1,0 +1,164 @@
+[
+  {
+    "elite": 0,
+    "id": "char_002_amiya",
+    "level": 22,
+    "name": "阿米娅",
+    "own": true,
+    "potential": 1,
+    "rarity": 5
+  },
+  {
+    "elite": 0,
+    "id": "char_009_12fce",
+    "level": 1,
+    "name": "12F",
+    "own": true,
+    "potential": 1,
+    "rarity": 2
+  },
+  {
+    "elite": 0,
+    "id": "char_502_nblade",
+    "level": 1,
+    "name": "夜刀",
+    "own": true,
+    "potential": 1,
+    "rarity": 2
+  },
+  {
+    "elite": 0,
+    "id": "char_128_plosis",
+    "level": 10,
+    "name": "白面鸮",
+    "own": true,
+    "potential": 1,
+    "rarity": 5
+  },
+  {
+    "elite": 0,
+    "id": "char_235_jesica",
+    "level": 1,
+    "name": "杰西卡",
+    "own": true,
+    "potential": 1,
+    "rarity": 4
+  },
+  {
+    "elite": 0,
+    "id": "char_212_ansel",
+    "level": 1,
+    "name": "安赛尔",
+    "own": true,
+    "potential": 1,
+    "rarity": 3
+  },
+  {
+    "elite": 0,
+    "id": "char_122_beagle",
+    "level": 1,
+    "name": "米格鲁",
+    "own": true,
+    "potential": 1,
+    "rarity": 3
+  },
+  {
+    "elite": 0,
+    "id": "char_501_durin",
+    "level": 1,
+    "name": "杜林",
+    "own": true,
+    "potential": 1,
+    "rarity": 2
+  },
+  {
+    "elite": 0,
+    "id": "char_192_falco",
+    "level": 1,
+    "name": "翎羽",
+    "own": true,
+    "potential": 1,
+    "rarity": 3
+  },
+  {
+    "elite": 0,
+    "id": "char_199_yak",
+    "level": 10,
+    "name": "角峰",
+    "own": true,
+    "potential": 1,
+    "rarity": 4
+  },
+  {
+    "elite": 0,
+    "id": "char_503_rang",
+    "level": 1,
+    "name": "巡林者",
+    "own": true,
+    "potential": 1,
+    "rarity": 2
+  },
+  {
+    "elite": 0,
+    "id": "char_500_noirc",
+    "level": 1,
+    "name": "黑角",
+    "own": true,
+    "potential": 1,
+    "rarity": 2
+  },
+  {
+    "elite": 0,
+    "id": "char_123_fang",
+    "level": 1,
+    "name": "芬",
+    "own": true,
+    "potential": 1,
+    "rarity": 3
+  },
+  {
+    "elite": 0,
+    "id": "char_121_lava",
+    "level": 1,
+    "name": "炎熔",
+    "own": true,
+    "potential": 1,
+    "rarity": 3
+  },
+  {
+    "elite": 0,
+    "id": "char_208_melan",
+    "level": 1,
+    "name": "玫兰莎",
+    "own": true,
+    "potential": 1,
+    "rarity": 3
+  },
+  {
+    "elite": 0,
+    "id": "char_211_adnach",
+    "level": 10,
+    "name": "安德切尔",
+    "own": true,
+    "potential": 1,
+    "rarity": 3
+  },
+  {
+    "elite": 0,
+    "id": "char_236_rope",
+    "level": 1,
+    "name": "暗索",
+    "own": true,
+    "potential": 1,
+    "rarity": 4
+  },
+  {
+    "elite": 0,
+    "id": "char_120_hibisc",
+    "level": 1,
+    "name": "芙蓉",
+    "own": true,
+    "potential": 1,
+    "rarity": 3
+  }
+]

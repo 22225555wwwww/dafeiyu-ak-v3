@@ -1,0 +1,538 @@
+{
+  "Dafeiyu@GoHome": {
+    "algorithm": "JustReturn",
+    "next": [
+      "Home",
+      "Home@QuickSwitch@ToHome#next",
+      "Home@ReturnButtons#next",
+      "Home@CloseAnnos#next",
+      "OfflineConfirm"
+    ]
+  },
+  "Dafeiyu@TerminalStop": {
+    "baseTask": "StageResource",
+    "template": "StageResource.png",
+    "roi": [400, 600, 202, 120],
+    "templThreshold": 0.65,
+    "action": "Stop",
+    "next": []
+  },
+  "Dafeiyu@EnterTerminalFromHome": {
+    "template": [
+      "SwitchTheme@ToggleSettingsMenu.png",
+      "SwitchTheme@ToggleSettingsMenu-v2.png"
+    ],
+    "roi": [227, 327, 159, 152],
+    "action": "DoNothing",
+    "sub": ["Terminal-Entry"],
+    "next": ["Dafeiyu@TerminalStop", "Dafeiyu@GoTerminal"]
+  },
+  "Dafeiyu@GoTerminal": {
+    "algorithm": "JustReturn",
+    "next": [
+      "Dafeiyu@TerminalStop",
+      "Dafeiyu@EnterTerminalFromHome",
+      "Dafeiyu@TerminalStop@QuickSwitch@ToTerminal#next",
+      "Dafeiyu@GoTerminal@ReturnButtons#next",
+      "Dafeiyu@GoTerminal@CloseAnnos#next",
+      "OfflineConfirm",
+      "Dafeiyu@GoTerminal@DismissSettlement"
+    ]
+  },
+  "Dafeiyu@GoTerminal@DismissSettlement": {
+    "algorithm": "OcrDetect",
+    "text": ["行动结束", "理智返还", "任务失败", "行动完成"],
+    "roi": [30, 150, 440, 260],
+    "action": "ClickRect",
+    "specificRect": [640, 560, 1, 1],
+    "postDelay": 1800,
+    "maxTimes": 4,
+    "next": ["Dafeiyu@GoTerminal"]
+  },
+  "BattlePauseCancel": {
+    "algorithm": "JustReturn",
+    "action": "ClickRect",
+    "specificRect": [1170, 20, 60, 60],
+    "postDelay": 500,
+    "next": ["BattlePauseCancelCheck", "Dafeiyu@RetryBattlePauseCancel", "Stop"]
+  },
+  "Dafeiyu@RetryBattlePauseCancel": {
+    "algorithm": "OcrDetect",
+    "text": ["暂停", "PAUSED", "PAUSE"],
+    "roi": [210, 140, 860, 280],
+    "action": "ClickRect",
+    "specificRect": [1200, 50, 1, 1],
+    "postDelay": 500,
+    "maxTimes": 2,
+    "next": ["BattlePauseCancelCheck", "Dafeiyu@RetryBattlePauseCancel", "Stop"],
+    "exceededNext": ["Stop"]
+  },
+  "Dafeiyu@OperBoxStop": {
+    "baseTask": "OperBoxRoleTab",
+    "template": "BattleQuickFormationExpandRole.png",
+    "action": "Stop",
+    "next": []
+  },
+  "Dafeiyu@OperBoxStopCollapsed": {
+    "baseTask": "OperBoxRoleTabCollapsed",
+    "template": "BattleQuickFormationRoleFiltering.png",
+    "action": "Stop",
+    "next": []
+  },
+  "Dafeiyu@EnterOperBoxFromHome": {
+    "template": [
+      "SwitchTheme@ToggleSettingsMenu.png",
+      "SwitchTheme@ToggleSettingsMenu-v2.png"
+    ],
+    "roi": [227, 327, 159, 152],
+    "action": "DoNothing",
+    "sub": ["OperBox-Entry"],
+    "next": [
+      "Dafeiyu@OperBoxStop",
+      "Dafeiyu@OperBoxStopCollapsed",
+      "Dafeiyu@GoOperBox"
+    ]
+  },
+  "Dafeiyu@GoOperBox": {
+    "algorithm": "JustReturn",
+    "next": [
+      "Dafeiyu@OperBoxStop",
+      "Dafeiyu@OperBoxStopCollapsed",
+      "Dafeiyu@EnterOperBoxFromHome",
+      "Dafeiyu@GoOperBox@QuickSwitch@ToOperBox#next",
+      "Dafeiyu@GoOperBox@ReturnButtons#next",
+      "Dafeiyu@GoOperBox@CloseAnnos#next",
+      "OfflineConfirm"
+    ]
+  },
+  "Dafeiyu@InfrastStop": {
+    "baseTask": "InfrastEnteredFlag",
+    "template": "InfrastOverview.png",
+    "roi": [0, 100, 300, 150],
+    "action": "Stop",
+    "next": []
+  },
+  "Dafeiyu@EnterInfrastFromHome": {
+    "template": [
+      "SwitchTheme@ToggleSettingsMenu.png",
+      "SwitchTheme@ToggleSettingsMenu-v2.png"
+    ],
+    "roi": [227, 327, 159, 152],
+    "action": "DoNothing",
+    "sub": ["Infrast-Entry"],
+    "next": [
+      "Dafeiyu@InfrastStop",
+      "Infrast@InfrastLoading",
+      "Dafeiyu@GoInfrast"
+    ]
+  },
+  "Dafeiyu@GoInfrast": {
+    "algorithm": "JustReturn",
+    "next": [
+      "Dafeiyu@InfrastStop",
+      "Dafeiyu@EnterInfrastFromHome",
+      "Dafeiyu@InfrastStop@QuickSwitch@ToInfrast#next",
+      "Dafeiyu@GoInfrast@ReturnButtons#next",
+      "Dafeiyu@GoInfrast@CloseAnnos#next",
+      "OfflineConfirm"
+    ]
+  },
+  "Dafeiyu@EnterRecruitFromHome": {
+    "template": [
+      "SwitchTheme@ToggleSettingsMenu.png",
+      "SwitchTheme@ToggleSettingsMenu-v2.png"
+    ],
+    "roi": [227, 327, 159, 152],
+    "action": "DoNothing",
+    "sub": ["Recruit-Entry"],
+    "next": ["RecruitFlag", "Dafeiyu@GoRecruit"]
+  },
+  "Dafeiyu@GoRecruit": {
+    "algorithm": "JustReturn",
+    "next": [
+      "RecruitFlag",
+      "Dafeiyu@EnterRecruitFromHome",
+      "RecruitFlag@QuickSwitch@ToRecruit#next",
+      "Dafeiyu@GoRecruit@ReturnButtons#next",
+      "Dafeiyu@GoRecruit@CloseAnnos#next",
+      "OfflineConfirm"
+    ]
+  },
+  "Dafeiyu@DepotStop": {
+    "baseTask": "DepotMaterialTab",
+    "template": "DepotMaterialTab.png",
+    "roi": [945, 0, 300, 138],
+    "action": "Stop",
+    "next": []
+  },
+  "Dafeiyu@DepotStop2": {
+    "baseTask": "DepotAllTab",
+    "template": "DepotAllTab.png",
+    "roi": [450, 0, 300, 138],
+    "action": "Stop",
+    "next": []
+  },
+  "Dafeiyu@EnterDepotFromHome": {
+    "template": [
+      "SwitchTheme@ToggleSettingsMenu.png",
+      "SwitchTheme@ToggleSettingsMenu-v2.png"
+    ],
+    "roi": [227, 327, 159, 152],
+    "action": "DoNothing",
+    "sub": ["Depot-Entry"],
+    "next": [
+      "Dafeiyu@DepotStop",
+      "Dafeiyu@DepotStop2",
+      "Dafeiyu@GoDepot"
+    ]
+  },
+  "Dafeiyu@GoDepot": {
+    "algorithm": "JustReturn",
+    "next": [
+      "Dafeiyu@DepotStop",
+      "Dafeiyu@DepotStop2",
+      "Dafeiyu@EnterDepotFromHome",
+      "Dafeiyu@GoDepot@QuickSwitch@ToHome#next",
+      "Dafeiyu@GoDepot@ReturnButtons#next",
+      "Dafeiyu@GoDepot@CloseAnnos#next",
+      "OfflineConfirm"
+    ]
+  },
+  "Dafeiyu@MissionStop": {
+    "template": "DailyTask.png",
+    "roi": [400, 0, 880, 100],
+    "action": "Stop",
+    "next": []
+  },
+  "Dafeiyu@MissionStop2": {
+    "baseTask": "WeeklyTask",
+    "template": "WeeklyTask.png",
+    "roi": [400, 0, 880, 100],
+    "action": "Stop",
+    "next": []
+  },
+  "Dafeiyu@EnterMissionFromHome": {
+    "template": [
+      "SwitchTheme@ToggleSettingsMenu.png",
+      "SwitchTheme@ToggleSettingsMenu-v2.png"
+    ],
+    "roi": [227, 327, 159, 152],
+    "action": "DoNothing",
+    "sub": ["Task-Entry"],
+    "next": [
+      "Dafeiyu@MissionStop",
+      "Dafeiyu@MissionStop2",
+      "Dafeiyu@GoMission"
+    ]
+  },
+  "Dafeiyu@GoMission": {
+    "algorithm": "JustReturn",
+    "next": [
+      "Dafeiyu@MissionStop",
+      "Dafeiyu@MissionStop2",
+      "Dafeiyu@EnterMissionFromHome",
+      "Dafeiyu@GoMission@QuickSwitch@ToHome#next",
+      "Dafeiyu@GoMission@ReturnButtons#next",
+      "Dafeiyu@GoMission@CloseAnnos#next",
+      "OfflineConfirm"
+    ]
+  },
+  "Dafeiyu@GoLastBattle": {
+    "algorithm": "OcrDetect",
+    "text": ["前往上一次作战", "作战"],
+    "roi": [916, 479, 249, 127],
+    "action": "ClickSelf",
+    "postDelay": 1500,
+    "next": []
+  },
+  "Dafeiyu@ClickEpisode0Card": {
+    "algorithm": "OcrDetect",
+    "text": ["PART.1", "PART1", "黑暗时代"],
+    "roi": [730, 360, 320, 190],
+    "action": "ClickRect",
+    "specificRect": [895, 430, 1, 1],
+    "postDelay": 1500,
+    "next": ["Stop"]
+  },
+  "Dafeiyu@EnterThemeForEp0": {
+    "baseTask": "StageTheme",
+    "template": "StageTheme.png",
+    "next": ["Dafeiyu@ClickEpisode0Card", "Stop"]
+  },
+  "Dafeiyu@Episode0": {
+    "algorithm": "JustReturn",
+    "next": ["Dafeiyu@ClickEpisode0Card", "Dafeiyu@EnterThemeForEp0", "Stop"]
+  },
+  "Dafeiyu@ClickEpisode1Card": {
+    "algorithm": "OcrDetect",
+    "text": ["黑暗时", "PART.2", "PART2", "EVIL"],
+    "roi": [1085, 360, 195, 190],
+    "action": "ClickRect",
+    "specificRect": [1180, 430, 1, 1],
+    "postDelay": 1500,
+    "next": ["Stop"]
+  },
+  "Dafeiyu@EnterThemeForEp1": {
+    "baseTask": "StageTheme",
+    "template": "StageTheme.png",
+    "next": ["Dafeiyu@ClickEpisode1Card", "Stop"]
+  },
+  "Dafeiyu@Episode1": {
+    "algorithm": "JustReturn",
+    "next": ["Dafeiyu@ClickEpisode1Card", "Dafeiyu@EnterThemeForEp1", "Stop"]
+  },
+  "BattleStart": {
+    "Doc": "base_task",
+    "template": "empty.png",
+    "action": "ClickSelf",
+    "roi": [989, 318, 232, 374],
+    "postDelay": 4000,
+    "next": [
+      "Dafeiyu@SkipPlotConfirmTpl",
+      "Dafeiyu@SkipPlotConfirmOCR",
+      "SkipThePreBattlePlot",
+      "Dafeiyu@SkipPlotOCR",
+      "Dafeiyu@BattleBeginProbe",
+      "Dafeiyu@WaitBattleLoad"
+    ]
+  },
+  "BattleStartNormal": {
+    "baseTask": "BattleStart",
+    "template": "BattleStartNormal.png",
+    "next": [
+      "Dafeiyu@SkipPlotConfirmTpl",
+      "Dafeiyu@SkipPlotConfirmOCR",
+      "SkipThePreBattlePlot",
+      "Dafeiyu@SkipPlotOCR",
+      "Dafeiyu@BattleBeginProbe",
+      "Dafeiyu@WaitBattleLoad"
+    ]
+  },
+  "Dafeiyu@WaitBattleLoad": {
+    "algorithm": "JustReturn",
+    "action": "DoNothing",
+    "postDelay": 800,
+    "maxTimes": 35,
+    "next": [
+      "Dafeiyu@SkipPlotConfirmTpl",
+      "Dafeiyu@SkipPlotConfirmOCR",
+      "SkipThePreBattlePlot",
+      "Dafeiyu@SkipPlotOCR",
+      "Dafeiyu@BattleBeginProbe",
+      "Dafeiyu@WaitBattleLoad"
+    ],
+    "exceededNext": ["Stop"]
+  },
+  "SkipThePreBattlePlot": {
+    "template": "SkipThePreBattlePlot.png",
+    "action": "ClickSelf",
+    "roi": [1096, 0, 182, 131],
+    "maskRange": [100, 255],
+    "postDelay": 700,
+    "maxTimes": 12,
+    "next": [
+      "Dafeiyu@SkipPlotConfirmTpl",
+      "Dafeiyu@SkipPlotConfirmOCR",
+      "SkipThePreBattlePlot",
+      "Dafeiyu@SkipPlotOCR",
+      "Dafeiyu@BattleBeginProbe",
+      "Dafeiyu@WaitBattleLoad"
+    ],
+    "exceededNext": ["Stop"]
+  },
+  "Dafeiyu@SkipPlotOCR": {
+    "algorithm": "OcrDetect",
+    "text": ["跳过", "SKIP"],
+    "roi": [1096, 0, 182, 131],
+    "action": "ClickSelf",
+    "postDelay": 700,
+    "maxTimes": 12,
+    "next": [
+      "Dafeiyu@SkipPlotConfirmTpl",
+      "Dafeiyu@SkipPlotConfirmOCR",
+      "SkipThePreBattlePlot",
+      "Dafeiyu@SkipPlotOCR",
+      "Dafeiyu@BattleBeginProbe",
+      "Dafeiyu@WaitBattleLoad"
+    ],
+    "exceededNext": ["Stop"]
+  },
+  "Dafeiyu@SkipPlotConfirmTpl": {
+    "template": "SkipThePreBattlePlotConfirm.png",
+    "action": "ClickSelf",
+    "roi": [721, 290, 149, 244],
+    "templThreshold": 0.75,
+    "postDelay": 700,
+    "maxTimes": 10,
+    "next": [
+      "Dafeiyu@SkipPlotConfirmTpl",
+      "Dafeiyu@SkipPlotConfirmOCR",
+      "SkipThePreBattlePlot",
+      "Dafeiyu@SkipPlotOCR",
+      "BattleOfficiallyBegin",
+      "Dafeiyu@WaitBattleLoad"
+    ],
+    "exceededNext": ["Stop"]
+  },
+  "Dafeiyu@SkipPlotConfirmOCR": {
+    "algorithm": "OcrDetect",
+    "text": ["是否跳过", "跳过剧情"],
+    "roi": [480, 310, 320, 100],
+    "action": "ClickRect",
+    "specificRect": [779, 343, 36, 36],
+    "postDelay": 700,
+    "maxTimes": 10,
+    "next": [
+      "Dafeiyu@SkipPlotConfirmTpl",
+      "Dafeiyu@SkipPlotConfirmOCR",
+      "SkipThePreBattlePlot",
+      "Dafeiyu@SkipPlotOCR",
+      "BattleOfficiallyBegin",
+      "Dafeiyu@WaitBattleLoad"
+    ],
+    "exceededNext": ["Stop"]
+  },
+  "Dafeiyu@BattleBeginProbe": {
+    "template": "BattleOfficiallyBegin.png",
+    "roi": [1165, 20, 75, 65],
+    "maskRange": [100, 255],
+    "templThreshold": 0.7,
+    "action": "DoNothing",
+    "postDelay": 1400,
+    "maxTimes": 6,
+    "next": [
+      "Dafeiyu@SkipPlotConfirmTpl",
+      "Dafeiyu@SkipPlotConfirmOCR",
+      "SkipThePreBattlePlot",
+      "Dafeiyu@SkipPlotOCR",
+      "BattleOfficiallyBegin",
+      "Dafeiyu@WaitBattleLoad"
+    ],
+    "exceededNext": ["Stop"]
+  },
+  "Dafeiyu@EnterStageLS": {
+    "baseTask": "StageEntries",
+    "template": "StageLS.png",
+    "postDelay": 1500,
+    "next": ["Stop"]
+  },
+  "Dafeiyu@SwipeRightToSupplyLS": {
+    "baseTask": "SwipeToTheRight",
+    "preDelay": 400,
+    "postDelay": 800,
+    "maxTimes": 4,
+    "next": ["Dafeiyu@EnterStageLS", "Dafeiyu@SwipeRightToSupplyLS"]
+  },
+  "Dafeiyu@SwipeToSupplyLS": {
+    "baseTask": "SwipeToTheLeft",
+    "preDelay": 400,
+    "postDelay": 800,
+    "maxTimes": 4,
+    "next": ["Dafeiyu@EnterStageLS", "Dafeiyu@SwipeToSupplyLS"],
+    "exceededNext": ["Dafeiyu@SwipeRightToSupplyLS"]
+  },
+  "Dafeiyu@GoSupplyLS": {
+    "baseTask": "ResourceStages",
+    "next": ["Dafeiyu@EnterStageLS", "Dafeiyu@SwipeToSupplyLS"]
+  },
+  "Dafeiyu@EnterStageCE": {
+    "baseTask": "StageEntries",
+    "template": "StageCE.png",
+    "postDelay": 1500,
+    "next": ["Stop"]
+  },
+  "Dafeiyu@SwipeRightToSupplyCE": {
+    "baseTask": "SwipeToTheRight",
+    "preDelay": 400,
+    "postDelay": 800,
+    "maxTimes": 4,
+    "next": ["Dafeiyu@EnterStageCE", "Dafeiyu@SwipeRightToSupplyCE"]
+  },
+  "Dafeiyu@SwipeToSupplyCE": {
+    "baseTask": "SwipeToTheLeft",
+    "preDelay": 400,
+    "postDelay": 800,
+    "maxTimes": 4,
+    "next": ["Dafeiyu@EnterStageCE", "Dafeiyu@SwipeToSupplyCE"],
+    "exceededNext": ["Dafeiyu@SwipeRightToSupplyCE"]
+  },
+  "Dafeiyu@GoSupplyCE": {
+    "baseTask": "ResourceStages",
+    "next": ["Dafeiyu@EnterStageCE", "Dafeiyu@SwipeToSupplyCE"]
+  },
+  "Dafeiyu@EnterStageSK": {
+    "baseTask": "StageEntries",
+    "template": "StageSK.png",
+    "postDelay": 1500,
+    "next": ["Stop"]
+  },
+  "Dafeiyu@SwipeRightToSupplySK": {
+    "baseTask": "SwipeToTheRight",
+    "preDelay": 400,
+    "postDelay": 800,
+    "maxTimes": 4,
+    "next": ["Dafeiyu@EnterStageSK", "Dafeiyu@SwipeRightToSupplySK"]
+  },
+  "Dafeiyu@SwipeToSupplySK": {
+    "baseTask": "SwipeToTheLeft",
+    "preDelay": 400,
+    "postDelay": 800,
+    "maxTimes": 4,
+    "next": ["Dafeiyu@EnterStageSK", "Dafeiyu@SwipeToSupplySK"],
+    "exceededNext": ["Dafeiyu@SwipeRightToSupplySK"]
+  },
+  "Dafeiyu@GoSupplySK": {
+    "baseTask": "ResourceStages",
+    "next": ["Dafeiyu@EnterStageSK", "Dafeiyu@SwipeToSupplySK"]
+  },
+  "Dafeiyu@EnterStageAP": {
+    "baseTask": "StageEntries",
+    "template": "StageAP.png",
+    "postDelay": 1500,
+    "next": ["Stop"]
+  },
+  "Dafeiyu@SwipeRightToSupplyAP": {
+    "baseTask": "SwipeToTheRight",
+    "preDelay": 400,
+    "postDelay": 800,
+    "maxTimes": 4,
+    "next": ["Dafeiyu@EnterStageAP", "Dafeiyu@SwipeRightToSupplyAP"]
+  },
+  "Dafeiyu@SwipeToSupplyAP": {
+    "baseTask": "SwipeToTheLeft",
+    "preDelay": 400,
+    "postDelay": 800,
+    "maxTimes": 4,
+    "next": ["Dafeiyu@EnterStageAP", "Dafeiyu@SwipeToSupplyAP"],
+    "exceededNext": ["Dafeiyu@SwipeRightToSupplyAP"]
+  },
+  "Dafeiyu@GoSupplyAP": {
+    "baseTask": "ResourceStages",
+    "next": ["Dafeiyu@EnterStageAP", "Dafeiyu@SwipeToSupplyAP"]
+  },
+  "Dafeiyu@EnterStageCA": {
+    "baseTask": "StageEntries",
+    "template": "StageCA.png",
+    "postDelay": 1500,
+    "next": ["Stop"]
+  },
+  "Dafeiyu@SwipeRightToSupplyCA": {
+    "baseTask": "SwipeToTheRight",
+    "preDelay": 400,
+    "postDelay": 800,
+    "maxTimes": 4,
+    "next": ["Dafeiyu@EnterStageCA", "Dafeiyu@SwipeRightToSupplyCA"]
+  },
+  "Dafeiyu@SwipeToSupplyCA": {
+    "baseTask": "SwipeToTheLeft",
+    "preDelay": 400,
+    "postDelay": 800,
+    "maxTimes": 4,
+    "next": ["Dafeiyu@EnterStageCA", "Dafeiyu@SwipeToSupplyCA"],
+    "exceededNext": ["Dafeiyu@SwipeRightToSupplyCA"]
+  },
+  "Dafeiyu@GoSupplyCA": {
+    "baseTask": "ResourceStages",
+    "next": ["Dafeiyu@EnterStageCA", "Dafeiyu@SwipeToSupplyCA"]
+  }
+}
