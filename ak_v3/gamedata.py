@@ -801,6 +801,18 @@ class GameDataIndex:
                 return {"prev": prev_s, "next": next_s}
         return {"prev": None, "next": None}
 
+    def main_stages_from(self, stage_query: str) -> tuple[str, list[dict[str, Any]]]:
+        """Return ``(canonical_code, playable_main_tail)`` starting from ``stage_query`` inclusive."""
+        stage = self.lookup_stage(stage_query)
+        if stage is None:
+            return "", []
+        target_code = _key(stage.get("code", ""))
+        playable = self._playable_main_stages(include_tutorials=True, include_story=False, include_sub=False)
+        for idx, row in enumerate(playable):
+            if _key(row.get("code", "")) == target_code:
+                return str(row.get("code") or ""), [deepcopy(s) for s in playable[idx:]]
+        return "", []
+
     def campaign_frontier(
         self,
         cleared_codes: Iterable[str],

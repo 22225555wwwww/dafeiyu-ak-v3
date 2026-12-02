@@ -1171,6 +1171,13 @@ class LocalMissionOrchestrator:
                 is_predefined=stage_is_predefined,
                 mechanics_hint=mechanics_hint,
             )
+            if running_item.kind == "push_stage" and category == FailureCategory.NAV_FAILED.value and target:
+                ledger = getattr(self.memory, "ledger", None)
+                if ledger is not None and callable(getattr(ledger, "invalidate_fields", None)):
+                    try:
+                        ledger.invalidate_fields(("current_main_stage",), reason=f"nav_failed:{target}")
+                    except Exception:
+                        pass
             err_text = res.error or ""
             if category == FailureCategory.AUTH_OR_GUARD_HALTED.value:
                 report_status = "paused_auth" if _AUTH_ERROR_RE.search(err_text) else "paused_guard"

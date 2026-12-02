@@ -11,7 +11,7 @@ from enum import Enum
 from typing import Any, Literal, Protocol, runtime_checkable
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 # ============================================================================
@@ -227,9 +227,19 @@ class HandCardSlot(BaseModel):
     cost: int | None = None
     affordable: bool | None = None  # None when unknown; NEVER blindly True!
     dimmed: bool = False
+    on_cooldown: bool = False
+    deployable: bool = False
     profession: str = ""
     placement: str = ""
     signature: str = ""  # lightweight visual patch hash for landing delta check
+
+    @model_validator(mode="after")
+    def _sync_deployable(self) -> "HandCardSlot":
+        if "deployable" not in self.model_fields_set:
+            self.deployable = bool(
+                self.affordable is True and not self.on_cooldown and not self.dimmed
+            )
+        return self
 
 
 class BattleObservation(BaseModel):
@@ -431,6 +441,9 @@ class RuntimeStatusResponse(BaseModel):
     phase: AutonomyPhase = AutonomyPhase.IDLE
     current_objective: str = ""
     pending_objective: str = ""
+    queued_objectives: list[str] = Field(default_factory=list)
+    resume_objective: str = ""
+    autonomous_mode: bool = True
     last_step: str = ""
     last_diary: str = ""
     next_wake_at: str = ""
@@ -441,6 +454,8 @@ class RuntimeStatusResponse(BaseModel):
     model: str = ""
     device_connected: bool = False
     maa_mode: str = "unknown"
+    mission_queue_active: list[dict[str, Any]] = Field(default_factory=list)
+    campaign_milestone: dict[str, Any] = Field(default_factory=dict)
     config: RuntimeConfig = Field(default_factory=RuntimeConfig)
     guard: GuardStatus = Field(default_factory=GuardStatus)
 

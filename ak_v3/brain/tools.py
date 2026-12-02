@@ -124,6 +124,7 @@ class BattleEngineProtocol(Protocol):
         until_end: bool = False,
         ensure_2x: bool = True,
         auto_skill: bool = True,
+        wake_on_deployable_change: bool | None = None,
     ) -> ToolResult: ...
     def battle_export_copilot(self, stage_code: str, name: str = "") -> ToolResult: ...
 
@@ -406,8 +407,9 @@ class ToolRegistry:
                 "battle_wait",
                 (
                     "取消暂停并超快轮询战斗 HUD（自动开启 2X 倍速，并默认 auto_skill=true 在监测到已部署干员技能就绪时自动释放）。"
-                    "布阵期用 until_dp 等费（max_seconds<=30）；"
-                    "阵型摆完挂机收尾时请直接传 until_end=true（max_seconds=120~180），一路盯到结算、"
+                    "布阵/等再部署或教学发卡期用 max_seconds=20~30 配合 wake_on_deployable_change=true（常规等待默认开启），"
+                    "一旦出现新的可部署干员（费用够、冷却转好或新增手牌）即自动暂停唤醒；若要跳过低费卡专心等特定 until_dp，可设 wake_on_deployable_change=false。"
+                    "阵型摆完挂机收尾时请直接传 until_end=true（max_seconds=120~180，此时 wake_on_deployable_change 默认为 false），一路盯到结算、"
                     "弹窗/剧情中断、漏怪掉血或干员减员才暂停返回，不要反复短等查岗。"
                 ),
                 {
@@ -418,6 +420,7 @@ class ToolRegistry:
                     "until_end": {"type": "boolean", "default": False},
                     "ensure_2x": {"type": "boolean", "default": True},
                     "auto_skill": {"type": "boolean", "default": True},
+                    "wake_on_deployable_change": {"type": "boolean"},
                 },
                 required=["stage_code"],
             ),
@@ -842,6 +845,7 @@ class ToolRegistry:
             until_end = bool(args.get("until_end", False))
             ensure_2x = bool(args.get("ensure_2x", True))
             auto_skill = bool(args.get("auto_skill", True))
+            raw_wake = args.get("wake_on_deployable_change")
             default_max = 120.0 if until_end else 8.0
             raw_max = args.get("max_seconds")
             max_seconds = max(0.5, min(180.0, float(default_max if raw_max is None else raw_max)))
@@ -855,12 +859,15 @@ class ToolRegistry:
             }
             try:
                 sig = inspect.signature(self.battle_engine.battle_wait)
-                if "auto_skill" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
+                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                if "auto_skill" in sig.parameters or has_varkw:
                     wait_kwargs["auto_skill"] = auto_skill
+                if raw_wake is not None and ("wake_on_deployable_change" in sig.parameters or has_varkw):
+                    wait_kwargs["wake_on_deployable_change"] = bool(raw_wake)
             except (TypeError, ValueError):
                 wait_kwargs["auto_skill"] = auto_skill
+                if raw_wake is not None:
+                    wait_kwargs["wake_on_deployable_change"] = bool(raw_wake)
             return self.battle_engine.battle_wait(**wait_kwargs)
 
         if name == "battle_export_copilot":

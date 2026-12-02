@@ -1659,3 +1659,105 @@ class TestAutonomousRuntime:
             assert idle_daily_done.wait(timeout=2.0)
         finally:
             runtime.close()
+
+    def test_strategic_mode_keeps_rescue_battle_continue_inside_rescue(self, tmp_path: Path) -> None:
+        from ak_v3.brain.react_agent import CycleResult
+
+        runtime, mocks = self._build_runtime(tmp_path)
+        runtime.update_config({"strategic_mode": True, "inter_cycle_seconds": 0})
+        seen_calls: list[dict[str, Any]] = []
+        done = threading.Event()
+
+        def fake_run_cycle(
+            objective: str = "",
+            *,
+            max_steps: int = 32,
+            mode: str = "full",
+            auto_exit_on_safe_scene: bool = True,
+            rescue_reason: str = "",
+            **kwargs: Any,
+        ) -> CycleResult:
+            seen_calls.append(
+                {
+                    "mode": mode,
+                    "auto_exit": auto_exit_on_safe_scene,
+                    "rescue_reason": rescue_reason,
+                }
+            )
+            step = len(seen_calls)
+            if step == 1:
+                return CycleResult(
+                    phase=AutonomyPhase.IDLE,
+                    outcome="need_rescue",
+                    summary="需要救援处理 TR-10",
+                    rescue_reason="TR-10 教学关残局",
+                )
+            if step == 2:
+                return CycleResult(
+                    phase=AutonomyPhase.IDLE,
+                    outcome="battle_continue",
+                    summary="战斗还在继续，已暂停准备无缝续打",
+                )
+            if step == 3:
+                return CycleResult(
+                    phase=AutonomyPhase.IDLE,
+                    outcome="rescue_resolved",
+                    summary="TR-10 已顺利打完",
+                )
+            done.set()
+            runtime.stop()
+            return CycleResult(
+                phase=AutonomyPhase.IDLE,
+                outcome="completed",
+                summary="全部完成",
+            )
+
+        runtime.agent.run_cycle = fake_run_cycle  # type: ignore[method-assign]
+        try:
+            runtime.start(objective="推进 TR-10", continuous=True)
+            assert done.wait(timeout=3.0)
+            deadline = time.monotonic() + 2.0
+            while runtime.get_status().busy and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert [c["mode"] for c in seen_calls[:4]] == ["strategic", "rescue", "rescue", "strategic"]
+            assert seen_calls[1]["auto_exit"] is False
+            assert seen_calls[2]["auto_exit"] is False
+            assert seen_calls[2]["rescue_reason"] == "TR-10 教学关残局"
+
+            # Verify battle_continue_streak cap (< 4): 1 initial Rescue + 4 continued Rescue cycles (5 Rescue total), then exits!
+            seen_calls.clear()
+            done_cap = threading.Event()
+
+            def fake_cap_cycle(
+                objective: str = "",
+                *,
+                mode: str = "full",
+                auto_exit_on_safe_scene: bool = True,
+                rescue_reason: str = "",
+                **kwargs: Any,
+            ) -> CycleResult:
+                seen_calls.append({"mode": mode})
+                if len(seen_calls) == 1:
+                    return CycleResult(
+                        phase=AutonomyPhase.IDLE,
+                        outcome="need_rescue",
+                        summary="进图救援",
+                        rescue_reason="TR-10",
+                    )
+                if len(seen_calls) >= 6:
+                    done_cap.set()
+                return CycleResult(
+                    phase=AutonomyPhase.IDLE,
+                    outcome="battle_continue",
+                    summary="战斗还在继续",
+                )
+
+            runtime.agent.run_cycle = fake_cap_cycle  # type: ignore[method-assign]
+            runtime.start(objective="推进 TR-10 上限", continuous=False)
+            assert done_cap.wait(timeout=3.0)
+            deadline = time.monotonic() + 2.0
+            while runtime.get_status().busy and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert [c["mode"] for c in seen_calls] == ["strategic", "rescue", "rescue", "rescue", "rescue", "rescue"]
+        finally:
+            runtime.close()

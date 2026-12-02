@@ -88,6 +88,18 @@ def _load_default_json(path_str: str) -> dict[str, Any]:
     return {}
 
 
+@lru_cache(maxsize=1)
+def _fallback_gamedata() -> Any | None:
+    if (_REPO_DATA_DIR / "stages_compact.json").is_file() and (_REPO_DATA_DIR / "operators_compact.json").is_file():
+        try:
+            from ak_v3.gamedata import GameDataIndex
+
+            return GameDataIndex(_REPO_DATA_DIR)
+        except Exception:
+            return None
+    return None
+
+
 def _default_rules() -> dict[str, Any]:
     return _load_default_json(str(_REPO_DATA_DIR / "progression_rules_compact.json"))
 
@@ -260,11 +272,14 @@ class LedgerSnapshot:
             prefix = "推算" if rec.status == "estimated" else "实测"
             return f"{prefix} {_age_label(rec.verified_at, dt_now)}"
 
+        main_rec = self.fields.get("current_main_stage")
         return {
             "revision": self.revision,
             "account_epoch": self.account_epoch,
             "server": self.server,
             "current_main_stage": snap.current_main_stage or "未知",
+            "stage_tag": _tag("current_main_stage"),
+            "stage_source": main_rec.source if main_rec is not None else "",
             "doctor_level": snap.doctor_level,
             "sanity": f"{snap.sanity_cur}/{snap.sanity_max}",
             "sanity_tag": _tag("sanity_cur"),
@@ -1638,6 +1653,108 @@ class AccountLedgerService:
             self._mirror_legacy_cleared()
             return True
         return False
+
+    def reconcile_main_stage(
+        self,
+        stage_code: str,
+        *,
+        source: str,
+        confidence: float = 0.9,
+        frame_seq: int = 0,
+        account_epoch: int | None = None,
+        device_op_seq: int | None = None,
+        reason: str = "home_progress_reconcile",
+    ) -> dict[str, Any]:
+        """Reconcile authoritative uncleared main-story node and retract contradictory main-line clears."""
+        gd = self.gamedata if (self.gamedata is not None and callable(getattr(self.gamedata, "main_stages_from", None))) else _fallback_gamedata()
+        canonical = ""
+        tail: list[dict[str, Any]] = []
+        if gd is not None and callable(getattr(gd, "main_stages_from", None)):
+            canonical, tail = gd.main_stages_from(str(stage_code or "").strip())
+
+        if not canonical or not tail:
+            with self._tx(write=True) as conn:
+                rev = self._meta_int(conn, "revision", 0)
+                epoch = self._meta_int(conn, "account_epoch", 1)
+                self._audit(
+                    conn,
+                    revision=rev,
+                    epoch=epoch,
+                    action="reconcile_main_stage",
+                    decision="rejected",
+                    reason=f"invalid or non-mainline stage_code={stage_code!r}",
+                    source=source,
+                )
+            return {"ok": False, "error": f"无效主线/教学关卡代号：{stage_code!r}"}
+
+        tail_ids = {str(s.get("stage_id") or "").strip() for s in tail if s.get("stage_id")}
+        tail_codes = {_norm_stage_code(str(s.get("code") or "")) for s in tail if s.get("code")}
+        now_s = _utc_iso()
+        retracted: list[str] = []
+
+        with self._tx(write=True) as conn:
+            ok, msg = self._check_epoch_and_idempotency(
+                conn,
+                action="reconcile_main_stage",
+                account_epoch=account_epoch,
+                device_op_seq=device_op_seq,
+                idempotency_key="",
+                source=source,
+            )
+            if not ok:
+                return {"ok": False, "error": msg, "revision": self._meta_int(conn, "revision", 0)}
+
+            server = self._meta_str(conn, "server", "CN_Official")
+            epoch = self._meta_int(conn, "account_epoch", 1)
+            rev = self._bump_revision(conn)
+
+            self._upsert_field(
+                conn,
+                field="current_main_stage",
+                value=canonical,
+                status="verified",
+                source=source,
+                confidence=float(confidence),
+                verified_at=now_s,
+                evidence_seq=int(device_op_seq or 0),
+                frame_seq=int(frame_seq),
+                epoch=epoch,
+                revision=rev,
+            )
+
+            rows = conn.execute(
+                "SELECT stage_id, stage_code FROM stage_facts WHERE server = ? AND mode = 'normal'",
+                (server,),
+            ).fetchall()
+            for r in rows:
+                sid = str(r["stage_id"] or "").strip()
+                scode = _norm_stage_code(str(r["stage_code"] or ""))
+                if sid in tail_ids or scode in tail_codes:
+                    conn.execute(
+                        "DELETE FROM stage_facts WHERE server = ? AND stage_id = ? AND mode = 'normal'",
+                        (server, sid),
+                    )
+                    retracted.append(str(r["stage_code"] or sid))
+
+            self._audit(
+                conn,
+                revision=rev,
+                epoch=epoch,
+                action="reconcile_main_stage",
+                decision="committed",
+                reason=reason,
+                source=source,
+                payload={"current_main_stage": canonical, "retracted_stages": retracted},
+            )
+
+        self._mirror_legacy_snapshot()
+        self._mirror_legacy_cleared()
+        return {
+            "ok": True,
+            "current_main_stage": canonical,
+            "retracted_stages": retracted,
+            "revision": rev,
+        }
 
     def rebind_account(
         self,

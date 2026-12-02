@@ -59,6 +59,47 @@ _GROUP_CMD_PREFIXES = ("群友自然语言指令：", "群友自然语言指挥�
 _SCHEDULED_DAILY_PREFIX = "定时日常任务（"
 _DAILY_CATCHUP_WINDOW_MIN = 30
 _DAILY_TIME_RE = re.compile(r"^(\d{1,2})[:：](\d{2})$")
+_STAGE_TARGET_RE = re.compile(r"\b(?:TR-\d+|LS-\d+|CE-\d+|AP-\d+|CA-\d+|SK-\d+|[SH]?\d+-\d+)\b", re.IGNORECASE)
+_AUTONOMOUS_RESET_CUES = (
+    "全权自主",
+    "自由发挥",
+    "全权自主托管",
+    "取消指令",
+    "回归自主",
+    "恢复自主",
+    "切回自主",
+)
+_REPEAT_FARM_CUES = ("刷", "连刷", "重复", "再打", "挂机", "复刷", "多打")
+_BOUNDED_ACTION_CUES = (
+    "扫box",
+    "扫描box",
+    "扫描干员",
+    "扫仓库",
+    "扫描仓库",
+    "做日常",
+    "清日常",
+    "日常领奖",
+    "领奖",
+    "领邮件",
+    "邮箱",
+    "收菜",
+    "基建",
+    "公招",
+    "信用商店",
+    "买信用",
+    "校准",
+    "重扫",
+    "查局面",
+    "查看当前局面",
+    "看一眼",
+    "抽卡",
+    "十连",
+    "单抽",
+    "升到",
+    "升级",
+    "精一",
+    "精二",
+)
 _PERSISTENT_GROUP_MARKERS = (
     "长期养号目标",
     "update_goals",
@@ -115,6 +156,65 @@ def _is_generic_push_command(objective: str) -> bool:
         or "主线未通关新关" in clean
         or ("全自动托管" in clean and "重点：" not in clean)
     )
+
+
+def _is_pure_autonomous_command(objective: str) -> bool:
+    clean = str(objective or "").strip()
+    if not clean or clean == _DEFAULT_AUTONOMY_OBJECTIVE:
+        return True
+    if _STAGE_TARGET_RE.search(clean):
+        return False
+    low = clean.lower()
+    if any(cue in low for cue in _BOUNDED_ACTION_CUES):
+        return False
+    return any(cue in clean for cue in _AUTONOMOUS_RESET_CUES)
+
+
+def _is_bounded_user_directive(objective: str) -> bool:
+    """Return True if ``objective`` is a finite user request that should auto-release back to autonomous mode."""
+    clean = str(objective or "").strip()
+    if not clean or clean == _DEFAULT_AUTONOMY_OBJECTIVE:
+        return False
+    if _is_pure_autonomous_command(clean):
+        return False
+    if _is_oneshot_group_command(clean):
+        return True
+    if _STAGE_TARGET_RE.search(clean):
+        return True
+    low = clean.lower()
+    return any(cue in low for cue in _BOUNDED_ACTION_CUES)
+
+
+def _targeted_stages_satisfied(objective: str, gamedata: Any, memory: Any) -> list[str]:
+    """Return canonical stage codes if every explicitly targeted stage in ``objective`` is now cleared."""
+    clean = str(objective or "").strip()
+    if not clean or any(cue in clean for cue in _REPEAT_FARM_CUES):
+        return []
+    raw_tokens = [m.group(0).upper() for m in _STAGE_TARGET_RE.finditer(clean)]
+    if not raw_tokens:
+        return []
+
+    lookup_fn = getattr(gamedata, "lookup_stage", None)
+    targets: list[str] = []
+    for tok in raw_tokens:
+        code = tok
+        if callable(lookup_fn):
+            row = lookup_fn(tok)
+            if not isinstance(row, dict) or not row.get("code") or row.get("is_story_only"):
+                continue
+            code = str(row["code"])
+        if code not in targets:
+            targets.append(code)
+    if not targets:
+        return []
+
+    require_3star = ("3星" in clean) or ("三星" in clean) or ("3★" in clean)
+    cleared = (
+        set(memory.get_3star_cleared_stages())
+        if require_3star and hasattr(memory, "get_3star_cleared_stages")
+        else set(memory.get_cleared_stages())
+    )
+    return targets if all(code in cleared for code in targets) else []
 
 
 def _utc_now_iso() -> str:
@@ -201,6 +301,7 @@ class AutonomousRuntime:
         self._run_token: int = 0
         self._running: bool = False
         self._busy: bool = False
+        self._replan_interrupt: bool = False
         self._cycle_count: int = 0
         self._step_count: int = 0
         self._current_job: str = ""
@@ -414,8 +515,9 @@ class AutonomousRuntime:
         preempt: bool | None = None,
         persist_continuous: bool = True,
         preserve_queue: bool = False,
+        reset_objective: bool = False,
     ) -> dict[str, Any]:
-        """Start autonomous loop, queue group commands safely, or preempt immediately."""
+        """Start autonomous loop, queue group commands safely, switch to autonomous mode, or preempt immediately."""
         if self.guard.is_halted():
             reason = self.guard.status().halt_reason or "安全保护触发"
             with self._lock:
@@ -426,6 +528,10 @@ class AutonomousRuntime:
             return {"ok": False, "error": f"安全闸门已停机：{reason}"}
 
         clean_objective = str(objective or "").strip()
+        if clean_objective and _is_pure_autonomous_command(clean_objective) and not _is_group_command(clean_objective):
+            clean_objective = ""
+            reset_objective = True
+
         should_cancel_maa = False
         requeue_reply: dict[str, Any] | None = None
 
@@ -433,9 +539,52 @@ class AutonomousRuntime:
             cont = self._config.continuous if continuous is None else bool(continuous)
             thread_alive = self._thread is not None and self._thread.is_alive()
 
-            # Case 1: Already actively running -> queue or preempt if new objective provided.
+            # Case 1: Already actively running -> switch to autonomous, queue, or preempt if new objective provided.
             if self._running and thread_alive and self._config.enabled:
-                if clean_objective:
+                if reset_objective and not clean_objective:
+                    had_directive = bool(
+                        self._state.active_objective
+                        or self._state.pending_objective
+                        or self._state.queued_objectives
+                        or self._state.resume_objective
+                    )
+                    cfg_updates: dict[str, Any] = {"enabled": True}
+                    if persist_continuous:
+                        cfg_updates["continuous"] = cont
+                    self._config = self._config.model_copy(update=cfg_updates)
+                    self.memory.save_runtime_config(self._config)
+                    state_upd: dict[str, Any] = {
+                        "active_objective": "",
+                        "pending_objective": "",
+                        "queued_objectives": [],
+                        "resume_objective": "",
+                        "continuous": cont,
+                        "last_mission_report": None,
+                        "next_wake_at": "",
+                    }
+                    if preempt:
+                        state_upd["mission_queue"] = self._skip_pending_missions_locked()
+                        self._replan_interrupt = True
+                        self._stop_event.set()
+                        should_cancel_maa = self._is_maa_busy()
+                    elif not self._busy and self._state.phase == AutonomyPhase.SLEEPING:
+                        self._replan_interrupt = True
+                        self._stop_event.set()
+                    self._state = self._state.model_copy(update=state_upd)
+                    self.memory.save_runtime_state(self._state)
+                    msg = (
+                        "已清除定向指令，切回全权自主托管"
+                        if had_directive
+                        else "已在全权自主托管模式运行中"
+                    )
+                    self._emit_runtime_event("system", msg, {"autonomous_mode": True, "preempt": bool(preempt)})
+                    requeue_reply = {
+                        "ok": True,
+                        "requeued": False,
+                        "switched_to_autonomous": True,
+                        "message": msg,
+                    }
+                elif clean_objective:
                     use_preempt = bool(preempt) if preempt is not None else (not _is_group_command(clean_objective))
                     existing_queue = [
                         str(item).strip() for item in self._state.queued_objectives if str(item).strip()
@@ -474,10 +623,11 @@ class AutonomousRuntime:
                         if len(existing_queue) >= _MAX_QUEUED_OBJECTIVES:
                             existing_queue = existing_queue[-(_MAX_QUEUED_OBJECTIVES - 1) :]
                         existing_queue.append(clean_objective)
+                        cur_pending = str(self._state.pending_objective or "").strip()
                         self._state = self._state.model_copy(
                             update={
                                 "queued_objectives": existing_queue,
-                                "pending_objective": existing_queue[0],
+                                "pending_objective": cur_pending or existing_queue[0],
                                 "continuous": cont,
                                 "next_wake_at": "",
                             }
@@ -500,11 +650,10 @@ class AutonomousRuntime:
                             "message": f"已排入队列（第 {q_pos} 位），等当前战斗/步骤结束后立刻执行：{clean_objective}",
                         }
                     else:
-                        merged_queue = [clean_objective, *[q for q in existing_queue if q != clean_objective]]
-                        merged_queue = merged_queue[:_MAX_QUEUED_OBJECTIVES]
+                        filtered_queue = [q for q in existing_queue if q != clean_objective]
                         self._state = self._state.model_copy(
                             update={
-                                "queued_objectives": merged_queue,
+                                "queued_objectives": filtered_queue[:_MAX_QUEUED_OBJECTIVES],
                                 "pending_objective": clean_objective,
                                 "continuous": cont,
                                 "mission_queue": self._skip_pending_missions_locked(),
@@ -513,6 +662,7 @@ class AutonomousRuntime:
                             }
                         )
                         self.memory.save_runtime_state(self._state)
+                        self._replan_interrupt = True
                         self._stop_event.set()
                         should_cancel_maa = self._is_maa_busy()
                         requeue_msg = f"已插队新指令：{clean_objective}"
@@ -536,6 +686,7 @@ class AutonomousRuntime:
                 self._run_token += 1
                 token = self._run_token
                 self._stop_event = threading.Event()
+                self._replan_interrupt = False
                 cfg_updates = {"enabled": True}
                 if persist_continuous:
                     cfg_updates["continuous"] = cont
@@ -556,7 +707,9 @@ class AutonomousRuntime:
                             "last_mission_report": None,
                         }
                     )
-                    if clean_objective and clean_objective != str(self._state.active_objective or "").strip():
+                    if reset_objective or (
+                        clean_objective and clean_objective != str(self._state.active_objective or "").strip()
+                    ):
                         state_update["mission_queue"] = self._skip_pending_missions_locked()
                 self._state = self._state.model_copy(update=state_update)
                 self.memory.save_runtime_state(self._state)
@@ -587,10 +740,13 @@ class AutonomousRuntime:
 
     def _pop_next_queued_locked(self) -> str:
         queue = [str(item).strip() for item in self._state.queued_objectives if str(item).strip()]
-        if queue:
+        pend = str(self._state.pending_objective or "").strip()
+        if pend and (not queue or pend != queue[0]):
+            promoted = pend
+        elif queue:
             promoted = queue.pop(0)
         else:
-            promoted = str(self._state.pending_objective or "").strip()
+            promoted = pend
         next_pending = queue[0] if queue else ""
         resume_target = self._state.resume_objective
         if _is_oneshot_group_command(promoted) and not resume_target:
@@ -615,23 +771,103 @@ class AutonomousRuntime:
         self.memory.save_runtime_state(self._state)
         return promoted
 
-    def stop(self) -> dict[str, Any]:
+    def clear_objective(self, *, cancel_current: bool = False) -> dict[str, Any]:
+        """Clear sticky/queued manual directives without halting autonomous operation."""
+        should_cancel_maa = False
+        with self._lock:
+            old_obj = str(self._state.active_objective or "").strip()
+            was_running = bool(self._running and self._thread is not None and self._thread.is_alive())
+            updates: dict[str, Any] = {
+                "active_objective": "",
+                "pending_objective": "",
+                "queued_objectives": [],
+                "resume_objective": "",
+                "last_mission_report": None,
+                "next_wake_at": "",
+            }
+            if cancel_current or not was_running:
+                updates["mission_queue"] = self._skip_pending_missions_locked()
+            self._state = self._state.model_copy(update=updates)
+            self.memory.save_runtime_state(self._state)
+            if was_running and (cancel_current or self._state.phase == AutonomyPhase.SLEEPING):
+                self._replan_interrupt = True
+                self._stop_event.set()
+                if cancel_current:
+                    should_cancel_maa = self._is_maa_busy()
+
+        if should_cancel_maa:
+            self._cancel_maa_safely()
+
+        msg = (
+            f"已取消指令「{old_obj}」并回归全权自主模式"
+            if old_obj
+            else "已清空排队指令并处于全权自主模式"
+        )
+        self._emit_runtime_event("system", msg, {"cleared_objective": old_obj, "cancel_current": bool(cancel_current)})
+        return {"ok": True, "cleared": True, "cancelled_current": bool(cancel_current), "message": msg}
+
+    def remove_queued_objective(self, *, index: int | None = None, objective: str = "") -> dict[str, Any]:
+        """Remove a specific pending user directive from ``queued_objectives``."""
+        with self._lock:
+            queue = [str(item).strip() for item in self._state.queued_objectives if str(item).strip()]
+            removed = ""
+            if index is not None and 0 <= index < len(queue):
+                removed = queue.pop(index)
+            elif objective:
+                target = str(objective).strip()
+                if target in queue:
+                    queue.remove(target)
+                    removed = target
+            cur_pending = str(self._state.pending_objective or "").strip()
+            if not cur_pending or cur_pending == removed:
+                next_pending = queue[0] if queue else ""
+            else:
+                next_pending = cur_pending
+            self._state = self._state.model_copy(
+                update={
+                    "queued_objectives": queue,
+                    "pending_objective": next_pending,
+                }
+            )
+            self.memory.save_runtime_state(self._state)
+        if removed:
+            self._emit_runtime_event("system", f"已移出排队指令：{removed}", {"queued_objectives": queue})
+        return {"ok": True, "removed": removed, "queued_objectives": queue, "pending_objective": next_pending}
+
+    def clear_mission_queue(self) -> dict[str, Any]:
+        """Skip all pending/running items in LocalMissionOrchestrator's mission_queue."""
+        with self._lock:
+            pending_count = sum(1 for it in self._state.mission_queue if it.status in ("pending", "running"))
+            self._state = self._state.model_copy(
+                update={
+                    "mission_queue": self._skip_pending_missions_locked(),
+                    "last_mission_report": None,
+                }
+            )
+            self.memory.save_runtime_state(self._state)
+        msg = f"已清空本地任务队列（跳过 {pending_count} 项待执行任务）"
+        self._emit_runtime_event("system", msg, {"cleared_count": pending_count})
+        return {"ok": True, "cleared_count": pending_count, "message": msg}
+
+    def stop(self, *, clear_objective: bool = True) -> dict[str, Any]:
         """Stop autonomous loop immediately and cancel active MAA execution."""
         with self._lock:
             self._config = self._config.model_copy(update={"enabled": False})
             self.memory.save_runtime_config(self._config)
+            self._replan_interrupt = False
             self._stop_event.set()
-            self._state = self._state.model_copy(
-                update={
-                    "pending_objective": "",
-                    "queued_objectives": [],
-                    "resume_objective": "",
-                    "mission_queue": self._skip_pending_missions_locked(),
-                    "last_mission_report": None,
-                    "phase": AutonomyPhase.IDLE,
-                    "next_wake_at": "",
-                }
-            )
+            updates: dict[str, Any] = {
+                "pending_objective": "",
+                "queued_objectives": [],
+                "resume_objective": "",
+                "mission_queue": self._skip_pending_missions_locked(),
+                "last_mission_report": None,
+                "phase": AutonomyPhase.IDLE,
+                "next_wake_at": "",
+            }
+            if clear_objective:
+                updates["active_objective"] = ""
+            self._state = self._state.model_copy(update=updates)
             self.memory.save_runtime_state(self._state)
             self._current_job = ""
 
@@ -853,6 +1089,7 @@ class AutonomousRuntime:
         last_tracked_objective = ""
         last_failure_sig = ""
         same_failure_streak = 0
+        battle_continue_streak = 0
         set_stop = getattr(self.battle_engine, "set_stop_checker", None)
         if callable(set_stop):
             set_stop(stop_event.is_set)
@@ -863,20 +1100,58 @@ class AutonomousRuntime:
                         return
                     if self._state.queued_objectives or self._state.pending_objective:
                         self._pop_next_queued_locked()
+                        self._replan_interrupt = False
                         stop_event.clear()
                         pending_rescue_reason = ""
+                        battle_continue_streak = 0
+                        force_strategic_replan = False
+                        one_shot_strategic_cycles = 0
+                        last_failure_sig = ""
+                        same_failure_streak = 0
+                    elif self._config.enabled and self._replan_interrupt:
+                        self._replan_interrupt = False
+                        stop_event.clear()
+                        pending_rescue_reason = ""
+                        battle_continue_streak = 0
                         force_strategic_replan = False
                         one_shot_strategic_cycles = 0
                         last_failure_sig = ""
                         same_failure_streak = 0
                     elif stop_event.is_set() or not self._config.enabled:
                         break
+                    if (
+                        self._state.active_objective
+                        and self._state.continuous
+                        and not self.orchestrator.has_pending_missions()
+                    ):
+                        satisfied = _targeted_stages_satisfied(
+                            self._state.active_objective,
+                            self.gamedata,
+                            self.memory,
+                        )
+                        if satisfied:
+                            old_dir = self._state.active_objective
+                            restored = self._state.resume_objective or ""
+                            self._state = self._state.model_copy(
+                                update={
+                                    "active_objective": restored,
+                                    "resume_objective": "",
+                                    "last_mission_report": None,
+                                }
+                            )
+                            self.memory.save_runtime_state(self._state)
+                            self._emit_runtime_event(
+                                "system",
+                                f"定向指令「{old_dir}」目标关卡（{','.join(satisfied)}）已通关，自动回归全权自主推进",
+                                {"released_objective": old_dir, "satisfied_stages": satisfied},
+                            )
                     cur_obj = self._state.active_objective
                     if cur_obj != last_tracked_objective:
                         last_tracked_objective = cur_obj
                         one_shot_strategic_cycles = 0
                         last_failure_sig = ""
                         same_failure_streak = 0
+                        battle_continue_streak = 0
 
                     if self.guard.is_halted():
                         self._state = self._state.model_copy(
@@ -930,10 +1205,14 @@ class AutonomousRuntime:
                             )
                             self.memory.save_runtime_state(self._state)
 
-                        # Queued / preempted objective arrived during orchestrator execution -> promote immediately!
-                        if self._config.enabled and (self._state.queued_objectives or self._state.pending_objective):
+                        # Queued / preempted objective or manual cancel-to-autonomous arrived during orchestrator execution
+                        if self._config.enabled and (
+                            self._state.queued_objectives or self._state.pending_objective or self._replan_interrupt
+                        ):
+                            self._replan_interrupt = False
                             stop_event.clear()
                             pending_rescue_reason = ""
+                            battle_continue_streak = 0
                             force_strategic_replan = False
                             continue
 
@@ -979,6 +1258,32 @@ class AutonomousRuntime:
                                 and self.orchestrator.has_pending_missions()
                                 and not stop_event.is_set()
                             ):
+                                continue
+
+                            # Bounded user directive finished its local mission queue -> release back to autonomous!
+                            if (
+                                report.status == "completed"
+                                and not self.orchestrator.has_pending_missions()
+                                and self._state.continuous
+                                and self._config.enabled
+                                and not stop_event.is_set()
+                                and _is_bounded_user_directive(self._state.active_objective)
+                            ):
+                                old_dir = self._state.active_objective
+                                restored = self._state.resume_objective or ""
+                                self._state = self._state.model_copy(
+                                    update={
+                                        "active_objective": restored,
+                                        "resume_objective": "",
+                                        "last_mission_report": None,
+                                    }
+                                )
+                                self.memory.save_runtime_state(self._state)
+                                self._emit_runtime_event(
+                                    "system",
+                                    f"定向指令「{old_dir}」任务队列已全部完成，自动回归全权自主托管",
+                                    {"released_objective": old_dir},
+                                )
                                 continue
 
                             # Guard non-continuous (one-shot) runs against endless strategic ping-pong loops.
@@ -1033,7 +1338,9 @@ class AutonomousRuntime:
                     if "yield_requested" in sig_params:
                         run_kwargs["yield_requested"] = self._has_queued_objective
 
+                    active_rescue_reason = ""
                     if pending_rescue_reason and "mode" in sig_params:
+                        active_rescue_reason = pending_rescue_reason
                         run_kwargs["mode"] = "rescue"
                         run_kwargs["max_steps"] = min(12 if pending_rescue_auto_exit else 24, max_steps)
                         run_kwargs["rescue_reason"] = pending_rescue_reason
@@ -1086,9 +1393,15 @@ class AutonomousRuntime:
                     if state_updates:
                         self._state = self._state.model_copy(update=state_updates)
 
-                    # Queued / preempted objective arrived while cycle was running -> top of loop will promote next!
-                    if self._config.enabled and (self._state.queued_objectives or self._state.pending_objective):
+                    # Queued / preempted objective or manual cancel-to-autonomous arrived while cycle was running
+                    if self._config.enabled and (
+                        self._state.queued_objectives or self._state.pending_objective or self._replan_interrupt
+                    ):
+                        self._replan_interrupt = False
                         stop_event.clear()
+                        pending_rescue_reason = ""
+                        battle_continue_streak = 0
+                        force_strategic_replan = False
                         continue
 
                     if (
@@ -1096,9 +1409,27 @@ class AutonomousRuntime:
                         and self._config.enabled
                         and not stop_event.is_set()
                     ):
+                        battle_continue_streak = 0
                         pending_rescue_reason = getattr(outcome, "rescue_reason", "") or outcome.summary
                         pending_rescue_auto_exit = False
                         continue
+
+                    if (
+                        outcome.outcome == "battle_continue"
+                        and self._config.enabled
+                        and not stop_event.is_set()
+                        and battle_continue_streak < 4
+                    ):
+                        battle_continue_streak += 1
+                        if strategic_mode:
+                            pending_rescue_reason = (
+                                active_rescue_reason
+                                or "战斗仍在进行中（已自动暂停），继续在 Rescue Mode 无缝打完当前残局"
+                            )
+                            pending_rescue_auto_exit = False
+                        continue
+                    if outcome.outcome != "battle_continue":
+                        battle_continue_streak = 0
 
                     # Strategic brain enqueued local missions -> execute them right away with 0 sleep!
                     if (
@@ -1130,6 +1461,33 @@ class AutonomousRuntime:
                             "system",
                             f"群友单次指令已完成，自动恢复原自主运营目标：{restored}",
                             {"resumed_objective": restored},
+                        )
+                        continue
+
+                    if (
+                        self._config.enabled
+                        and not stop_event.is_set()
+                        and self._state.continuous
+                        and outcome.outcome == "completed"
+                        and outcome.phase == AutonomyPhase.IDLE
+                        and not self.orchestrator.has_pending_missions()
+                        and _is_bounded_user_directive(self._state.active_objective)
+                    ):
+                        old_dir = self._state.active_objective
+                        self._state = self._state.model_copy(
+                            update={
+                                "active_objective": "",
+                                "resume_objective": "",
+                                "last_mission_report": None,
+                                "phase": AutonomyPhase.RUNNING,
+                                "next_wake_at": "",
+                            }
+                        )
+                        self.memory.save_runtime_state(self._state)
+                        self._emit_runtime_event(
+                            "system",
+                            f"定向指令「{old_dir}」已达成，自动回归全权自主推进",
+                            {"released_objective": old_dir},
                         )
                         continue
 
@@ -1167,9 +1525,10 @@ class AutonomousRuntime:
                         break
 
                     if not self._state.continuous or not self._config.enabled or stop_event.is_set():
-                        self._state = self._state.model_copy(
-                            update={"phase": AutonomyPhase.IDLE, "next_wake_at": ""}
-                        )
+                        idle_updates: dict[str, Any] = {"phase": AutonomyPhase.IDLE, "next_wake_at": ""}
+                        if not self._state.continuous and outcome.outcome == "completed":
+                            idle_updates["active_objective"] = ""
+                        self._state = self._state.model_copy(update=idle_updates)
                         if not self._state.continuous:
                             self._config = self._config.model_copy(update={"enabled": False})
                             self.memory.save_runtime_config(self._config)
@@ -1214,7 +1573,41 @@ class AutonomousRuntime:
 
     def get_status(self) -> RuntimeStatusResponse:
         guard_status = self.guard.status()
+        campaign_info: dict[str, Any] = {}
+        load_cs = getattr(self.memory, "load_campaign_state", None)
+        if callable(load_cs):
+            try:
+                cs = load_cs()
+                if cs is not None and (getattr(cs, "active_milestone_id", "") or getattr(cs, "target_stage", "")):
+                    active_m = next(
+                        (m for m in getattr(cs, "milestones", []) if m.id == cs.active_milestone_id),
+                        None,
+                    )
+                    campaign_info = {
+                        "phase_label": getattr(cs, "phase_label", ""),
+                        "milestone_id": getattr(cs, "active_milestone_id", ""),
+                        "title": getattr(active_m, "title", "") if active_m is not None else "",
+                        "target_stage": getattr(cs, "target_stage", ""),
+                        "summary": getattr(cs, "last_strategy_summary", ""),
+                        "pending_user_decisions": list(getattr(cs, "pending_user_decisions", []) or []),
+                    }
+            except Exception:
+                campaign_info = {}
         with self._lock:
+            mq_items = list(self._state.mission_queue or [])
+            active_mq = [it for it in mq_items if it.status in ("running", "pending")]
+            recent_mq = [it for it in mq_items if it.status not in ("running", "pending")][-4:]
+            merged_mq = [*recent_mq, *active_mq][-8:]
+            serialized_mq = [
+                {
+                    "id": it.id,
+                    "kind": it.kind,
+                    "status": it.status,
+                    "target": self.orchestrator._mission_target(it),
+                    "attempts": it.attempts,
+                }
+                for it in merged_mq
+            ]
             return RuntimeStatusResponse(
                 ok=True,
                 running=self._running,
@@ -1222,6 +1615,9 @@ class AutonomousRuntime:
                 phase=self._state.phase,
                 current_objective=self._state.active_objective,
                 pending_objective=self._state.pending_objective,
+                queued_objectives=list(self._state.queued_objectives or []),
+                resume_objective=self._state.resume_objective,
+                autonomous_mode=(not bool(str(self._state.active_objective or "").strip())),
                 last_step=self._state.last_step,
                 last_diary=self._state.last_diary,
                 next_wake_at=self._state.next_wake_at,
@@ -1232,6 +1628,8 @@ class AutonomousRuntime:
                 model=str(getattr(self.llm_client, "model", "") or ""),
                 device_connected=bool(getattr(self.ctrl, "connected", False)),
                 maa_mode=str(getattr(self.maa_runner, "mode", "unknown") or "unknown"),
+                mission_queue_active=serialized_mq,
+                campaign_milestone=campaign_info,
                 config=self._config.model_copy(),
                 guard=guard_status,
             )

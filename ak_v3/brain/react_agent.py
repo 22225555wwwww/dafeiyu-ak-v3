@@ -575,7 +575,7 @@ class DafeiyuReActAgent:
             "3. 仅在 MAA 无法处理的强教学聚光灯交互时才用 `battle_*` 手操：一旦 `battle_observe(stage_code, auto_pause=true)` 返回 `sub_state=\"free_combat\"`，"
             "结合 `stage_brief` 与手牌职业/费用标注（如 `[A]先锋`、`[B]狙击`），立刻用 `battle_deploy(stage_code, card_slot=..., tile=[col,row], direction=\"left\"|\"right\"|\"up\"|\"down\")` 部署干员（双相机 view[1] 精确核验落地），"
             "**battle_observe 已包含完整坐标网格与手牌，严禁在战斗中刚调完 battle_observe 又去调 ui_observe 反复空截图！**"
-            "布阵期间用 `battle_wait(stage_code, until_dp=..., max_seconds=30)` 等费；**主力摆完挂机收尾时直接调 `battle_wait(stage_code, until_end=true, max_seconds=150, auto_skill=true)` 自动开启 2X 并实时监测点击所有就绪技能一路盯到结算**（严禁放下干员后不开技能干等导致团灭！若 `battle_observe` 提示 `ready_skill_tiles` 有就绪技能，立即调用 `battle_skill` 释放），按需用 `battle_retreat`；"
+            "布阵/等冷却/等教学发卡期间用 `battle_wait(stage_code, until_dp=..., max_seconds=30, wake_on_deployable_change=true)`（有新干员可下自动暂停唤醒，无需反复 3~6s 短等；跳过低费卡等大费则传 `wake_on_deployable_change=false`；红色 `[X]CD` 或 `on_cooldown=true` 干员正处于再部署冷却中不可部署）；**主力摆完挂机收尾时直接调 `battle_wait(stage_code, until_end=true, max_seconds=150, auto_skill=true)` 自动开启 2X 并实时监测点击所有就绪技能一路盯到结算**（严禁放下干员后不开技能干等导致团灭！若 `battle_observe` 提示 `ready_skill_tiles` 有就绪技能，立即调用 `battle_skill` 释放），按需用 `battle_retreat`；"
             "明日方舟完全支持在暂停态（PAUSE）直接调用 battle_deploy 部署干员；若部署失败或提示近战/高台不匹配，应核查干员定位与格子颜色（绿=地面melee、蓝=高台ranged）后直接在暂停态改选合适格位重试，严禁误判为“暂停不能部署”而解除暂停漏怪！"
             "严禁在自由战斗态只用 `ui_act(tap)` 点手牌而不部署！\n"
             "严禁在战斗未结算前调用 finish_cycle 休息或提前结束本轮，也严禁在自由战斗态调用 ui_act(wait) 干等——等费用或挂机收尾一律使用 battle_wait！\n"
@@ -604,6 +604,7 @@ class DafeiyuReActAgent:
             cleared_stages = ledger_snap.cleared_stage_codes()
             cleared_3star = ledger_snap.verified_3star_codes()
             quarantined_fields = set(ledger_snap.quarantined_fields)
+            stale_fields = set(ledger_snap.stale_fields)
             server = ledger_snap.server
         else:
             snap = self.memory.get_snapshot()
@@ -611,6 +612,7 @@ class DafeiyuReActAgent:
             cleared_stages = self.memory.get_cleared_stages()
             cleared_3star = self._get_3star_stages()
             quarantined_fields = set()
+            stale_fields = set()
             server = "CN_Official"
 
         depot = None
@@ -688,6 +690,7 @@ class DafeiyuReActAgent:
                     allow_orundum_gacha=guard_allow_gacha,
                     persist_campaign_state=True,
                     quarantined_fields=quarantined_fields,
+                    stale_fields=stale_fields,
                     all_resources_open=all_resources_open,
                     server=server,
                 )

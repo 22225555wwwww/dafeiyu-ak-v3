@@ -2783,3 +2783,247 @@ def test_native_fatal_chain_error_exits_while_running_and_retains_pause_diagnost
     rc, out, err = backend.run_cli(["copilot", str(job)], timeout_s=1)
     assert rc == 1
     assert "BattlePauseCancel" in out and "BattlePauseCancel" in err
+
+
+def test_hud_speed_2x_arrows_and_hand_cooldown_detection(tmp_path: Path) -> None:
+    """Verify _detect_speed_2x with >> arrows, indeterminate None safety, and red cooldown card detection."""
+    import cv2
+    from PIL import Image, ImageDraw, ImageFont
+    from ak_v3.perception.ocr import PPOCREngine
+
+    ocr = PPOCREngine(REPO_ROOT / "models" / "ocr", intra_threads=2)
+    assert ocr.ready
+    parser = BattleHUDParser(ocr=ocr)
+    font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 28) if Path("/System/Library/Fonts/Helvetica.ttc").is_file() else ImageFont.load_default()
+
+    # 1. White 2X on dark button with >> arrows below -> True (must NOT misread as '28' -> False!).
+    img_2x = Image.new("RGB", (SCREEN_WIDTH, SCREEN_HEIGHT), (45, 50, 56))
+    d2 = ImageDraw.Draw(img_2x)
+    d2.rectangle((1058, 22, 1138, 84), fill=(36, 40, 46))
+    d2.text((1074, 28), "2X", fill=(245, 245, 245), font=font)
+    # Draw white >> chevrons at y=60..76
+    d2.line((1076, 60, 1086, 68), fill=(245, 245, 245), width=3)
+    d2.line((1086, 68, 1076, 76), fill=(245, 245, 245), width=3)
+    d2.line((1092, 60, 1102, 68), fill=(245, 245, 245), width=3)
+    d2.line((1102, 68, 1092, 76), fill=(245, 245, 245), width=3)
+    bgr_2x = np.ascontiguousarray(np.asarray(img_2x)[:, :, ::-1])
+    assert parser._detect_speed_2x(bgr_2x) is True
+
+    # 2. White 1X with > arrow -> False.
+    img_1x = Image.new("RGB", (SCREEN_WIDTH, SCREEN_HEIGHT), (45, 50, 56))
+    d1 = ImageDraw.Draw(img_1x)
+    d1.rectangle((1058, 22, 1138, 84), fill=(36, 40, 46))
+    d1.text((1074, 28), "1X", fill=(245, 245, 245), font=font)
+    bgr_1x = np.ascontiguousarray(np.asarray(img_1x)[:, :, ::-1])
+    assert parser._detect_speed_2x(bgr_1x) is False
+
+    # 3. Indeterminate white geometric shapes inside speed ROI -> None (NEVER False!).
+    ambig = _frame((45, 50, 56))
+    cv2.rectangle(ambig, (1058, 22), (1138, 84), (36, 40, 46), -1)
+    cv2.circle(ambig, (1096, 54), 14, (240, 240, 240), 3)
+    assert parser._detect_speed_2x(ambig) is None
+
+    # 4. Dark crimson redeploy cooldown wash -> on_cooldown=True, deployable=False (even if dp >= cost);
+    #    normal reddish-brown card portrait stays on_cooldown=False, deployable=True!
+    cards_img = Image.new("RGB", (SCREEN_WIDTH, SCREEN_HEIGHT), (22, 26, 30))
+    dc = ImageDraw.Draw(cards_img)
+    font_cost = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 26) if Path("/System/Library/Fonts/Helvetica.ttc").is_file() else ImageFont.load_default()
+    # Slot A (1165..1279): crimson cooldown overlay (RGB ~ 86, 35, 33) + cost 15 + center timer "65.1"
+    dc.rectangle((1167, 586, 1277, 718), fill=(86, 35, 33))
+    dc.rectangle((1227, 588, 1277, 636), fill=(30, 18, 20))
+    dc.text((1234, 595), "15", fill=(245, 245, 245), font=font_cost)
+    dc.text((1192, 650), "65.1", fill=(250, 235, 235), font=font_cost)
+    # Slot B (1047..1161): bright warm-tinted operator card (not red cooldown wash!)
+    dc.rectangle((1049, 586, 1159, 718), fill=(185, 85, 70))
+    dc.ellipse((1069, 636, 1139, 710), fill=(240, 230, 210))
+    dc.rectangle((1109, 588, 1159, 636), fill=(18, 20, 24))
+    dc.text((1116, 595), "11", fill=(255, 255, 255), font=font_cost)
+
+    hand = parser.scan_hand_slots(np.ascontiguousarray(np.asarray(cards_img)[:, :, ::-1]), dp=21)
+    assert len(hand) == 2
+    assert hand[0].slot == "A" and hand[0].cost == 15 and hand[0].affordable is True
+    assert hand[0].on_cooldown is True and hand[0].deployable is False
+    assert hand[1].slot == "B" and hand[1].cost == 11 and hand[1].affordable is True
+    assert hand[1].on_cooldown is False and hand[1].deployable is True
+
+
+def test_battle_deploy_cooldown_gate_live_hand_and_event_driven_wait(tmp_path: Path) -> None:
+    """Verify battle_deploy cooldown gate + live hand return, already-met until_dp no-tap, and wake_on_deployable_change."""
+    engine, ctrl, _, hud_parser, _, _ = _make_battle_engine(tmp_path)
+    ctrl.tap.return_value = True
+    ctrl.swipe.return_value = True
+
+    f_idle = _frame((45, 55, 65))
+    f_after = _frame((45, 55, 65))
+    f_after[586:718, 1165:1279] = (200, 200, 200)
+
+    slot_cd = HandCardSlot(slot="A", index=0, cx=1222, cy=652, box=(1165, 586, 1279, 718), cost=15, affordable=True, on_cooldown=True)
+    slot_ready_sniper = HandCardSlot(slot="A", index=0, cx=1222, cy=652, box=(1165, 586, 1279, 718), cost=15, affordable=True, on_cooldown=False, profession="狙击", placement="ranged")
+    slot_ready_vang = HandCardSlot(slot="B", index=1, cx=1104, cy=652, box=(1047, 586, 1161, 718), cost=9, affordable=True, profession="先锋", placement="melee_preferred")
+
+    # 1. battle_deploy blocks on_cooldown=True card BEFORE dragging and includes hand!
+    ctrl.screencap_bgr.return_value = f_idle
+    hud_parser.parse_hud.return_value = BattleHUDState(dp=21, hp=3, paused=True, sub_state=BattleSubState.FREE_COMBAT)
+    hud_parser.scan_hand_slots.return_value = [slot_cd, slot_ready_vang]
+    cd_err = engine.battle_deploy("TR-6", card_slot="A", tile=[2, 2], direction="left")
+    assert cd_err.ok is False and cd_err.code == ErrorCode.VERIFICATION_FAILED
+    assert cd_err.data["on_cooldown"] is True
+    assert len(cd_err.data["hand"]) == 2
+    ctrl.swipe.assert_not_called()
+
+    # 2. Successful battle_deploy includes refreshed hand, dp, and deployable_slots!
+    ctrl.screencap_bgr.side_effect = [f_idle, f_idle, f_after]
+    hud_parser.parse_hud.side_effect = [
+        BattleHUDState(dp=15, hp=3, paused=True, sub_state=BattleSubState.FREE_COMBAT),
+        BattleHUDState(dp=15, hp=3, paused=True, sub_state=BattleSubState.FREE_COMBAT),
+        BattleHUDState(dp=6, hp=3, paused=True, sub_state=BattleSubState.FREE_COMBAT),
+        BattleHUDState(dp=6, hp=3, paused=True, sub_state=BattleSubState.FREE_COMBAT),
+    ]
+    hud_parser.scan_hand_slots.side_effect = [
+        [slot_cd, slot_ready_vang],  # pre-deploy scan
+        [slot_cd],                   # post-deploy shifted hand!
+    ]
+    ok_dep = engine.battle_deploy("TR-6", card_slot="B", tile=[4, 3], direction="right", operator_name="芬")
+    assert ok_dep.ok is True
+    assert ok_dep.data["dp"] == 6
+    assert [h["slot"] for h in ok_dep.data["hand"]] == ["A"]
+    assert ok_dep.data["deployable_slots"] == []
+
+    # 3. battle_wait when initially paused & until_dp already satisfied makes ZERO taps!
+    ctrl.tap.reset_mock()
+    ctrl.screencap_bgr.side_effect = None
+    ctrl.screencap_bgr.return_value = f_idle
+    hud_parser.parse_hud.side_effect = None
+    hud_parser.parse_hud.return_value = BattleHUDState(dp=16, hp=3, paused=True, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT)
+    hud_parser.scan_hand_slots.side_effect = None
+    hud_parser.scan_hand_slots.return_value = [slot_ready_sniper]
+    pre_met = engine.battle_wait("TR-6", until_dp=15, max_seconds=10.0, auto_pause=True)
+    assert pre_met.ok is True
+    assert pre_met.data["stop_reason"] == "until_dp_reached"
+    assert pre_met.data["hud"]["paused"] is True
+    assert pre_met.data["deployable_slots"] == ["A"]
+    ctrl.tap.assert_not_called()
+
+    # 4. wake_on_deployable_change=True ignores baseline deployable cards & 1-tick flicker,
+    #    waking cleanly on 2 consecutive confirmations when cooldown finishes!
+    ctrl.tap.reset_mock()
+    hud_parser.parse_hud.side_effect = [
+        BattleHUDState(dp=18, hp=3, paused=True, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),   # initial
+        BattleHUDState(dp=18, hp=3, paused=False, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),  # unpaused
+        BattleHUDState(dp=18, hp=3, paused=False, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),  # 0.25s
+        BattleHUDState(dp=19, hp=3, paused=False, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),  # 0.50s (flicker check #1)
+        BattleHUDState(dp=19, hp=3, paused=False, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),  # 0.75s
+        BattleHUDState(dp=20, hp=3, paused=False, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),  # 1.00s (reverts)
+        BattleHUDState(dp=20, hp=3, paused=False, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),  # 1.25s
+        BattleHUDState(dp=21, hp=3, paused=False, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),  # 1.50s (confirm #1)
+        BattleHUDState(dp=21, hp=3, paused=False, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),  # 1.75s
+        BattleHUDState(dp=22, hp=3, paused=False, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),  # 2.00s (confirm #2 -> WAKE!)
+        BattleHUDState(dp=22, hp=3, paused=True, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),   # re-pause
+    ]
+    hud_parser.scan_hand_slots.side_effect = [
+        [slot_cd, slot_ready_vang],          # baseline (vang ready, sniper CD)
+        [slot_ready_sniper, slot_ready_vang],  # 0.50s: flicker
+        [slot_cd, slot_ready_vang],          # 1.00s: back to CD
+        [slot_ready_sniper, slot_ready_vang],  # 1.50s: streak=1
+        [slot_ready_sniper, slot_ready_vang],  # 2.00s: streak=2 -> deployable_hand_changed!
+        [slot_ready_sniper, slot_ready_vang],  # post-render scan
+    ]
+    wake_res = engine.battle_wait("TR-6", max_seconds=10.0, wake_on_deployable_change=True, auto_pause=True)
+    assert wake_res.ok is True
+    assert wake_res.data["stop_reason"] == "deployable_hand_changed"
+    assert wake_res.data["wake_on_deployable_change"] is True
+    assert wake_res.data["hud"]["paused"] is True
+    assert wake_res.data["deployable_slots"] == ["A", "B"]
+    assert ctrl.tap.call_count == 2  # unpause + auto-pause
+
+    # 5. wake_on_deployable_change=False ignores newly deployable low-cost cards and waits for until_dp!
+    ctrl.tap.reset_mock()
+    hud_parser.parse_hud.side_effect = [
+        BattleHUDState(dp=8, hp=3, paused=False, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),
+        BattleHUDState(dp=9, hp=3, paused=False, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),
+        BattleHUDState(dp=10, hp=3, paused=False, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),
+        BattleHUDState(dp=15, hp=3, paused=False, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),
+        BattleHUDState(dp=15, hp=3, paused=True, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),
+    ]
+    hud_parser.scan_hand_slots.side_effect = None
+    hud_parser.scan_hand_slots.return_value = [slot_ready_vang]
+    skip_res = engine.battle_wait("TR-6", until_dp=15, max_seconds=10.0, wake_on_deployable_change=False, auto_pause=True)
+    assert skip_res.ok is True
+    assert skip_res.data["stop_reason"] == "until_dp_reached"
+    assert skip_res.data["wake_on_deployable_change"] is False
+
+    # 6. until_end=True defaults wake_on_deployable_change=False, and explicit wake_on_deployable_change=True overrides!
+    ctrl.tap.reset_mock()
+    hud_parser.parse_hud.side_effect = [
+        BattleHUDState(dp=10, hp=3, paused=False, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),
+        BattleHUDState(dp=12, hp=3, paused=False, speed_2x=True, sub_state=BattleSubState.VICTORY),
+    ]
+    hud_parser.scan_hand_slots.side_effect = None
+    hud_parser.scan_hand_slots.return_value = []
+    end_default = engine.battle_wait("TR-6", until_end=True, max_seconds=5.0)
+    assert end_default.data["wake_on_deployable_change"] is False
+
+    engine._outcome = BattleSubState.NON_BATTLE
+    ctrl.tap.reset_mock()
+    hud_parser.parse_hud.side_effect = [
+        BattleHUDState(dp=18, hp=3, paused=False, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),
+        BattleHUDState(dp=19, hp=3, paused=False, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),  # 0.40s
+        BattleHUDState(dp=20, hp=3, paused=False, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),  # 0.80s (confirm #1)
+        BattleHUDState(dp=21, hp=3, paused=False, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),  # 1.20s
+        BattleHUDState(dp=22, hp=3, paused=False, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),  # 1.60s (confirm #2 -> WAKE!)
+        BattleHUDState(dp=22, hp=3, paused=True, speed_2x=True, sub_state=BattleSubState.FREE_COMBAT),
+    ]
+    hud_parser.scan_hand_slots.side_effect = [
+        [slot_cd, slot_ready_vang],            # baseline
+        [slot_ready_sniper, slot_ready_vang],  # 0.80s: confirm #1
+        [slot_ready_sniper, slot_ready_vang],  # 1.60s: confirm #2 -> WAKE!
+        [slot_ready_sniper, slot_ready_vang],  # post-render
+    ]
+    end_override = engine.battle_wait("TR-6", until_end=True, max_seconds=10.0, wake_on_deployable_change=True, auto_pause=True)
+    assert end_override.ok is True
+    assert end_override.data["stop_reason"] == "deployable_hand_changed"
+    assert end_override.data["wake_on_deployable_change"] is True
+
+
+def test_tool_registry_battle_wait_forwards_wake_on_deployable_change(tmp_path: Path) -> None:
+    """Verify battle_wait schema includes wake_on_deployable_change and ToolRegistry forwards it cleanly."""
+    from ak_v3.brain.memory import CoalaMemory
+    from ak_v3.brain.tools import BattleEngineProtocol, ToolRegistry
+    from ak_v3.contracts import ToolResult
+
+    engine = create_autospec(BattleEngineProtocol, instance=True)
+    engine.battle_wait = MagicMock(return_value=ToolResult(ok=True, code=ErrorCode.OK, data={"stop_reason": "until_dp_reached"}))
+    reg = ToolRegistry(
+        ui_toolkit=create_autospec(UIToolkit, instance=True),
+        battle_engine=engine,
+        maa_toolkit=create_autospec(MaaToolkit, instance=True),
+        gamedata=_sample_gamedata(),
+        memory=CoalaMemory(tmp_path / "mem"),
+        guard=_safe_guard_mock(),
+        skills_dir=REPO_ROOT / "ak_v3" / "skills",
+    )
+    # Match BattleEngine.battle_wait signature for inspect.signature forwarding check
+    def _dummy_wait(
+        stage_code: str,
+        until_dp: int | None = None,
+        max_seconds: float = 8.0,
+        auto_pause: bool = True,
+        until_end: bool = False,
+        ensure_2x: bool = True,
+        auto_skill: bool = True,
+        wake_on_deployable_change: bool | None = None,
+    ) -> ToolResult:
+        return ToolResult(ok=True, code=ErrorCode.OK, data={"wake_on_deployable_change": wake_on_deployable_change})
+
+    engine.battle_wait = MagicMock(wraps=_dummy_wait)  # type: ignore[assignment]
+    bw_tool = next(t for t in reg.openai_tools("rescue") if t["function"]["name"] == "battle_wait")
+    assert "wake_on_deployable_change" in bw_tool["function"]["parameters"]["properties"]
+
+    res_false = reg.dispatch("battle_wait", {"stage_code": "TR-10", "until_dp": 20, "wake_on_deployable_change": False})
+    assert res_false.ok is True
+    engine.battle_wait.assert_called_once()
+    assert engine.battle_wait.call_args.kwargs["wake_on_deployable_change"] is False
+
+    res_true = reg.dispatch("battle_wait", {"stage_code": "TR-10", "wake_on_deployable_change": True})
+    assert res_true.ok is True
+    assert engine.battle_wait.call_args.kwargs["wake_on_deployable_change"] is True

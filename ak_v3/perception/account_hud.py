@@ -45,6 +45,7 @@ _TOP_RESOURCE_ROIS: dict[str, dict[str, tuple[int, int, int, int]]] = {
         "uid": (25, 405, 225, 448),
         "sanity_cur": (745, 130, 895, 228),
         "sanity_max": (735, 222, 900, 275),
+        "current_main_stage": (895, 222, 1110, 275),
         "lmd": (700, 42, 875, 115),
         "orundum": (905, 28, 1055, 92),
     },
@@ -61,6 +62,7 @@ _SANITY_RATIO_RE = re.compile(r"(?:^|\D)(\d{1,3})\s*[/／]\s*(\d{2,3})(?:\D|$)")
 _SANITY_CUR_RE = re.compile(r"^\s*(\d{1,4})\s*$")
 _SANITY_MAX_PILL_RE = re.compile(r"[/／]\s*(\d{2,3})(?:\D|$)")
 _DOCTOR_UID_RE = re.compile(r"ID[:：.\s]*(\d{6,12})", re.IGNORECASE)
+_HOME_STAGE_RE = re.compile(r"(?<![A-Za-z0-9])(TR-\d+|(?:JT|R|M|H|S)?\d+-\d+)(?![A-Za-z0-9-])", re.IGNORECASE)
 _CURRENCY_WAN_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*万\s*\+?\s*$")
 _CURRENCY_INT_RE = re.compile(r"^\s*([0-9][0-9,\s]{0,12})\s*\+?\s*$")
 _DOCTOR_LV_RE = re.compile(r"(?:(?:LV\.?\s*|等级\s*)(\d{1,3})\b|\b(\d{1,3})\s*LV\.?\b)", re.IGNORECASE)
@@ -114,6 +116,15 @@ def parse_doctor_uid(text: str) -> str | None:
     return str(m.group(1)) if m else None
 
 
+def parse_home_main_stage(text: str) -> str | None:
+    """Extract playable main/tutorial stage code from HOME banner (e.g. ``当前 TR-10小队防御 -> TR-10``)."""
+    clean = unicodedata.normalize("NFKC", str(text or "")).strip()
+    if not clean:
+        return None
+    m = _HOME_STAGE_RE.search(clean)
+    return str(m.group(1)).upper() if m else None
+
+
 def parse_currency_amount(text: str) -> int | None:
     """Strictly parse LMD/orundum/originite strings including ``2.0万 -> 20000`` and ``3160+``."""
     clean = unicodedata.normalize("NFKC", str(text or "")).strip()
@@ -159,6 +170,7 @@ class AccountTelemetryReading:
     fields: dict[str, int] = field(default_factory=dict)
     rejected_reason: str = ""
     account_fingerprint: str = ""
+    current_main_stage: str = ""
 
 
 class AccountHUDReader:
@@ -244,6 +256,7 @@ class AccountHUDReader:
         parsed: dict[str, int] = {}
         min_conf = _SCENE_CONFIDENCE.get(norm_scene, 0.8)
         fingerprint = ""
+        home_stage = ""
 
         for key, roi in rois.items():
             text, ocr_conf = self._ocr_roi_text(frame_720, roi)
@@ -253,6 +266,12 @@ class AccountHUDReader:
                 uid = parse_doctor_uid(text)
                 if uid:
                     fingerprint = uid
+                continue
+            if key == "current_main_stage":
+                stg = parse_home_main_stage(text)
+                if stg:
+                    home_stage = stg
+                    min_conf = min(min_conf, ocr_conf)
                 continue
             min_conf = min(min_conf, ocr_conf)
             if key == "sanity":
@@ -284,7 +303,7 @@ class AccountHUDReader:
                 if amt is not None:
                     parsed[key] = amt
 
-        if not parsed:
+        if not parsed and not home_stage:
             return AccountTelemetryReading(
                 scene=norm_scene,
                 confidence=0.0,
@@ -298,6 +317,7 @@ class AccountHUDReader:
             frame_seq=frame_seq,
             fields=parsed,
             account_fingerprint=fingerprint,
+            current_main_stage=home_stage,
         )
 
     def capture_consensus_telemetry(
@@ -319,7 +339,7 @@ class AccountHUDReader:
         if f1 is None:
             return {"ok": False, "error": "first frame unavailable"}
         r1 = self.read_frame(f1, scene=scene, frame_seq=seq1)
-        if r1.rejected_reason or not r1.fields:
+        if r1.rejected_reason or (not r1.fields and not r1.current_main_stage):
             return {"ok": False, "error": f"frame1 rejected: {r1.rejected_reason or 'empty'}"}
 
         if interval_s > 0:
@@ -332,7 +352,7 @@ class AccountHUDReader:
             return {"ok": False, "error": f"stale/cached duplicate frame rejected (seq1={seq1}, seq2={seq2})"}
 
         r2 = self.read_frame(f2, scene=scene, frame_seq=seq2)
-        if r2.rejected_reason or not r2.fields:
+        if r2.rejected_reason or (not r2.fields and not r2.current_main_stage):
             return {"ok": False, "error": f"frame2 rejected: {r2.rejected_reason or 'empty'}"}
 
         agreed = {
@@ -340,22 +360,61 @@ class AccountHUDReader:
             for k, v in r2.fields.items()
             if k in r1.fields and r1.fields[k] == v
         }
-        if not agreed:
+        agreed_stage = (
+            r2.current_main_stage
+            if (r1.current_main_stage and r1.current_main_stage == r2.current_main_stage)
+            else ""
+        )
+        if not agreed and not agreed_stage:
             return {"ok": False, "error": f"two-frame consensus mismatch: {r1.fields} vs {r2.fields}"}
 
-        res = ledger.commit_telemetry(
-            doctor_level=agreed.get("doctor_level"),
-            sanity_cur=agreed.get("sanity_cur"),
-            sanity_max=agreed.get("sanity_max"),
-            lmd=agreed.get("lmd"),
-            orundum=agreed.get("orundum"),
-            originite=agreed.get("originite"),
-            source=f"hud_roi:{r2.scene.lower()}",
-            confidence=min(r1.confidence, r2.confidence),
-            frame_seq=seq2,
-            account_epoch=epoch,
-            device_op_seq=op_seq,
-        )
+        src = f"hud_roi:{r2.scene.lower()}"
+        conf = min(r1.confidence, r2.confidence)
+        res: dict[str, Any] = {"ok": True}
+        if agreed or not agreed_stage:
+            res = ledger.commit_telemetry(
+                doctor_level=agreed.get("doctor_level"),
+                sanity_cur=agreed.get("sanity_cur"),
+                sanity_max=agreed.get("sanity_max"),
+                lmd=agreed.get("lmd"),
+                orundum=agreed.get("orundum"),
+                originite=agreed.get("originite"),
+                source=src,
+                confidence=conf,
+                frame_seq=seq2,
+                account_epoch=epoch,
+                device_op_seq=op_seq,
+            )
+
+        if agreed_stage:
+            reconcile_fn = getattr(ledger, "reconcile_main_stage", None)
+            if callable(reconcile_fn):
+                rec_res = reconcile_fn(
+                    agreed_stage,
+                    source=src,
+                    confidence=conf,
+                    frame_seq=seq2,
+                    account_epoch=epoch,
+                    device_op_seq=op_seq,
+                    reason="home_hud_consensus",
+                )
+                res = dict(res)
+                if rec_res.get("ok"):
+                    res["ok"] = True
+                    res["reconciled_stage"] = rec_res.get("current_main_stage", agreed_stage)
+                    res["retracted_stages"] = list(rec_res.get("retracted_stages") or [])
+                    if "revision" in rec_res:
+                        res["revision"] = rec_res["revision"]
+            else:
+                res = ledger.commit_telemetry(
+                    current_main_stage=agreed_stage,
+                    source=src,
+                    confidence=conf,
+                    frame_seq=seq2,
+                    account_epoch=epoch,
+                    device_op_seq=op_seq,
+                )
+
         if (
             res.get("ok")
             and r1.account_fingerprint
@@ -364,7 +423,7 @@ class AccountHUDReader:
         ):
             fp_res = ledger.ensure_account_fingerprint(
                 r2.account_fingerprint,
-                source=f"hud_roi:{r2.scene.lower()}",
+                source=src,
             )
             res = dict(res)
             res["account_fingerprint"] = r2.account_fingerprint

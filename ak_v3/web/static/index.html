@@ -3,16 +3,21 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>RHODES // 大肥鱼 v3 明日方舟自主控制中心</title>
+  <title>RHODES // 大肥鱼 v3 自主作战终端</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <div class="brand-mark" aria-hidden="true"><span></span></div>
+      <div class="brand-emblem" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+          <polygon points="12 2 22 12 12 22 2 12"></polygon>
+          <rect x="9.5" y="9.5" width="5" height="5" fill="currentColor" stroke="none"></rect>
+        </svg>
+      </div>
       <div class="brand-text">
         <div class="brand-title">RHODES // DAFEIU <span class="ver-tag">v3</span></div>
-        <div class="brand-sub">明日方舟自主指挥与实时战术终端</div>
+        <div class="brand-sub">PRTS 自主战术神经终端</div>
       </div>
     </div>
 
@@ -29,7 +34,7 @@
         <span class="chip-k">MAA</span>
         <span id="maaModeBadge" class="chip-v mono">unknown</span>
       </div>
-      <div id="adbBadge" class="meta-chip chip-offline" title="Redroid ADB 连接状态">
+      <div id="adbBadge" class="meta-chip chip-offline" title="ADB 连接状态">
         <span class="dot"></span>
         <span id="adbText" class="chip-v mono">ADB 离线</span>
       </div>
@@ -48,7 +53,7 @@
   </header>
 
   <main class="workspace">
-    <!-- Left Column: Live 16:9 Tactical Viewport -->
+    <!-- Left Column: Tactical Viewport + Active Directive + Account & Ledger KPI Grid -->
     <section class="viewport-col">
       <div class="panel viewport-panel">
         <div id="stageContainer" class="stage-frame" tabindex="0" aria-label="明日方舟实时画面">
@@ -57,12 +62,13 @@
           <canvas id="overlayCanvas" width="1280" height="720"></canvas>
 
           <div class="viewport-hud">
+            <span class="hud-live-dot" aria-hidden="true"></span>
             <span id="hudMode" class="mono">1280×720 · INIT</span>
             <span id="hudCoords" class="mono muted"></span>
           </div>
 
           <div id="takeoverBadge" class="takeover-indicator" hidden>
-            人工接管已开启 · 点击=Tap / 拖拽&gt;18px=Swipe
+            人工接管开启 · 点击 Tap / 拖拽&gt;18px Swipe
           </div>
 
           <div id="streamOverlayMsg" class="stream-overlay-msg" hidden></div>
@@ -71,9 +77,13 @@
         <div class="viewport-toolbar">
           <div class="toolbar-group">
             <button id="toggleVisionBtn" type="button" class="btn btn-tactical">
-              实时画面 / AI视野(SoM)
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"></path>
+                <circle cx="12" cy="12" r="3"></circle>
+              </svg>
+              AI视野 (SoM)
             </button>
-            <button id="backBtn" type="button" class="btn btn-ghost">返回 (Back)</button>
+            <button id="backBtn" type="button" class="btn btn-ghost">返回</button>
             <button id="launchBtn" type="button" class="btn btn-ghost">启动方舟</button>
             <button id="captureBtn" type="button" class="btn btn-ghost">刷新截图</button>
           </div>
@@ -86,29 +96,142 @@
             </label>
             <label class="checkbox-inline" for="preemptToggle" title="操作前先停止运行中的大肥鱼托管">
               <input id="preemptToggle" type="checkbox" />
-              <span>抢占接管</span>
+              <span>抢占</span>
             </label>
           </div>
         </div>
       </div>
 
-      <!-- Compact Operational Telemetry Strip below Viewport -->
+      <!-- Operational Directive & Strategy Telemetry Card -->
       <div class="panel mission-strip">
-        <div class="mission-row">
+        <div class="mission-row mission-primary">
           <span class="strip-label">当前目标</span>
-          <span id="currentObjectiveText" class="strip-value">待命（无进行中任务）</span>
+          <span id="modeBadge" class="mode-badge mode-idle">待命</span>
+          <span id="currentObjectiveText" class="strip-value">待命（全权自主托管就绪）</span>
           <span id="pendingObjectiveBadge" class="pending-pill" hidden></span>
+          <div id="objectiveCancelGroup" class="inline-actions" hidden>
+            <button id="clearObjectiveBtn" type="button" class="btn btn-xs btn-cyan-outline" title="等当前小步完成后自动清除人工指令，交回自主军师推进">× 回归自主</button>
+            <button id="cancelObjectiveBtn" type="button" class="btn btn-xs btn-danger-outline" title="立刻打断当前指令与本地排队，切回自主推图">× 取消打断</button>
+          </div>
         </div>
-        <div class="mission-row">
+
+        <div id="queuedObjectivesRow" class="mission-row" hidden>
+          <span class="strip-label">排队指令</span>
+          <div id="queuedObjectivesList" class="queue-pill-list"></div>
+        </div>
+
+        <div id="strategistRow" class="mission-row" hidden>
+          <span class="strip-label">军师战略</span>
+          <span id="strategistText" class="strip-value strategy-text"></span>
+        </div>
+
+        <div id="missionQueueRow" class="mission-row" hidden>
+          <span class="strip-label">本地队列</span>
+          <div id="missionQueueList" class="queue-pill-list"></div>
+          <button id="clearQueueBtn" type="button" class="btn btn-xs btn-ghost" title="跳过本地任务队列中尚未执行的排队项">清空队列</button>
+        </div>
+
+        <div class="mission-row mission-footer">
           <span class="strip-label">最近一步</span>
           <span id="lastStepText" class="strip-value mono muted">—</span>
         </div>
       </div>
+
+      <!-- Account & Authoritative SQLite Ledger KPI Grid (Symmetrical 4x2) -->
+      <div class="panel telemetry-panel">
+        <div class="panel-head">
+          <div class="head-left">
+            <h2>账号与账本遥测</h2>
+            <span id="ledgerRevBadge" class="ledger-chip mono" title="SQLite WAL 权威账本版本">账本待同步</span>
+            <span id="ledgerAlertBadge" class="ledger-alert-chip" hidden>存在隔离字段</span>
+          </div>
+          <div class="head-actions">
+            <button id="calibrateHomeBtn" type="button" class="btn btn-xs btn-cyan-outline" title="派发回首页双帧校准博士等级、理智与真实当前主线">校准首页</button>
+            <button id="reconcileStageBtn" type="button" class="btn btn-xs btn-ghost" title="手动修正真实当前主线并自动撤回矛盾的假通关">修正主线</button>
+            <span id="snapshotUpdated" class="mono muted">实时同步</span>
+          </div>
+        </div>
+
+        <div id="reconcileBar" class="reconcile-bar" hidden>
+          <span class="bar-label">真实下一未通主线</span>
+          <input id="reconcileStageInput" type="text" class="reconcile-input mono" placeholder="如 TR-10 / 1-9" maxlength="16" />
+          <button id="reconcileConfirmBtn" type="button" class="btn btn-xs btn-primary">确认修正</button>
+          <button id="reconcileCancelBtn" type="button" class="btn btn-xs btn-ghost">取消</button>
+        </div>
+
+        <div class="kpi-grid">
+          <div id="kpiStageCard" class="kpi-card kpi-accent">
+            <div class="kpi-top">
+              <span class="kpi-label">当前主线</span>
+              <span id="kpiStageTag" class="fresh-tag">—</span>
+            </div>
+            <div id="kpiStage" class="kpi-value mono">—</div>
+            <div id="kpiStagesMeta" class="kpi-sub mono">3★ 0 · 代理 0</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">博士等级</span>
+            </div>
+            <div id="kpiLevel" class="kpi-value mono">—</div>
+            <div id="kpiUidMeta" class="kpi-sub mono">CN_Official</div>
+          </div>
+
+          <div id="kpiSanityCard" class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">理智</span>
+              <span id="kpiSanityTag" class="fresh-tag">—</span>
+            </div>
+            <div id="kpiSanity" class="kpi-value mono">—</div>
+            <div class="sanity-bar"><div id="kpiSanityBar" class="sanity-fill" style="width:0%"></div></div>
+          </div>
+
+          <div id="kpiLmdCard" class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">龙门币</span>
+              <span id="kpiLmdTag" class="fresh-tag">—</span>
+            </div>
+            <div id="kpiLmd" class="kpi-value mono">—</div>
+            <div class="kpi-sub">LMD 储备</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">合成玉</span>
+            </div>
+            <div id="kpiOrundum" class="kpi-value mono">—</div>
+            <div id="kpiPermitsMeta" class="kpi-sub mono">十连 0 · 单抽 0</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">至纯源石</span>
+            </div>
+            <div id="kpiOriginite" class="kpi-value mono">—</div>
+            <div class="kpi-sub">严禁擅自抽卡</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">干员 Box</span>
+            </div>
+            <div id="kpiBox" class="kpi-value mono">0</div>
+            <div id="kpiDepotExpMeta" class="kpi-sub mono">经验 0</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">本地作业</span>
+            </div>
+            <div id="kpiCopilots" class="kpi-value mono">0</div>
+            <div id="kpiDepotStatusMeta" class="kpi-sub mono">仓库未核</div>
+          </div>
+        </div>
+      </div>
     </section>
 
-    <!-- Right Column: Mission Control Deck -->
+    <!-- Right Column: Guard Alert + Command Deck + Tall Live Feed & Ledger Audit -->
     <section class="control-col">
-      <!-- Guard / Login Alert Banner -->
       <div id="guardBanner" class="guard-banner" hidden>
         <div class="guard-banner-body">
           <div id="guardBannerTitle" class="guard-title">安全护栏已触发停机</div>
@@ -117,134 +240,128 @@
         <button id="resetGuardBtn" type="button" class="btn btn-amber">解除安全停机</button>
       </div>
 
-      <!-- Command Deck -->
       <div class="panel command-panel">
         <div class="panel-head">
           <h2>指令调度台</h2>
           <span id="runtimeCycleBadge" class="mono muted">Cycles 0 · Steps 0</span>
         </div>
 
-        <div class="chip-row" aria-label="快捷指令">
-          <button type="button" class="quick-chip" data-objective="优先推进主线未通关新关（优先查作业抄MAA，无合适作业或教学关则直接手打），严禁重复刷已三星旧关。">推主线</button>
-          <button type="button" class="quick-chip" data-objective="执行日常运营：基建换班、公开招募、领取任务与邮箱奖励并合理清理理智。">做日常</button>
-          <button type="button" class="quick-chip" data-objective="扫描并更新已拥有的干员 Box 练度记录。">扫Box</button>
-          <button type="button" class="quick-chip" data-objective="查看当前游戏局面、主线进度与资源状况并汇报，不做多余操作。">查看当前局面</button>
+        <div class="autonomy-hero-bar">
+          <button id="startAutoBtn" type="button" class="btn btn-hero-auto" title="清空临时定向指令并由开荒军师全权自主推进主线、养成与日常">
+            <span class="hero-dot" aria-hidden="true"></span>
+            <span id="startAutoLabel">启动全权自主托管</span>
+          </button>
+          <button id="stopBtn" type="button" class="btn btn-danger-outline">停止运行</button>
         </div>
 
-        <textarea
-          id="objectiveInput"
-          class="command-input"
-          rows="2"
-          placeholder="输入自然语言指令，例如：推进主线到 1-7 / 把阿米娅升到30级 / 去邮箱领完红点..."
-        ></textarea>
-
-        <div class="command-actions">
-          <button id="dispatchBtn" type="button" class="btn btn-primary">下达指令 / 立即插队</button>
-          <button id="startAutoBtn" type="button" class="btn btn-cyan-outline">开启持续托管</button>
-          <button id="stopBtn" type="button" class="btn btn-danger-outline">停止</button>
+        <div class="stage-launch-bar">
+          <span class="bar-label">指定关卡</span>
+          <input id="stageQuickInput" type="text" class="stage-input mono" placeholder="如 1-9 / TR-10 / LS-2" maxlength="16" />
+          <button id="stageQuickQueueBtn" type="button" class="btn btn-ghost btn-compact" title="温和排队：等当前关卡打完后去打指定关卡">排队</button>
+          <button id="stageQuickBtn" type="button" class="btn btn-cyan-outline btn-compact" title="立即打断当前动作去打指定关卡，完成后自动回自主">插队</button>
         </div>
 
-        <div class="config-switches">
-          <label class="switch-inline" for="cfgContinuous">
-            <input id="cfgContinuous" type="checkbox" checked />
-            <span class="switch-track"></span>
-            <span class="switch-label">持续推进</span>
-          </label>
-          <label class="switch-inline" for="cfgOrundumGacha">
-            <input id="cfgOrundumGacha" type="checkbox" />
-            <span class="switch-track"></span>
-            <span class="switch-label">允许合成玉抽卡</span>
-          </label>
-          <label class="switch-inline" for="cfgGuardEnabled" title="关闭后仅拦截人机验证码，不再因宣传/教学文本停机">
-            <input id="cfgGuardEnabled" type="checkbox" checked />
-            <span class="switch-track"></span>
-            <span class="switch-label">安全闸门</span>
-          </label>
-          <span id="nextWakeText" class="mono muted wake-tag"></span>
+        <div class="composer-box">
+          <textarea
+            id="objectiveInput"
+            class="command-input"
+            rows="2"
+            placeholder="输入自然语言定向指令（⌘/Ctrl+Enter 立即插队，有限任务完成后自动回归自主）：如 打 1-9 / 刷3把LS-2 / 把阿米娅升到30级"
+          ></textarea>
+
+          <div class="chip-row" aria-label="快捷填入指令">
+            <button type="button" class="quick-chip quick-fill" data-objective="领取任务、邮件红点奖励并跑一次日常（基建换班/公招/信用商店）。">做日常领奖</button>
+            <button type="button" class="quick-chip quick-fill" data-objective="扫描并更新当前干员 Box 练度。">扫干员Box</button>
+            <button type="button" class="quick-chip quick-fill" data-objective="扫描仓库作战记录与寻访凭证库存。">扫仓库</button>
+            <button type="button" class="quick-chip quick-fill" data-objective="回首页双帧校准博士等级与理智上限。">校准首页</button>
+            <button type="button" class="quick-chip quick-fill" data-objective="查看当前游戏局面、主线进度与资源状况并汇报。">查当前局面</button>
+          </div>
+
+          <div id="recentDirectivesRow" class="recent-row" hidden>
+            <span class="recent-label">历史</span>
+            <div id="recentDirectivesList" class="recent-chips"></div>
+          </div>
+
+          <div class="command-actions">
+            <button id="queueDispatchBtn" type="button" class="btn btn-cyan-outline">温和排队执行</button>
+            <button id="dispatchBtn" type="button" class="btn btn-primary">立即插队覆盖</button>
+          </div>
         </div>
 
-        <div class="daily-schedule-row">
-          <label class="switch-inline" for="cfgDailyEnabled" title="到点自动柔和排队运行一次日常运营（基建/公招/签到/信用商店），完成后自动回主线">
-            <input id="cfgDailyEnabled" type="checkbox" checked />
-            <span class="switch-track"></span>
-            <span class="switch-label">每日定时日常</span>
-          </label>
-          <input
-            id="cfgDailyTimes"
-            type="text"
-            class="daily-time-input mono"
-            placeholder="04:15, 18:00"
-            title="北京时间 HH:MM，多个时间用逗号分隔"
-          />
-          <button id="saveDailyTimesBtn" type="button" class="btn btn-ghost btn-compact">保存时间</button>
-          <span id="nextDailyText" class="mono muted wake-tag"></span>
-        </div>
-      </div>
+        <div class="settings-block">
+          <div class="config-switches">
+            <label class="switch-inline" for="cfgContinuous" title="开启后单条指令达成或一轮结束后继续自主推图与巡航">
+              <input id="cfgContinuous" type="checkbox" checked />
+              <span class="switch-track"></span>
+              <span class="switch-label">连续自主</span>
+            </label>
+            <label class="switch-inline" for="cfgOrundumGacha">
+              <input id="cfgOrundumGacha" type="checkbox" />
+              <span class="switch-track"></span>
+              <span class="switch-label">合成玉抽卡</span>
+            </label>
+            <label class="switch-inline" for="cfgGuardEnabled" title="关闭后仅拦截人机验证码，不再因宣传/教学文本停机">
+              <input id="cfgGuardEnabled" type="checkbox" checked />
+              <span class="switch-track"></span>
+              <span class="switch-label">安全闸门</span>
+            </label>
+            <span id="nextWakeText" class="mono muted wake-tag"></span>
+          </div>
 
-      <!-- Account & Progress Telemetry Grid -->
-      <div class="panel telemetry-panel">
-        <div class="panel-head">
-          <h2>账号与进度遥测</h2>
-          <span id="snapshotUpdated" class="mono muted">实时同步</span>
-        </div>
-
-        <div class="kpi-grid">
-          <div class="kpi-card kpi-accent">
-            <div class="kpi-label">当前主线</div>
-            <div id="kpiStage" class="kpi-value mono">—</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label">博士等级</div>
-            <div id="kpiLevel" class="kpi-value mono">—</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label">理智</div>
-            <div id="kpiSanity" class="kpi-value mono">—</div>
-            <div class="sanity-bar"><div id="kpiSanityBar" class="sanity-fill" style="width:0%"></div></div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label">龙门币</div>
-            <div id="kpiLmd" class="kpi-value mono">—</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label">合成玉</div>
-            <div id="kpiOrundum" class="kpi-value mono">—</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label">干员 Box</div>
-            <div id="kpiBox" class="kpi-value mono">0</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label">本地作业</div>
-            <div id="kpiCopilots" class="kpi-value mono">0</div>
+          <div class="daily-schedule-row">
+            <label class="switch-inline" for="cfgDailyEnabled" title="到点自动柔和排队运行一次日常运营（基建/公招/签到/信用商店），完成后自动回主线">
+              <input id="cfgDailyEnabled" type="checkbox" checked />
+              <span class="switch-track"></span>
+              <span class="switch-label">定时日常</span>
+            </label>
+            <input
+              id="cfgDailyTimes"
+              type="text"
+              class="daily-time-input mono"
+              placeholder="04:15, 18:00"
+              title="北京时间 HH:MM，多个时间用逗号分隔"
+            />
+            <button id="saveDailyTimesBtn" type="button" class="btn btn-ghost btn-compact">保存</button>
+            <span id="nextDailyText" class="mono muted wake-tag"></span>
           </div>
         </div>
       </div>
 
-      <!-- Live Feed Tabs -->
+      <!-- Live Feed + Ledger Audit Panel -->
       <div class="panel feed-panel">
         <div class="feed-header">
           <div class="tabs" role="tablist">
             <button type="button" class="tab-btn active" data-tab="events" role="tab" aria-selected="true">
-              实时思考与动作流
+              实时流
               <span id="sseDot" class="sse-dot" title="SSE 连接状态"></span>
             </button>
-            <button type="button" class="tab-btn" data-tab="diary" role="tab" aria-selected="false">
-              大肥鱼战报
-            </button>
-            <button type="button" class="tab-btn" data-tab="lessons" role="tab" aria-selected="false">
-              避坑笔记
-            </button>
+            <button type="button" class="tab-btn" data-tab="diary" role="tab" aria-selected="false">战报</button>
+            <button type="button" class="tab-btn" data-tab="lessons" role="tab" aria-selected="false">避坑</button>
+            <button type="button" class="tab-btn" data-tab="ledger" role="tab" aria-selected="false">账本审计</button>
           </div>
-          <label class="checkbox-inline auto-scroll-box" for="autoScrollToggle">
-            <input id="autoScrollToggle" type="checkbox" checked />
-            <span>自动滚动</span>
-          </label>
+
+          <div class="feed-tools">
+            <div id="eventFilterGroup" class="filter-pills" role="group" aria-label="日志筛选">
+              <button type="button" class="filter-pill active" data-filter="all">全部</button>
+              <button type="button" class="filter-pill" data-filter="thought">思考</button>
+              <button type="button" class="filter-pill" data-filter="tool">工具</button>
+              <button type="button" class="filter-pill" data-filter="reflex">反射</button>
+              <button type="button" class="filter-pill" data-filter="alert">异常</button>
+            </div>
+            <button id="clearFeedBtn" type="button" class="btn btn-xs btn-ghost">清屏</button>
+            <label class="checkbox-inline auto-scroll-box" for="autoScrollToggle">
+              <input id="autoScrollToggle" type="checkbox" checked />
+              <span>自动滚动</span>
+            </label>
+          </div>
         </div>
 
         <div id="tabEvents" class="feed-body active" role="tabpanel"></div>
         <div id="tabDiary" class="feed-body" role="tabpanel" hidden></div>
         <div id="tabLessons" class="feed-body" role="tabpanel" hidden></div>
+        <div id="tabLedger" class="feed-body" role="tabpanel" hidden>
+          <div id="ledgerSummaryStrip" class="ledger-summary-strip mono muted"></div>
+        </div>
       </div>
     </section>
   </main>

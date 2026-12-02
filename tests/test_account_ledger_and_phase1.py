@@ -42,6 +42,7 @@ from ak_v3.perception.account_hud import (
     parse_currency_amount,
     parse_doctor_level,
     parse_doctor_uid,
+    parse_home_main_stage,
     parse_sanity_cur,
     parse_sanity_max_pill,
     parse_sanity_ratio,
@@ -282,6 +283,9 @@ def test_account_hud_parsers_frame_seq_cache_reject_and_dark_modal(tmp_path: Pat
     assert parse_doctor_level("3 LV") == 3
     assert parse_doctor_level("LV.999") is None
     assert parse_doctor_uid("DESID:100200300") == "100200300"
+    assert parse_home_main_stage("当前 1-5麻痹") == "1-5"
+    assert parse_home_main_stage("当前 TR-8障碍设置") == "TR-8"
+    assert parse_home_main_stage("当前 TR-10小队防御") == "TR-10"
 
     # Mock DeviceController with ADB screencap returning identical image -> verifies seq increments vs cache!
     bright_frame = np.full((720, 1280, 3), 180, dtype=np.uint8)
@@ -317,13 +321,20 @@ def test_account_hud_parsers_frame_seq_cache_reject_and_dark_modal(tmp_path: Pat
     reading_dark = reader.read_frame(dark_frame, scene="HOME", frame_seq=7)
     assert reading_dark.rejected_reason == "dark_modal_or_spotlight"
 
-    # Genuine two fresh frames with consistent OCR -> commits cleanly via ledger!
+    # Seed poisoned TR-10 & 1-9 clears plus valid 1-8 and resource LS-2; HOME saying TR-10 MUST retract TR-10 & 1-9 ONLY!
+    ledger.commit_stage_result(stage_code="1-8", victory=True, stars=3, used_support=False, source="test")
+    ledger.commit_stage_result(stage_code="TR-10", victory=True, stars=3, used_support=False, source="legacy_bug")
+    ledger.commit_stage_result(stage_code="1-9", victory=True, stars=3, used_support=False, source="legacy_bug")
+    ledger.commit_stage_result(stage_code="LS-2", victory=True, stars=2, used_support=False, source="test")
+
+    # Genuine two fresh frames with consistent OCR -> commits cleanly & reconciles main stage!
     ocr_seq = MagicMock()
     frame_ocr_outputs = [
         ("3 LV", 0.95),
         ("DESID:100200300", 0.95),
         ("245", 0.95),
         ("理智/161", 0.95),
+        ("当前 TR-10小队防御", 0.96),
         ("2.0万", 0.95),
         ("3160+", 0.95),
     ]
@@ -332,11 +343,17 @@ def test_account_hud_parsers_frame_seq_cache_reject_and_dark_modal(tmp_path: Pat
     ok_res = reader_real.capture_consensus_telemetry(ctrl, ledger, scene="HOME")
     assert ok_res["ok"] is True
     assert ok_res["account_fingerprint"] == "100200300"
+    assert ok_res["reconciled_stage"] == "TR-10"
+    assert set(ok_res["retracted_stages"]) == {"TR-10", "1-9"}
     lsnap = ledger.read_snapshot()
     snap = lsnap.to_account_snapshot()
     assert snap.doctor_level == 3 and snap.sanity_max == 161 and snap.sanity_cur == 245
-    assert snap.lmd == 20000 and snap.orundum == 3160
+    assert snap.lmd == 20000 and snap.orundum == 3160 and snap.current_main_stage == "TR-10"
     assert lsnap.account_fingerprint == "100200300"
+    cleared_after = lsnap.cleared_stage_codes()
+    assert "1-8" in cleared_after and "LS-2" in cleared_after
+    assert "TR-10" not in cleared_after and "1-9" not in cleared_after
+    assert any(a["action"] == "reconcile_main_stage" and a["decision"] == "committed" for a in ledger.get_audit_entries(limit=10))
 
 
 def test_depot_and_box_integrity_gates_and_promotion_monotonic(tmp_path: Path) -> None:
@@ -554,6 +571,7 @@ def test_orchestrator_repeat1_and_explicit_times_limit_plus_activity_parser(tmp_
         ("DESID:100200300", 0.96),
         ("245", 0.96),
         ("理智/161", 0.96),
+        ("当前 TR-10小队防御", 0.96),
         ("17719", 0.96),
         ("3160+", 0.96),
     ] * 2
@@ -583,4 +601,28 @@ def test_orchestrator_repeat1_and_explicit_times_limit_plus_activity_parser(tmp_
     cal_maa.maa_navigate.assert_called_once_with(target="home")
     cal_snap = cal_mem.get_snapshot()
     assert cal_snap.doctor_level == 3 and cal_snap.sanity_cur == 245 and cal_snap.sanity_max == 161
-    assert cal_snap.lmd == 17719 and cal_snap.orundum == 3160
+    assert cal_snap.lmd == 17719 and cal_snap.orundum == 3160 and cal_snap.current_main_stage == "TR-10"
+
+    # Orchestrator push_stage NAV_FAILED marks current_main_stage stale -> Strategist triggers calibrate_telemetry!
+    cal_maa.prts_search.return_value = ToolResult(ok=False, code=ErrorCode.MAA_FAILED, error="no_copilot")
+    cal_maa.get_stage_failure_status.return_value = {}
+    cal_maa.maa_auto_battle.return_value = ToolResult(
+        ok=False,
+        code=ErrorCode.MAA_FAILED,
+        error="已在第 1 章地图搜寻关卡 1-9 但未找到节点",
+        data={"failure_category": "nav_failed"},
+    )
+    cal_orch.enqueue_push_stages(["1-9"])
+    nav_rep = cal_orch.run_next_mission()
+    assert nav_rep is not None and nav_rep.failure_category == "nav_failed"
+    stale_snap = cal_mem.read_ledger_snapshot()
+    assert "current_main_stage" in stale_snap.stale_fields
+    recal_plan = strat.recommend(
+        snapshot=stale_snap.to_account_snapshot(),
+        box=[{"name": "阿米娅", "rarity": 5, "elite": 0, "level": 20, "own": True}],
+        depot=DepotSnapshot(updated_at="2026-12-02T15:00:00+08:00"),
+        cleared_stages=stale_snap.cleared_stage_codes(),
+        stale_fields=stale_snap.stale_fields,
+    )
+    assert recal_plan.milestone_id == "calibrate_telemetry"
+    assert recal_plan.recommended_actions[0] == {"tool": "enqueue_account_action", "args": {"action": "calibrate_telemetry"}}

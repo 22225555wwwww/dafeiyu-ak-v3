@@ -54,6 +54,20 @@ class StartRequest(BaseModel):
     continuous: bool | None = None
     objective: str = ""
     preempt: bool | None = None
+    reset_objective: bool = False
+
+
+class ObjectiveClearRequest(BaseModel):
+    cancel_current: bool = False
+
+
+class ObjectiveRemoveRequest(BaseModel):
+    index: int | None = None
+    objective: str = ""
+
+
+class ReconcileStageRequest(BaseModel):
+    stage_code: str
 
 
 class TapRequest(BaseModel):
@@ -235,6 +249,56 @@ def _get_bridge_brief(app: FastAPI) -> BridgeBriefResponse:
         local_copilots_count=copilots_count,
         snapshot=snapshot,
     )
+
+
+def _mask_fingerprint(fp: str) -> str:
+    clean = str(fp or "").strip()
+    if len(clean) >= 6:
+        return f"{clean[:3]}***{clean[-3:]}"
+    return clean
+
+
+def _get_ledger_payload(app: FastAPI) -> dict[str, Any]:
+    memory = _get_memory(app)
+    read_fn = getattr(memory, "read_ledger_snapshot", None) if memory is not None else None
+    ledger = getattr(memory, "ledger", None) if memory is not None else None
+    if not callable(read_fn) or ledger is None:
+        return {"ok": True, "available": False, "brief": {}, "fields": {}, "depot": {}, "audit": []}
+    try:
+        lsnap = read_fn()
+        get_depot = getattr(memory, "get_depot", None)
+        depot = get_depot() if callable(get_depot) else None
+        audits = ledger.get_audit_entries(limit=30) if callable(getattr(ledger, "get_audit_entries", None)) else []
+        return {
+            "ok": True,
+            "available": True,
+            "revision": lsnap.revision,
+            "account_epoch": lsnap.account_epoch,
+            "server": lsnap.server,
+            "account_fingerprint": _mask_fingerprint(lsnap.account_fingerprint),
+            "brief": lsnap.to_brief_dict(),
+            "snapshot": lsnap.to_account_snapshot().model_dump(mode="json"),
+            "fields": {
+                k: {
+                    "value": rec.value,
+                    "status": rec.status,
+                    "source": rec.source,
+                    "verified_at": rec.verified_at,
+                }
+                for k, rec in lsnap.fields.items()
+            },
+            "depot": {
+                "status": lsnap.depot_status,
+                "updated_at": lsnap.depot_updated_at,
+                "total_exp": int(getattr(depot, "total_exp", 0) or 0) if depot else 0,
+                "permits_single": int(getattr(depot, "permits_single", 0) or 0) if depot else 0,
+                "permits_ten": int(getattr(depot, "permits_ten", 0) or 0) if depot else 0,
+                "selector_tickets": list(getattr(depot, "selector_tickets", []) or []) if depot else [],
+            },
+            "audit": list(reversed(audits)),
+        }
+    except Exception:
+        return {"ok": True, "available": False, "brief": {}, "fields": {}, "depot": {}, "audit": []}
 
 
 def _get_lessons(app: FastAPI, limit: int) -> LessonsResponse:
@@ -671,13 +735,14 @@ def create_app(
         if rt is None or not callable(getattr(rt, "start", None)):
             return {"ok": False, "requeued": False, "message": "Runtime unavailable", "error": "Runtime unavailable"}
         kwargs: dict[str, Any] = {"continuous": payload.continuous, "objective": payload.objective}
-        if payload.preempt is not None:
-            try:
-                sig = inspect.signature(rt.start)
-                if "preempt" in sig.parameters:
-                    kwargs["preempt"] = payload.preempt
-            except (TypeError, ValueError):
-                pass
+        try:
+            sig = inspect.signature(rt.start)
+            if payload.preempt is not None and "preempt" in sig.parameters:
+                kwargs["preempt"] = payload.preempt
+            if payload.reset_objective and "reset_objective" in sig.parameters:
+                kwargs["reset_objective"] = True
+        except (TypeError, ValueError):
+            pass
         raw = rt.start(**kwargs)
         res = dict(raw) if isinstance(raw, dict) else {"ok": bool(raw)}
         ok = bool(res.get("ok", True))
@@ -687,6 +752,69 @@ def create_app(
         if not ok and not res.get("error"):
             res["error"] = message
         return res
+
+    @application.post("/api/v3/objective/clear")
+    def api_objective_clear(req: ObjectiveClearRequest | None = Body(default=None)) -> dict[str, Any]:
+        payload = req or ObjectiveClearRequest()
+        rt = application.state.runtime
+        fn = getattr(rt, "clear_objective", None) if rt is not None else None
+        if callable(fn):
+            raw = fn(cancel_current=bool(payload.cancel_current))
+            if isinstance(raw, dict):
+                return {"ok": True, **raw}
+        return {"ok": False, "error": "当前运行时不支持单独清除指令"}
+
+    @application.post("/api/v3/objective/remove")
+    def api_objective_remove(req: ObjectiveRemoveRequest | None = Body(default=None)) -> dict[str, Any]:
+        payload = req or ObjectiveRemoveRequest()
+        rt = application.state.runtime
+        fn = getattr(rt, "remove_queued_objective", None) if rt is not None else None
+        if callable(fn):
+            raw = fn(index=payload.index, objective=payload.objective)
+            if isinstance(raw, dict):
+                return {"ok": True, **raw}
+        return {"ok": False, "error": "当前运行时不支持移出排队指令"}
+
+    @application.post("/api/v3/queue/clear")
+    def api_mission_queue_clear() -> dict[str, Any]:
+        rt = application.state.runtime
+        fn = getattr(rt, "clear_mission_queue", None) if rt is not None else None
+        if callable(fn):
+            raw = fn()
+            if isinstance(raw, dict):
+                return {"ok": True, **raw}
+        return {"ok": False, "error": "当前运行时不支持清空本地任务队列"}
+
+    @application.get("/api/v3/ledger")
+    async def api_ledger() -> dict[str, Any]:
+        return await asyncio.to_thread(_get_ledger_payload, application)
+
+    @application.post("/api/v3/ledger/reconcile_stage")
+    async def api_ledger_reconcile_stage(req: ReconcileStageRequest) -> dict[str, Any]:
+        memory = _get_memory(application)
+        ledger = getattr(memory, "ledger", None) if memory is not None else None
+        if ledger is None or not callable(getattr(ledger, "reconcile_main_stage", None)):
+            return {"ok": False, "error": "当前账本不支持手动校准主线进度"}
+        res = await asyncio.to_thread(
+            ledger.reconcile_main_stage,
+            req.stage_code,
+            source="web_console_manual",
+            confidence=1.0,
+            reason="manual_doctor_reconcile",
+        )
+        if res.get("ok"):
+            rt = application.state.runtime
+            emit_fn = getattr(rt, "_emit_runtime_event", None) if rt is not None else None
+            if callable(emit_fn):
+                retracted = res.get("retracted_stages") or []
+                ret_txt = "、".join(retracted) if retracted else "无"
+                emit_fn(
+                    "system",
+                    f"博士手动修正当前主线为 {res['current_main_stage']}（撤回矛盾通关：{ret_txt}）",
+                    {"current_main_stage": res["current_main_stage"], "retracted_stages": retracted},
+                )
+            return res
+        return {"ok": False, "error": str(res.get("error") or "修正失败")}
 
     @application.post("/api/v2/stop")
     @application.post("/api/v3/stop")

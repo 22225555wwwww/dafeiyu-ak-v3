@@ -15,7 +15,7 @@ NO rigid wall between UI and Battle:
 from __future__ import annotations
 
 import base64
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
 from io import BytesIO
 import math
@@ -126,6 +126,13 @@ def _normalize_frame_720(frame_bgr: np.ndarray) -> np.ndarray:
     return cv2.resize(bgr, (SCREEN_WIDTH, SCREEN_HEIGHT), interpolation=cv2.INTER_AREA) if bgr.shape[:2] != (SCREEN_HEIGHT, SCREEN_WIDTH) else bgr
 
 
+def _deployable_signature_counter(
+    slots: list[HandCardSlot],
+) -> Counter[tuple[int | None, str, str]]:
+    """Build a multiset signature of currently deployable cards for delta checks."""
+    return Counter((s.cost, s.profession, s.placement) for s in slots if s.deployable)
+
+
 def _render_tactical_jpeg(
     frame_bgr: np.ndarray,
     geom: StageMapGeometry,
@@ -193,15 +200,24 @@ def _render_tactical_jpeg(
 
     for slot in hand:
         x1, y1, x2, y2 = slot.box
-        color = "#22c55e" if slot.affordable is True else ("#ef4444" if slot.affordable is False else "#fbbf24")
-        draw.rectangle((x1, y1, x2, y2), outline=color, width=2)
         cost_label = str(slot.cost) if slot.cost is not None else "?"
-        if slot.profession:
-            badge = f"[{slot.slot}]{slot.profession}({cost_label})"
-            pill_right = min(SCREEN_WIDTH, x1 + 114)
+        if slot.on_cooldown:
+            color = "#f97316"
+            if slot.profession:
+                badge = f"[{slot.slot}]{slot.profession}CD"
+                pill_right = min(SCREEN_WIDTH, x1 + 114)
+            else:
+                badge = f"[{slot.slot}]CD({cost_label})"
+                pill_right = min(SCREEN_WIDTH, x1 + 104)
         else:
-            badge = f"[{slot.slot}](cost={cost_label})"
-            pill_right = min(SCREEN_WIDTH, x1 + 104)
+            color = "#22c55e" if slot.deployable else ("#ef4444" if slot.affordable is False else "#fbbf24")
+            if slot.profession:
+                badge = f"[{slot.slot}]{slot.profession}({cost_label})"
+                pill_right = min(SCREEN_WIDTH, x1 + 114)
+            else:
+                badge = f"[{slot.slot}](cost={cost_label})"
+                pill_right = min(SCREEN_WIDTH, x1 + 104)
+        draw.rectangle((x1, y1, x2, y2), outline=color, width=2)
         draw.rectangle((x1, max(0, y1 - 20), pill_right, y1), fill=(12, 14, 18, 225), outline=color, width=1)
         draw.text((x1 + 3, max(0, y1 - 18)), badge, fill=color, font=card_font)
 
@@ -786,12 +802,29 @@ class TacticalBattleEngine:
 
                 card_box = matched_slot.box if matched_slot is not None else None
                 card_cost = matched_slot.cost if matched_slot is not None else None
+                if matched_slot is not None and matched_slot.on_cooldown:
+                    jpeg = _render_tactical_jpeg(frame, geom, hud, hand, self._deployed)
+                    self._set_latest_jpeg(jpeg)
+                    return _err(
+                        ErrorCode.VERIFICATION_FAILED,
+                        f"槽位 {matched_slot.slot} 干员处于再部署冷却中，暂时无法部署",
+                        t0,
+                        data={
+                            "dp": hud.dp,
+                            "cost": card_cost,
+                            "on_cooldown": True,
+                            "tile": [col, row],
+                            "hand": [s.model_dump() for s in hand],
+                        },
+                        hint="该干员处于红色再部署倒计时，请部署其他可部署干员，或调用 battle_wait(wake_on_deployable_change=true) 等待冷却结束/新干员可部署。",
+                        image_b64=_encode_b64(jpeg),
+                    )
                 if card_cost is not None and hud.dp is not None and card_cost > hud.dp:
                     jpeg = _render_tactical_jpeg(frame, geom, hud, hand, self._deployed)
                     self._set_latest_jpeg(jpeg)
                     return _err(
                         ErrorCode.VERIFICATION_FAILED, f"费用不足：当前 DP={hud.dp}，干员费用={card_cost}", t0,
-                        data={"dp": hud.dp, "cost": card_cost, "tile": [col, row]},
+                        data={"dp": hud.dp, "cost": card_cost, "tile": [col, row], "hand": [s.model_dump() for s in hand]},
                         hint="请先调用 battle_wait 等待费用恢复后再部署。", image_b64=_encode_b64(jpeg),
                     )
 
@@ -840,10 +873,12 @@ class TacticalBattleEngine:
 
         data = {
             "stage_code": geom.stage_code, "tile": [col, row], "tile_role": tile_proj.role,
-            "direction": dir_enum.value, "paused": after_hud.paused,
+            "direction": dir_enum.value, "paused": after_hud.paused, "dp": after_hud.dp,
             "view0": list(tile_proj.view0), "view1": list(tile_proj.view1),
             "verification": verif.model_dump(), "deployed": dict(self._deployed),
             "verified_deploy_count": self._verified_deploy_count,
+            "hand": [s.model_dump() for s in after_hand],
+            "deployable_slots": [s.slot for s in after_hand if s.deployable],
         }
         if verif.verified:
             data["operator"] = self._deployed[tile_key]
@@ -933,6 +968,7 @@ class TacticalBattleEngine:
         until_end: bool = False,
         ensure_2x: bool = True,
         auto_skill: bool = True,
+        wake_on_deployable_change: bool | None = None,
     ) -> ToolResult:
         """Poll ONLY ultra-fast ROI HUD (<100ms, ZERO full-frame PPOCR) until condition or event."""
         t0 = time.perf_counter()
@@ -946,6 +982,7 @@ class TacticalBattleEngine:
         if isinstance(max_seconds, bool) or not isinstance(max_seconds, (int, float)) or not math.isfinite(float(max_seconds)):
             return _err(ErrorCode.BAD_ARGS, "max_seconds 必须是有限数值", t0)
         budget = max(0.5, min(180.0, float(max_seconds)))
+        watch_deployable = (not until_end) if wake_on_deployable_change is None else bool(wake_on_deployable_change)
 
         try:
             frame = self.ctrl.screencap_bgr(max_age=0.0, allow_stale=False)
@@ -965,6 +1002,8 @@ class TacticalBattleEngine:
                 elif hud.sub_state == BattleSubState.DEFEAT:
                     self._outcome = BattleSubState.DEFEAT
                 stop_reason = hud.sub_state.value
+            elif until_dp is not None and hud.dp is not None and hud.dp >= until_dp:
+                stop_reason = "until_dp_reached"
             else:
                 if hud.paused or (ensure_2x and hud.speed_2x is False):
                     with self.device_lock.acquire(timeout_s=2.0, owner="battle_wait_setup"):
@@ -991,11 +1030,21 @@ class TacticalBattleEngine:
                 else:
                     poll_step = 0.40 if until_end else 0.25
                     track_down = bool(until_end and len(self._deployed) > 0)
-                    baseline_hand_count = (
-                        len(self.hud_parser.scan_hand_slots(frame, hud.dp)) if track_down else 0
+                    initial_hand = (
+                        self.hud_parser.scan_hand_slots(frame, hud.dp)
+                        if (track_down or watch_deployable)
+                        else []
+                    )
+                    baseline_hand_count = len(initial_hand) if track_down else 0
+                    baseline_deployable = (
+                        _deployable_signature_counter(initial_hand)
+                        if watch_deployable
+                        else Counter()
                     )
                     hand_increase_streak = 0
+                    deployable_change_streak = 0
                     last_hand_check = 0.0
+                    last_deployable_check = 0.0
                     last_skill_check = -1.0
                     skill_cooldown: dict[str, float] = {}
                     deadline = time.monotonic() + budget
@@ -1063,31 +1112,45 @@ class TacticalBattleEngine:
                                 else:
                                     stop_reason = "skill_ready"
                                     break
-                        if track_down and (waited - last_hand_check) >= 1.95:
-                            last_hand_check = waited
-                            cur_hand_count = len(self.hud_parser.scan_hand_slots(frame, hud.dp))
-                            if cur_hand_count > baseline_hand_count:
-                                hand_increase_streak += 1
-                            else:
-                                hand_increase_streak = 0
-                                baseline_hand_count = min(baseline_hand_count, cur_hand_count)
-                            if hand_increase_streak >= 2:
-                                stop_reason = "operator_down_or_retreated"
-                                break
+                        need_down_check = track_down and (waited - last_hand_check) >= 1.95
+                        need_deployable_check = watch_deployable and (waited - last_deployable_check) >= 0.45
+                        if need_down_check or need_deployable_check:
+                            cur_hand = self.hud_parser.scan_hand_slots(frame, hud.dp)
+                            if need_down_check:
+                                last_hand_check = waited
+                                cur_hand_count = len(cur_hand)
+                                if cur_hand_count > baseline_hand_count:
+                                    hand_increase_streak += 1
+                                else:
+                                    hand_increase_streak = 0
+                                    baseline_hand_count = min(baseline_hand_count, cur_hand_count)
+                                if hand_increase_streak >= 2:
+                                    stop_reason = "operator_down_or_retreated"
+                                    break
+                            if need_deployable_check:
+                                last_deployable_check = waited
+                                cur_deployable = _deployable_signature_counter(cur_hand)
+                                if bool(cur_deployable - baseline_deployable):
+                                    deployable_change_streak += 1
+                                else:
+                                    deployable_change_streak = 0
+                                if deployable_change_streak >= 2:
+                                    stop_reason = "deployable_hand_changed"
+                                    break
                     if not stop_reason:
                         stop_reason = "max_seconds_elapsed"
 
-                if (
-                    hud.sub_state == BattleSubState.FREE_COMBAT
-                    and auto_pause
-                    and not hud.paused
-                    and stop_reason != "stopped"
-                ):
-                    with self.device_lock.acquire(timeout_s=2.0, owner="battle_wait_pause"):
-                        _, p_frame, p_hud = self._toggle_pause_verified(want_paused=True)
-                        if p_frame is not None and p_hud is not None:
-                            frame, hud = p_frame, p_hud
-                            self._last_frames_ring.append(frame)
+            if (
+                hud.sub_state == BattleSubState.FREE_COMBAT
+                and auto_pause
+                and not hud.paused
+                and stop_reason != "stopped"
+            ):
+                with self.device_lock.acquire(timeout_s=2.0, owner="battle_wait_pause"):
+                    _, p_frame, p_hud = self._toggle_pause_verified(want_paused=True)
+                    if p_frame is not None and p_hud is not None:
+                        frame, hud = p_frame, p_hud
+                        self._last_frames_ring.append(frame)
         except DeviceLockedError as exc:
             return _err(ErrorCode.DEVICE_BUSY, str(exc), t0)
 
@@ -1108,6 +1171,14 @@ class TacticalBattleEngine:
                 "紧急告警：检测到漏怪掉血或干员减员，战斗已自动暂停！请立刻根据最新战局补充/替换干员"
                 "或开启技能稳住防线。"
             )
+        elif stop_reason == "deployable_hand_changed":
+            hint = (
+                "检测到新的可部署干员机会（费用达标/再部署冷却结束/新卡加入手牌），战斗已自动暂停！"
+                "请结合最新 hand 决定是否立即调用 battle_deploy；若要跳过低费卡专心攒大费或一路挂机收尾，"
+                "请传入 wake_on_deployable_change=false。"
+            )
+            if ready_after:
+                hint = f"{hint} 【技能就绪】格位 {ready_after} 干员技能已就绪，请调用 battle_skill 释放！"
         elif stop_reason == "stopped":
             hint = "战斗盯盘收到停止信号并已安全中断。"
         elif hud.sub_state == BattleSubState.FREE_COMBAT:
@@ -1127,11 +1198,14 @@ class TacticalBattleEngine:
             "hud": hud.model_dump(),
             "speed_2x": hud.speed_2x,
             "until_end": until_end,
+            "wake_on_deployable_change": watch_deployable,
             "hp_before": start_hp,
             "hp_after": hud.hp,
             "elapsed_s": round(waited, 2),
             "deployed": dict(self._deployed),
             "verified_deploy_count": self._verified_deploy_count,
+            "hand": [s.model_dump() for s in hand],
+            "deployable_slots": [s.slot for s in hand if s.deployable],
             "auto_skills_triggered": auto_skills_triggered,
             "ready_skill_tiles": ready_after,
         }

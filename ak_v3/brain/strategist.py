@@ -533,6 +533,7 @@ class ArknightsStrategist:
         now_dt: datetime | None = None,
         persist_campaign_state: bool = True,
         quarantined_fields: Iterable[str] = (),
+        stale_fields: Iterable[str] = (),
         all_resources_open: bool = False,
         server: str = "CN_Official",
     ) -> StrategicPlan:
@@ -544,6 +545,7 @@ class ArknightsStrategist:
         shortage_info = q_status.get("operator_resource_shortage")
         squad = self.evaluate_core_squad(box)
         quarantined = {str(f).strip() for f in (quarantined_fields or ()) if str(f).strip()}
+        stale_set = {str(f).strip() for f in (stale_fields or ()) if str(f).strip()}
 
         frontier: list[dict[str, Any]] = []
         frontier_fn = getattr(self.gamedata, "campaign_frontier", None)
@@ -587,6 +589,11 @@ class ArknightsStrategist:
         lmd_cur = int(snapshot.lmd) if lmd_known else 0
         orundum_cur = int(snapshot.orundum) if orundum_known else 0
         telemetry_needs_calibration = not (sanity_known and sanity_max_known and lmd_known)
+        stage_needs_calibration = (
+            ("current_main_stage" in stale_set)
+            or ("current_main_stage" in quarantined)
+            or (last_cat == "nav_failed" and last_status == "failed")
+        )
 
         actions: list[dict[str, Any]] = []
         milestone_id = "push_mainline"
@@ -614,10 +621,11 @@ class ArknightsStrategist:
                 {"tool": "enqueue_daily_routine", "args": {"modules": ["award"]}},
                 {"tool": "enqueue_account_action", "args": {"action": "scan_depot"}},
             ]
-        elif telemetry_needs_calibration and not is_tutorial:
+        elif stage_needs_calibration or (telemetry_needs_calibration and not is_tutorial):
             missing_names = [
                 label
                 for ok, label in (
+                    (not stage_needs_calibration, "当前主线进度"),
                     (sanity_known, "当前理智"),
                     (sanity_max_known, "理智上限"),
                     (lmd_known, "龙门币"),
@@ -626,7 +634,7 @@ class ArknightsStrategist:
             ]
             milestone_id = "calibrate_telemetry"
             milestone_title = "先校准核心账号状态再规划行动"
-            rationale = f"核心遥测（{'/'.join(missing_names)}）处于未知或隔离态，严禁拍脑袋假设数值，先回首页双帧校准并按需重扫仓库。"
+            rationale = f"核心遥测（{'/'.join(missing_names)}）处于待校准或隔离态，先回首页双帧校准真实进度与数值并按需重扫仓库。"
             actions = [{"tool": "enqueue_account_action", "args": {"action": "calibrate_telemetry"}}]
             if not lmd_known:
                 actions.append({"tool": "enqueue_account_action", "args": {"action": "scan_depot"}})

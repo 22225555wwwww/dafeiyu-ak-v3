@@ -46,6 +46,7 @@ _TOP_ENEMY_TIGHT_ROI = (535, 6, 624, 52)
 _TOP_HP_ROI = (715, 4, 795, 54)
 _TOP_FULL_ROI = (420, 4, 860, 56)
 _SPEED_ROI = (1055, 18, 1140, 88)
+_SPEED_TEXT_ROI = (1062, 22, 1134, 59)
 _PAUSE_BTN_ROI = (1165, 16, 1235, 86)
 _CENTER_PAUSE_ROI = (540, 250, 740, 470)
 _TOP_RIGHT_SKIP_ROI = (1135, 14, 1268, 86)
@@ -299,6 +300,34 @@ def _detect_pause_visual(frame_720: np.ndarray, *, median_gray: float | None = N
     return False
 
 
+def _detect_card_cooldown(body_bgr: np.ndarray) -> bool:
+    """Detect dark translucent crimson redeploy cooldown overlay across an operator card."""
+    if body_bgr is None or body_bgr.size == 0 or body_bgr.shape[0] < 40:
+        return False
+    b = body_bgr[:, :, 0].astype(np.float32)
+    g = body_bgr[:, :, 1].astype(np.float32)
+    r = body_bgr[:, :, 2].astype(np.float32)
+    max_gb = np.maximum(g, b)
+    mean_r = float(r.mean())
+    mean_gb = float(max_gb.mean())
+    if mean_r < 50.0 or mean_gb > 75.0 or (mean_r - mean_gb) < 25.0:
+        return False
+    hsv = cv2.cvtColor(body_bgr, cv2.COLOR_BGR2HSV)
+    h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    red_hsv_frac = float(np.mean(((h <= 12) | (h >= 168)) & (s >= 75) & (v >= 40)))
+    r_dom_mask = r > (max_gb + 18.0)
+    all_red_dom = float(np.mean(r_dom_mask))
+    band_h = max(12, body_bgr.shape[0] // 3)
+    top_red_dom = float(np.mean(r_dom_mask[:band_h]))
+    bot_red_dom = float(np.mean(r_dom_mask[-band_h:]))
+    return (
+        red_hsv_frac >= 0.65
+        and all_red_dom >= 0.75
+        and top_red_dom >= 0.60
+        and bot_red_dom >= 0.70
+    )
+
+
 class BattleHUDParser:
     """Ultra-fast ROI-only Arknights battle HUD & hand-slot parser (<80ms target)."""
 
@@ -474,20 +503,18 @@ class BattleHUDParser:
         orange_ratio = float(
             np.mean((hsv[:, :, 0] >= 8) & (hsv[:, :, 0] <= 32) & (hsv[:, :, 1] >= 110) & (hsv[:, :, 2] >= 150))
         )
-        if _has_visual_content(speed_roi, min_std=14.0, min_bright_ratio=0.02):
-            txt, conf = self._rec(frame_720, _SPEED_ROI)
-            norm = unicodedata.normalize("NFKC", txt).upper().replace(" ", "")
-            if conf >= 0.45:
-                if "2X" in norm or norm == "2":
-                    return True
-                if "1X" in norm or norm == "1":
-                    return False
         if orange_ratio >= 0.08:
             return True
-        speed_gray = cv2.cvtColor(speed_roi, cv2.COLOR_BGR2GRAY)
-        bright_ratio = float(np.mean(speed_gray >= 180))
-        if float(np.median(speed_gray)) < 140.0 and 0.04 <= bright_ratio <= 0.60:
-            return False
+        for roi in (_SPEED_TEXT_ROI, _SPEED_ROI):
+            patch = _crop(frame_720, roi)
+            if _has_visual_content(patch, min_std=14.0, min_bright_ratio=0.02):
+                txt, conf = self._rec(frame_720, roi)
+                norm = unicodedata.normalize("NFKC", txt).upper().replace("×", "X").replace(" ", "")
+                if conf >= 0.45:
+                    if "2X" in norm or norm == "2":
+                        return True
+                    if "1X" in norm or norm == "1":
+                        return False
         return None
 
     def _has_defeat_refund_text(self, frame_720: np.ndarray) -> bool:
@@ -748,7 +775,9 @@ class BattleHUDParser:
                     cost = _parse_int(cost_txt, 0, 99)
 
             affordable: bool | None = (dp >= cost) if (dp is not None and cost is not None) else None
+            on_cooldown = _detect_card_cooldown(body)
             dimmed = bool(color_span < 18.0 and float(gray_body.mean()) < 120.0)
+            deployable = bool(affordable is True and not on_cooldown and not dimmed)
             profession, placement = self._detect_card_role(frame_720, x1, y1)
             slot_idx = len(slots)
             slots.append(
@@ -761,6 +790,8 @@ class BattleHUDParser:
                     cost=cost,
                     affordable=affordable,
                     dimmed=dimmed,
+                    on_cooldown=on_cooldown,
+                    deployable=deployable,
                     profession=profession,
                     placement=placement,
                     signature=_patch_dhash(body),
