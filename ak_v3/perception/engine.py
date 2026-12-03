@@ -315,8 +315,8 @@ class PerceptionEngine(PerceptionEngineProtocol):
     """Tiered perception engine combining PPOCR, OmniParser v2, and Spotlight detection.
 
     Automatically uses parallel ORT execution on >=3-CPU hosts and sequential 2-thread ORT
-    inside constrained <=2.5-CPU containers (e.g. N100 Docker --cpus=1.5) to eliminate CFS
-    thread contention (~1.2s faster on N100).
+    inside constrained <=2.5-CPU containers (e.g. Docker --cpus=1.5) to eliminate CFS
+    thread contention (~1.2s faster on constrained CPUs).
     """
 
     def __init__(

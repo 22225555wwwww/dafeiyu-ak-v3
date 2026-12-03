@@ -657,7 +657,7 @@ class ToolRegistry:
             strategic_queue_tools = [
                 _fn_tool(
                     "enqueue_push_stages",
-                    "将一组顺序推进的主线/活动关卡压入 NAS 本地 0-Token 执行队列，由本地编排器依次通过 MAA 与自动排阵推图（支持 support_mode='prefer'|'auto'|'off' 借好友助战破局）。",
+                    "将一组顺序推进的主线/活动关卡压入本地 0-Token 执行队列，由本地编排器依次通过 MAA 与自动排阵推图（支持 support_mode='prefer'|'auto'|'off' 借好友助战破局）。",
                     {
                         "stages": {"type": "array", "items": {"type": "string"}},
                         "stop_on_failure": {"type": "boolean", "default": True},
@@ -668,7 +668,7 @@ class ToolRegistry:
                 ),
                 _fn_tool(
                     "enqueue_account_action",
-                    "下发单步确定性账号运营动作至 NAS 本地执行队列（calibrate_telemetry/scan_depot/scan_box/gacha_ten/gacha_once/raise_potential/collect_mail）。",
+                    "下发单步确定性账号运营动作至本地执行队列（calibrate_telemetry/scan_depot/scan_box/gacha_ten/gacha_once/raise_potential/collect_mail）。",
                     {
                         "action": {
                             "type": "string",
@@ -679,7 +679,7 @@ class ToolRegistry:
                 ),
                 _fn_tool(
                     "enqueue_raise_operators",
-                    "批量下发干员培养任务至 NAS 本地执行队列（支持 target_level 喂录像带升级、target_elite 精英化、target_skill_level 技能升级）。",
+                    "批量下发干员培养任务至本地执行队列（支持 target_level 喂录像带升级、target_elite 精英化、target_skill_level 技能升级）。",
                     {
                         "targets": {
                             "type": "array",
@@ -700,7 +700,7 @@ class ToolRegistry:
                 _fn_tool(
                     "enqueue_daily_routine",
                     (
-                        "下发日常清剿/基建收菜/公招/指定资源关连续刷取任务至 NAS 本地执行队列。"
+                        "下发日常清剿/基建收菜/公招/指定资源关连续刷取任务至本地执行队列。"
                         "modules 仅支持以下标准模块（含邮件/免费公招/签到→award，访友/信用商店→mall，基建/线索→infrast）："
                         "startup, award, mall, recruit, infrast, fight, annihilation。"
                     ),

@@ -1830,7 +1830,7 @@ class DafeiyuReActAgent:
 
             if mode == "strategic" and enqueued_in_step:
                 ev_id = _new_event_id("diary")
-                summary = content or "已向本地任务编排器批量下发任务包，交由 NAS 本地执行。"
+                summary = content or "已向本地任务编排器批量下发任务包，交由宿主机本地执行。"
                 self.memory.append_diary(
                     summary=summary,
                     objective=clean_objective,

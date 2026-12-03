@@ -113,9 +113,9 @@ def _default_model_dir() -> Path:
     env_dir = os.environ.get("MODEL_DIR", "").strip()
     if env_dir and Path(env_dir).is_dir():
         return Path(env_dir)
-    nas_default = Path("/app/resource/model")
-    if nas_default.is_dir():
-        return nas_default
+    container_default = Path("/app/resource/model")
+    if container_default.is_dir():
+        return container_default
     return ROOT_DIR / "models"
 
 

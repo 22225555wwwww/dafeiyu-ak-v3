@@ -247,7 +247,7 @@ def classify_failure(
 
 
 class LocalMissionOrchestrator:
-    """Crash-safe NAS local mission queue & 0-token execution hub (Pillars C2 & C3)."""
+    """Crash-safe local host mission queue & 0-token execution hub (Pillars C2 & C3)."""
 
     def __init__(
         self,

@@ -13,7 +13,7 @@
 2. **跨层工具平铺暴露**（[tools.py](../ak_v3/brain/tools.py#L327-L600)）：`ui_act` / `battle_deploy`（像素手操）、`maa_copilot` / `maa_navigate`（确定性自动化）、`game_lookup` / `prts_search`（只读查询）、`maa_endgame`（宏观长线）全部堆在同一个 24 工具列表中，上层遇到微弱摩擦就会滑落到底层微操。
 3. **重上下文开销**：24 个长描述 Schema + 长篇系统提示 + 最多 2 张 Base64 视觉截图，令单纯决定“下一步推 1-4”也要等待 5～18 秒。
 
-**阶段 C 的核心目标**：**控制权反转（Inversion of Control）**——外循环下沉到 NAS 本地 `LocalMissionOrchestrator`（0 Token 执行），大肥鱼退居低频 **L4 战略大脑**（默认纯文本极简输入 1.5～3s 下发任务包；仅遇未知界面或群友视觉提问才按需切入视觉救援）。
+**阶段 C 的核心目标**：**控制权反转（Inversion of Control）**——外循环下沉到宿主机本地 `LocalMissionOrchestrator`（0 Token 执行），大肥鱼退居低频 **L4 战略大脑**（默认纯文本极简输入 1.5～3s 下发任务包；仅遇未知界面或群友视觉提问才按需切入视觉救援）。
 
 ```mermaid
 flowchart TB
@@ -22,7 +22,7 @@ flowchart TB
         RM["Rescue Mode（按需唤醒）<br/>带视觉截图 · 全量工具 · max_steps=12<br/>解决未知界面或强教学遮罩后立刻交还"]
     end
 
-    subgraph L3["L3 LocalMissionOrchestrator（NAS 本地 0 Token 外循环）"]
+    subgraph L3["L3 LocalMissionOrchestrator（宿主机本地 0 Token 外循环）"]
         MQ["持久化任务队列 RuntimeState.mission_queue"]
         H1["push_stages → 缓存/PRTS低练/阶段B排阵3变体"]
         H2["raise_operators → 阶段A快技能(喂书+精一+扫Box)"]
@@ -97,7 +97,7 @@ flowchart TB
   - `failure_category: str`（见第 4 节枚举）
   - `attempts: list[dict[str, Any]]`（每次尝试的来源、结果、击杀比 `kills`、耗时）
   - `box_avg_level: float`、`stage_danger_level: str`、`suggested_next: str`
-- 在 `RuntimeState` 中新增 `mission_queue: list[MissionItem]` 与 `last_mission_report: dict[str, Any] | None`，继续使用现有 `CoalaMemory` 的原子落盘（`tempfile + fsync + replace + .bak`），**NAS 意外断电或重启后可从断点队列无缝续跑**。
+- 在 `RuntimeState` 中新增 `mission_queue: list[MissionItem]` 与 `last_mission_report: dict[str, Any] | None`，继续使用现有 `CoalaMemory` 的原子落盘（`tempfile + fsync + replace + .bak`），**宿主机或容器意外断电重启后可从断点队列无缝续跑**。
 
 ### 3.2 外循环状态机与 5 类唤醒策略
 ```python
@@ -147,18 +147,18 @@ flowchart TB
 
 ---
 
-## 6. 支柱 C5：远期「本地小模型」启动门槛与 EQ13 N100 硬件预算
+## 6. 支柱 C5：远期「本地小模型」启动门槛与低功耗宿主预算
 
-仅当 A+B+C 主架构稳健运行并沉淀出充足高质量线上样本后，才按以下**严格门槛与 EQ13 硬件红线**引入本地机器学习模型：
+仅当 A+B+C 主架构稳健运行并沉淀出充足高质量线上样本后，才按以下**严格门槛与低功耗宿主机硬件红线**引入本地机器学习模型：
 
 ### 6.1 小模型 ①：`<5ms` 战术胜率打分器（LightGBM / 2 层 MLP）
 - **启动门槛**：在 `datasets/combat_outcomes.jsonl` 积累 `>= 150` 局真实作战日志（记录 `stage_features`, `box_stats`, `plan_coverage_features` → `stars_earned` / `kills_ratio`）。
 - **收益与资源占用**：内存 `<10 MB`，推理 `<5 ms`，无功耗波动；开打前先对 PRTS 候选与本地排阵 3 变体打通关概率分，预测胜率 `< 40%` 直接劝退跳过不送理智、直转练级。
 
-### 6.2 小模型 ②：L2.5 结构化 UI 兜底副手（`Qwen2.5-0.5B` / `1.5B` INT4，复用 NAS 已有 `ollama`）
+### 6.2 小模型 ②：L2.5 结构化 UI 兜底副手（`Qwen2.5-0.5B` / `1.5B` INT4，复用本地 `ollama`）
 - **启动门槛**：`Rescue Mode` 下累计沉淀 `>= 500` 条验证成功的脱困轨迹，且**严格纯文本结构化训练**（输入：`<200 字节` OpenVINO 场景 + 按钮清单 + 目标；输出：单个标准工具动作 JSON；**绝不输入原始图像**）。
-- **Beelink EQ13 N100 实测约束**（12W 限功 + 当前可用内存约 `5.0 GiB`）：
-  - **严格限线程**：`ollama` 推理强制限制 `num_threads=2`、`keep_alive="5m"`，防止 N100 多核瞬时满载导致整机卡死风险；
+- **低功耗无独显宿主机参考约束**（12W 限功 + 可用内存约 `5.0 GiB`）：
+  - **严格限线程**：`ollama` 推理强制限制 `num_threads=2`、`keep_alive="5m"`，防止受限 CPU 多核瞬时满载导致整机卡死风险；
   - `Qwen2.5-0.5B (Q4_K_M)`：占内存 **~450 MB**，25 token 动作 JSON 约 **0.8～1.2s**（首选）；
   - `Qwen2.5-1.5B (Q4_K_M)`：占内存 **~1.1 GB**，约 **2.0～3.0s**（备用）。
 - **职责边界**：仅插在 `System1Reflex`（硬规则）与 `L4 云端 Rescue Mode` 之间，处理白名单外的新活动通知弹窗，成功则免去云端调用，失败仍安全上交 L4。
@@ -167,10 +167,10 @@ flowchart TB
 
 ## 7. 测试与验收矩阵
 
-| 验证项 | 离线单元测试要求（全 Mock，0 修改 `test_layer1_perception.py`） | NAS 实机验收指标 |
+| 验证项 | 离线单元测试要求（全 Mock，0 修改 `test_layer1_perception.py`） | 实机验收指标 |
 | :--- | :--- | :--- |
 | **双模式工具隔离** | 验证 `openai_tools("strategic")` 彻底不含 `ui_act` / `battle_*`，`openai_tools("full")` 保留全量工具，且不 attach Base64 图片时 payload 体积极简 | 战略思考单步耗时从 `5~18s` 降至 `1.5~3.5s` |
-| **本地队列断点续传** | 模拟 `mission_queue` 执行 2 项后重启 `AutonomousRuntime`，验证第 3 项无缝续跑且 `MissionItem.attempts` 状态不丢失 | NAS 容器重启后队列自动接着推关 |
+| **本地队列断点续传** | 模拟 `mission_queue` 执行 2 项后重启 `AutonomousRuntime`，验证第 3 项无缝续跑且 `MissionItem.attempts` 状态不丢失 | 容器或宿主机重启后队列自动接着推关 |
 | **失败归因总线** | 验证 `0/36`（`<25%`）归类 `combat_early_leak` 自动切变体 B、`22/36` 归类 `combat_mid_defeat` 切变体 C 并触发练级建议 | 不死磕必败关，自动生成完整 `MissionReport` |
 | **云端调用降频** | 模拟 `[daily_award, raise_op, push 1-3, push 1-4]` 连跑全程，`llm_client.complete` 仅在前置下发与最终总结时被调用 2 次 | 连续多关推进阶段云端 LLM 调用次数下降 **≥75%** |
 | **AstrBot 兼容回归** | 全量现有 `test_layer4_web_astrbot_compat.py` 10 个兼容端点测试 100% 绿灯 | QQ 群插件查 brief 与发指令零异常 |

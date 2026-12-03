@@ -5,7 +5,7 @@ Guarantees:
   10s transient error backoff).
 - Instant preemption via `start(objective=...)` while running (`requeued=True`).
 - Immediate MAA cancellation on `stop()` and preemption when MAA is busy.
-- Crash-safe `RuntimeState` & `RuntimeConfig` persistence surviving NAS reboots
+- Crash-safe `RuntimeState` & `RuntimeConfig` persistence surviving host reboots
   via `auto_resume_if_enabled()`.
 - 100% AstrBot-compatible `BridgeBriefResponse` and thread-safe async SSE fan-out.
 """
@@ -877,7 +877,7 @@ class AutonomousRuntime:
         return {"ok": True, "phase": AutonomyPhase.IDLE.value, "message": "已停止自主运营"}
 
     def auto_resume_if_enabled(self) -> bool:
-        """Resume persisted autonomous objective automatically after NAS/container reboot."""
+        """Resume persisted autonomous objective automatically after host/container reboot."""
         with self._lock:
             self._config = self.memory.load_runtime_config()
             self._state = self.memory.load_runtime_state()

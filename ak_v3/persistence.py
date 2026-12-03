@@ -1,4 +1,4 @@
-"""Crash-safe atomic persistence primitives for N100 NAS power/disk resilience.
+"""Crash-safe atomic persistence primitives for host/container power and disk resilience.
 
 Every write uses tempfile + flush + fsync + chmod(0o644) + atomic os.replace +
 parent directory fsync, with automatic .bak fallback and corrupt-file quarantine.

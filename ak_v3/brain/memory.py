@@ -1,7 +1,7 @@
 """Crash-safe persistent CoALA memory implementing MemoryStoreProtocol.
 
 All disk I/O is delegated exclusively to ``ak_v3.persistence`` (atomic tempfiles,
-fsync, parent dir fsync, .bak fallback, and orphan temp sweep) so N100 NAS power
+fsync, parent dir fsync, .bak fallback, and orphan temp sweep) so host power
 loss never corrupts account state, cleared stages, or runtime recovery state.
 """
 

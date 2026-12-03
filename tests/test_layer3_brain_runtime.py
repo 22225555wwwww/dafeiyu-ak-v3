@@ -1327,7 +1327,7 @@ class TestAutonomousRuntime:
 
     def test_reboot_auto_resume_restores_interrupted_objective(self, tmp_path: Path) -> None:
         mem = CoalaMemory(tmp_path / "mem")
-        # Simulate persisted state left on disk right before an N100 NAS reboot!
+        # Simulate persisted state left on disk right before a host/container reboot!
         mem.save_runtime_config(RuntimeConfig(enabled=True, continuous=False, default_sleep_minutes=0))
         mem.save_runtime_state(
             RuntimeState(

@@ -394,7 +394,7 @@ class OperatorResourceShortage(BaseModel):
 
 
 class RuntimeState(BaseModel):
-    """Crash-safe persisted scheduler state surviving NAS reboots."""
+    """Crash-safe persisted scheduler state surviving host/container reboots."""
 
     active_objective: str = ""
     pending_objective: str = ""

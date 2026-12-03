@@ -310,6 +310,21 @@ def arknights_server_weekday(now_dt: datetime | None = None, *, server: str = "C
     return (dt - timedelta(hours=4)).weekday()
 
 
+def _is_infrast_unlocked(cleared_stages: Iterable[str]) -> bool:
+    """Return True when Rhode Island Base (unlocked after 0-11) is available."""
+    for raw in cleared_stages:
+        code = str(raw or "").strip().upper()
+        if code == "0-11":
+            return True
+        if "-" in code and code.split("-", 1)[0].isdigit():
+            try:
+                if int(code.split("-", 1)[0]) >= 1:
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
 def parse_danger_level(danger_text: str) -> int:
     """Convert stage ``danger_level`` string into unified effective level (``lv + elite*40``)."""
     raw = str(danger_text or "").strip()
@@ -836,6 +851,8 @@ class ArknightsStrategist:
                         shortage_val = lmd_deficit
                         kind_label = "龙门币"
 
+                    infrast_unlocked = _is_infrast_unlocked(cleared_set)
+                    daily_mods = ["award", "infrast", "recruit"] if infrast_unlocked else ["award", "recruit"]
                     if stage_spec is not None and sanity_known and sanity_cur >= stage_spec.ap_cost:
                         max_afford = max(1, sanity_cur // stage_spec.ap_cost)
                         runs = max(1, min(6, max_afford, math.ceil(shortage_val / stage_spec.expected_yield)))
@@ -845,7 +862,7 @@ class ArknightsStrategist:
                             f"当前最高可刷 {stage_spec.code}（理智 {sanity_disp}），先刷 {runs} 把再升级，严禁空耗步数硬点升级。"
                         )
                         actions = [
-                            {"tool": "enqueue_daily_routine", "args": {"modules": ["award", "infrast", "recruit"], "fight_stage": stage_spec.code, "repeat": runs}},
+                            {"tool": "enqueue_daily_routine", "args": {"modules": daily_mods, "fight_stage": stage_spec.code, "repeat": runs}},
                             {
                                 "tool": "enqueue_raise_operators",
                                 "args": {
@@ -864,9 +881,13 @@ class ArknightsStrategist:
                     else:
                         milestone_id = "wait_sanity_or_collect_daily"
                         milestone_title = "理智不足，先收日常奖励回体"
-                        rationale = f"缺{kind_label}且当前理智({sanity_cur})不足刷 {stage_spec.code if stage_spec else 'LS-1'}，先收基建/任务奖励。"
+                        wait_mods = ["award", "infrast", "recruit", "mall"] if infrast_unlocked else ["award", "recruit"]
+                        rationale = (
+                            f"缺{kind_label}且当前理智({sanity_cur})不足刷 {stage_spec.code if stage_spec else 'LS-1'}，"
+                            f"先收{'基建/任务' if infrast_unlocked else '日常任务'}奖励。"
+                        )
                         actions = [
-                            {"tool": "enqueue_daily_routine", "args": {"modules": ["award", "infrast", "recruit", "mall"]}},
+                            {"tool": "enqueue_daily_routine", "args": {"modules": wait_mods}},
                         ]
                 elif raise_plan:
                     milestone_id = "raise_core_operators"

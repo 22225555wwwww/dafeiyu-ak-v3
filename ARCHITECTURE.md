@@ -28,7 +28,7 @@ Build a clean-room, high-robustness autonomous Arknights agent (`dafeiyu-ak-v3`)
    - Zero 60-minute forced cooldowns (`default_sleep_minutes = 0`; short 3–5s inter-cycle cadence unless out of sanity or user-paused).
    - Semantic-only SafetyGuard: block top-up / originite purchase or exchange / unauthorized orundum gacha / login / captcha / real-name screens. NEVER halt on OCR balance-number drops.
    - Block replaying already 3★-cleared main stages unless explicitly ordered by the user.
-   - Crash-safe persistence (`tempfile` + `fsync` + `replace` + `dir_fd fsync` + `.bak` fallback + startup `.tmp` sweep) persisting active objectives & cleared stages across N100 NAS reboots.
+   - Crash-safe persistence (`tempfile` + `fsync` + `replace` + `dir_fd fsync` + `.bak` fallback + startup `.tmp` sweep) persisting active objectives & cleared stages across host/container reboots.
 7. **Slim Control Plane & 100% AstrBot Compatibility (Layer 4)**:
    - Drop all v1 monolith modules & legacy routes (except 200 no-op stubs for `POST /api/autonomy/stop` and `POST /api/account/stop` called by AstrBot).
    - Serve all 10 AstrBot endpoints cleanly, including fixing `GET /api/v2/lessons` to return `{"ok": true, "lessons": [...]}`.

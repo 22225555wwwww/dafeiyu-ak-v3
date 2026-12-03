@@ -11,7 +11,7 @@ import os
 import socket
 import sys
 
-REMOTE_HOST = os.environ.get("REMOTE_HOST") or os.environ.get("M4_HOST") or os.environ.get("NAS_HOST") or "127.0.0.1"
+REMOTE_HOST = os.environ.get("REMOTE_HOST") or "127.0.0.1"
 LOCAL_HOST = "127.0.0.1"
 FORWARD_PORTS = tuple(
     int(p.strip())

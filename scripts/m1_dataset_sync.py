@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sync passive dataset from NAS, build gridded annotation queue, or export training bundle."""
+"""Sync passive dataset from remote host, build gridded annotation queue, or export training bundle."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ def _ensure_readable_tree(root: Path) -> None:
                 pass
 
 
-def sync_from_nas(
+def sync_from_remote(
     dataset_root: Path,
     *,
     host: str,
@@ -86,8 +86,8 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=500)
     parser.add_argument("--val-ratio", type=float, default=0.15)
     parser.add_argument("--only-approved", action="store_true")
-    parser.add_argument("--host", default=os.environ.get("NAS_HOST", "127.0.0.1"))
-    parser.add_argument("--user", default=os.environ.get("NAS_USER", os.environ.get("USER", "user")))
+    parser.add_argument("--host", default=os.environ.get("REMOTE_HOST", "127.0.0.1"))
+    parser.add_argument("--user", default=os.environ.get("REMOTE_USER", os.environ.get("USER", "user")))
     parser.add_argument("--remote-dir", default=os.environ.get("DATASET_REMOTE_DIR", "/data/dafeiyu_dataset"))
     parser.add_argument("--ssh-key", default=os.environ.get("SSH_KEY_PATH", str(Path.home() / ".ssh" / "id_ed25519")))
     args = parser.parse_args()
@@ -98,7 +98,7 @@ def main() -> int:
         return 1
 
     if args.sync:
-        sync_from_nas(
+        sync_from_remote(
             root,
             host=args.host,
             user=args.user,

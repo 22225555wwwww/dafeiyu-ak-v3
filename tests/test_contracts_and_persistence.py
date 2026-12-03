@@ -60,7 +60,7 @@ def test_read_json_safe_recovers_from_bak_and_quarantines_corrupt(tmp_path: Path
     atomic_write_json(path, {"phase": "running", "objective": "推进主线 0-7"})
     atomic_write_json(path, {"phase": "running", "objective": "推进主线 0-8"})
 
-    # Simulate NAS power-loss truncation on the primary file.
+    # Simulate host power-loss truncation on the primary file.
     path.write_text('{"phase": "runn', encoding="utf-8")
 
     recovered = read_json_safe(path, default={"phase": "idle"})
