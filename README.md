@@ -3,6 +3,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab.svg)](pyproject.toml)
 
+> [!CAUTION]
+> **⚠️ 重要安全与封号免责声明（使用前必读）**
+>
+> - **封号安全性无法保障**：任何第三方自动化工具、模拟触控、脚本或 AI 智能体接入游戏，均可能违反对应游戏《用户协议》与反作弊规则，存在被官方检测、警告、限制功能、数据回档乃至**永久封号**的高风险。本项目**无法提供、也绝不承诺任何防封能力或账号安全保障**。
+> - **被封无责、风险完全自担**：下载、编译、部署、修改或运行本项目（及其衍生版本）所产生的一切后果——包括但不限于**游戏账号封禁/冻结、游戏内资源/养成材料/抽卡道具误消耗、错误操作或任何直接与间接损失**——均由使用者**本人独立承担全部责任**。本项目作者及所有贡献者**概不负责，亦不承担任何赔偿、恢复或法律责任**。
+> - **切勿用于主号**：项目仍处于高频实机测试与持续修补阶段，仅适用于**可承受彻底弃号损失的测试小号**；切勿在主力账号、氪金账号或高价值账号上使用。**使用本项目即视为您已充分阅读、理解并无条件同意上述全部免责条款。**
+
 **`dafeiyu-ak-v3`** 是一个面向《明日方舟》的快慢双系统自主智能体框架。它将 **MaaCore 确定性自动化**、**离线 0-Token 战术排阵与开荒军师**、**OpenVINO/ONNX 毫秒级本地视觉反射** 以及 **多模态大模型视觉接管（Rescue Mode）** 深度融合，并配备基于 WebCodecs H.264 22FPS 低延迟推流的独立 Web 控制台与 AstrBot 插件桥接。
 
 ---
@@ -128,7 +135,7 @@ pytest -q
 ## 致谢与免责声明
 
 - 感谢 [MaaAssistantArknights](https://github.com/MaaAssistantArknights/MaaAssistantArknights)、[ArknightsGameData](https://github.com/Kengxxiao/ArknightsGameData)、[Arknights-Tile-Pos](https://github.com/MaaAssistantArknights/Arknights-Tile-Pos) 与 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 社区提供的优秀开源基础设施与游戏数据结构。
-- 本项目仅用于**多模态智能体架构、确定性规划与计算机视觉工程学习研究**，请遵守相关游戏用户协议，勿用于任何违规或商业用途。
+- 本项目按「现状」（AS IS）提供，仅用于**多模态智能体架构、确定性规划与计算机视觉工程学习研究**，不提供任何明示或暗示的担保。**使用者因违反相关游戏用户协议而导致的任何账号封禁（封号）、限制登录、资产损毁或衍生责任，作者及贡献者均不承担任何责任（被封无责），请自担全部风险并勿用于任何商业或违规用途。**
 
 ## 开源协议
 
