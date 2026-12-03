@@ -12,6 +12,14 @@
 
 **`dafeiyu-ak-v3`** 是一个面向《明日方舟》的快慢双系统自主智能体框架。它将 **MaaCore 确定性自动化**、**离线 0-Token 战术排阵与开荒军师**、**OpenVINO/ONNX 毫秒级本地视觉反射** 以及 **多模态大模型视觉接管（Rescue Mode）** 深度融合，并配备基于 WebCodecs H.264 22FPS 低延迟推流的独立 Web 控制台与 AstrBot 插件桥接。
 
+> [!NOTE]
+> **核心组件声明：本项目使用了 MaaCore（MaaAssistantArknights）**
+>
+> - **底层执行引擎**：本项目的确定性游戏自动化能力（包括 PRTS 自动代理/抄作业、日常资源刷取、公开招募、罗德岛基建换班、信用商店及仓库/干员 Box 识别等）基于 **[MaaAssistantArknights (MAA)](https://github.com/MaaAssistantArknights/MaaAssistantArknights)** 提供的核心引擎 **MaaCore**（通过 [`PersistentMaaCoreBackend`](ak_v3/engines/maacore_backend.py) 的 Python `Asst` 绑定调用，并支持 `maa-cli` 子进程回退）。
+> - **未打包分发的运行时依赖**：本仓库**不包含、亦不随库分发**任何 `MaaCore` 二进制动态库或 MAA 游戏资源文件，用户需自行从 MAA 官方渠道获取并配置 `MAA_DATA_DIR`。
+> - **独立非官方声明**：`dafeiyu-ak-v3` 为独立的第三方社区研究项目，**并非 MAA 官方项目**，亦与 MAA 开发团队无隶属、合作或背书关系；使用过程中若因上层调度逻辑产生异常操作，请勿向 MAA 官方反馈。
+> - **开源协议合规提示**：`MaaAssistantArknights`（含 **MaaCore**）采用 **GNU Affero General Public License v3.0 (AGPL-3.0)** 开源。若您将本项目与 MaaCore 合并分发，或作为网络服务对外提供交互运行，请务必遵守 **AGPL-3.0** 的对应条款。
+
 ---
 
 ## 系统架构（快慢双系统协同）
@@ -134,9 +142,10 @@ pytest -q
 
 ## 致谢与免责声明
 
-- 感谢 [MaaAssistantArknights](https://github.com/MaaAssistantArknights/MaaAssistantArknights)、[ArknightsGameData](https://github.com/Kengxxiao/ArknightsGameData)、[Arknights-Tile-Pos](https://github.com/MaaAssistantArknights/Arknights-Tile-Pos) 与 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 社区提供的优秀开源基础设施与游戏数据结构。
+- 感谢 **[MaaAssistantArknights（含 MaaCore 核心引擎）](https://github.com/MaaAssistantArknights/MaaAssistantArknights)**、[ArknightsGameData](https://github.com/Kengxxiao/ArknightsGameData)、[Arknights-Tile-Pos](https://github.com/MaaAssistantArknights/Arknights-Tile-Pos) 与 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 社区提供的优秀开源基础设施与游戏数据结构。
 - 本项目按「现状」（AS IS）提供，仅用于**多模态智能体架构、确定性规划与计算机视觉工程学习研究**，不提供任何明示或暗示的担保。**使用者因违反相关游戏用户协议而导致的任何账号封禁（封号）、限制登录、资产损毁或衍生责任，作者及贡献者均不承担任何责任（被封无责），请自担全部风险并勿用于任何商业或违规用途。**
 
 ## 开源协议
 
-基于 [MIT License](LICENSE) 开源。
+- 本仓库自有代码基于 [MIT License](LICENSE) 开源。
+- 运行时核心依赖 **MaaCore** 归属于 [MaaAssistantArknights](https://github.com/MaaAssistantArknights/MaaAssistantArknights)，基于 **GNU AGPL-3.0** 协议授权；若将本项目与 MaaCore 合并分发或部署为对外提供交互的网络服务，须严格遵守 **AGPL-3.0** 协议要求。
