@@ -495,6 +495,8 @@ class PersistentMaaCoreBackend(MaaRunnerProtocol):
         self._error_events: list[str] = []
         self._results: dict[str, dict[str, Any]] = {}
         self._finished = self._failed = False
+        self.stall_timeout_s: float | None = None
+        self._last_callback_at: float = 0.0
 
     @property
     def mode(self) -> str:
@@ -573,6 +575,13 @@ class PersistentMaaCoreBackend(MaaRunnerProtocol):
                 self._connected = False
             if not self._in_task:
                 return
+            is_progress_msg = (
+                what in _RESULTS
+                or event in ("AllTasksCompleted", "TaskChainCompleted", "TaskChainStart", "SubTaskStart", "SubTaskCompleted")
+                or message in (10001, 10002, 20001, 20002)
+            )
+            if is_progress_msg:
+                self._last_callback_at = time.monotonic()
             if what in _RESULTS:
                 prev = self._results.get(what)
                 prev_details = prev.get("details", prev) if isinstance(prev, dict) else None
@@ -769,18 +778,26 @@ class PersistentMaaCoreBackend(MaaRunnerProtocol):
             results = [f"{k} {json.dumps(v, ensure_ascii=False, default=str)}" for k, v in self._results.items()]
             return "\n".join([*results, *self._logs, *(["AllTasksCompleted"] if self._finished else [])])
 
-    def _wait_native(self, native: Any, deadline: float) -> str:
+    def _wait_native(self, native: Any, deadline: float, *, stall_timeout_s: float = 0.0) -> str:
         idle_since: float | None = None
         while True:
             if self._cancel.is_set():
                 return "cancelled"
             with self._state_lock:
                 finished, failed, connected = self._finished, self._failed, self._connected
+                last_cb = self._last_callback_at
             if not connected or failed:
                 return "failed"
             now = time.monotonic()
             if native.running():
                 idle_since = None
+                if stall_timeout_s > 0 and last_cb > 0 and (now - last_cb) >= stall_timeout_s:
+                    with self._state_lock:
+                        self._record_error_event_locked(
+                            "StallTimeout",
+                            {"message": f"MaaCore 连续 {int(round(stall_timeout_s))}s 无进度回调，疑似卡在当前界面"},
+                        )
+                    return "timeout"
             elif finished:
                 return "ok"
             elif idle_since is None:
@@ -791,7 +808,10 @@ class PersistentMaaCoreBackend(MaaRunnerProtocol):
                 return "failed"
             if now >= deadline:
                 return "timeout"
-            self._updated.wait(min(0.04, max(0.0, deadline - now)))
+            wait_cap = max(0.0, deadline - now)
+            if stall_timeout_s > 0 and last_cb > 0:
+                wait_cap = min(wait_cap, max(0.01, stall_timeout_s - (now - last_cb)))
+            self._updated.wait(min(0.04, wait_cap))
             self._updated.clear()
 
     def _resolve_tasks(self, args: list[str]) -> list[tuple[str, dict[str, Any]]] | None:
@@ -823,6 +843,7 @@ class PersistentMaaCoreBackend(MaaRunnerProtocol):
                 self._results.clear()
                 self._finished = self._failed = False
                 self._in_task = True
+                self._last_callback_at = time.monotonic()
                 self._mode, self._last_error = "persistent_maacore", ""
             self._updated.clear()
 
@@ -835,12 +856,26 @@ class PersistentMaaCoreBackend(MaaRunnerProtocol):
                     self._in_task = False
                 return self._fallback(args, timeout_s, str(exc))
 
+            has_battle_task = any(
+                t in ("Fight", "Copilot", "SSSCopilot", "ParadoxCopilot", "Roguelike", "Reclamation", "StrongholdProtocol")
+                for t, _ in tasks
+            )
+            eff_stall_s = (
+                float(self.stall_timeout_s)
+                if self.stall_timeout_s is not None
+                else (480.0 if has_battle_task else 150.0)
+            )
+
             try:
                 if self._cancel.is_set():
                     self._dispose()
                     return -9, "", "MaaCore 作业已取消"
                 deadline = time.monotonic() + max(1, int(timeout_s))
-                outcome = self._wait_native(native, deadline) if native.start() else "failed"
+                outcome = (
+                    self._wait_native(native, deadline, stall_timeout_s=eff_stall_s)
+                    if native.start()
+                    else "failed"
+                )
                 stdout = self._stdout()
                 if outcome == "ok":
                     return 0, stdout, ""

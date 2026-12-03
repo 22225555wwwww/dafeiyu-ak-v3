@@ -1009,10 +1009,10 @@ class AutonomousRuntime:
             cont_mode = self._state.continuous if was_running else False
 
         objective = (
-            f'定时日常任务（{chosen_slot}）：请优先使用 maa_daily(modules=["startup","award","mall","recruit","infrast"]) '
+            f'定时日常任务（{chosen_slot}）：请优先使用 enqueue_daily_routine(modules=["startup","award","mall","recruit","infrast"]) '
             "完成每日签到、基建收菜换班、公开招募、信用商店采购与任务领奖，并检查邮箱红点；"
-            "若当前理智接近上限且无主线阻塞可顺手清理溢出理智。"
-            '完成后调用 finish_cycle(outcome="completed") 汇报，随后自动恢复原主线运营。'
+            "若基建(infrast)未解锁、卡教学或超时失败，请跳过 infrast 仅完成 award/mall/recruit 后立刻调用 "
+            'finish_cycle(outcome="completed") 恢复原主线运营。'
         )
         res = self.start(objective=objective, continuous=cont_mode, preempt=False, persist_continuous=False)
         if not res.get("ok"):
@@ -1081,11 +1081,34 @@ class AutonomousRuntime:
             return float(min(self._config.default_sleep_minutes, 15) * 60)
         return float(max(0, self._config.inter_cycle_seconds))
 
+    def _release_scheduled_daily_locked(self, reason: str) -> str:
+        """Release a scheduled daily slot back to ``resume_objective`` (or autonomous mode) safely."""
+        old_obj = str(self._state.active_objective or "").strip()
+        restored = str(self._state.resume_objective or "").strip()
+        self._state = self._state.model_copy(
+            update={
+                "active_objective": restored,
+                "resume_objective": "",
+                "last_mission_report": None,
+                "mission_queue": self._skip_pending_missions_locked(),
+                "phase": AutonomyPhase.RUNNING,
+                "next_wake_at": "",
+            }
+        )
+        self.memory.save_runtime_state(self._state)
+        self._emit_runtime_event(
+            "system",
+            reason,
+            {"released_scheduled_objective": old_obj, "resumed_objective": restored},
+        )
+        return restored
+
     def _loop(self, token: int, stop_event: threading.Event) -> None:
         pending_rescue_reason = ""
         pending_rescue_auto_exit = True
         force_strategic_replan = False
         one_shot_strategic_cycles = 0
+        scheduled_daily_cycles = 0
         last_tracked_objective = ""
         last_failure_sig = ""
         same_failure_streak = 0
@@ -1149,6 +1172,7 @@ class AutonomousRuntime:
                     if cur_obj != last_tracked_objective:
                         last_tracked_objective = cur_obj
                         one_shot_strategic_cycles = 0
+                        scheduled_daily_cycles = 0
                         last_failure_sig = ""
                         same_failure_streak = 0
                         battle_continue_streak = 0
@@ -1260,6 +1284,34 @@ class AutonomousRuntime:
                             ):
                                 continue
 
+                            # Bounded scheduled-daily failure guard: never stay trapped on failed/stalled infrast forever.
+                            is_scheduled_daily = str(self._state.active_objective or "").strip().startswith(
+                                _SCHEDULED_DAILY_PREFIX
+                            )
+                            summary_low = (report.summary or "").lower()
+                            is_infrast_or_stall = any(
+                                tok in summary_low for tok in ("timeout", "超时", "stall", "无进度", "基建", "infrast")
+                            )
+                            if (
+                                is_scheduled_daily
+                                and report.status in ("failed", "out_of_sanity")
+                                and (
+                                    same_failure_streak >= 2
+                                    or (report.kind == "daily_routine" and is_infrast_or_stall)
+                                )
+                                and self._state.continuous
+                                and self._config.enabled
+                                and not stop_event.is_set()
+                            ):
+                                self._release_scheduled_daily_locked(
+                                    f"定时日常遇到阻塞（{report.summary or report.failure_category}），自动跳过并恢复原自主运营目标"
+                                )
+                                pending_rescue_reason = ""
+                                force_strategic_replan = False
+                                same_failure_streak = 0
+                                last_failure_sig = ""
+                                continue
+
                             # Bounded user directive finished its local mission queue -> release back to autonomous!
                             if (
                                 report.status == "completed"
@@ -1350,6 +1402,8 @@ class AutonomousRuntime:
                         pending_rescue_auto_exit = True
                     elif strategic_mode and "mode" in sig_params:
                         ran_strategic = True
+                        if str(objective or "").strip().startswith(_SCHEDULED_DAILY_PREFIX):
+                            scheduled_daily_cycles += 1
                         if not self._state.continuous:
                             one_shot_strategic_cycles += 1
                         force_strategic_replan = False
@@ -1438,6 +1492,22 @@ class AutonomousRuntime:
                         and not stop_event.is_set()
                         and self.orchestrator.has_pending_missions()
                     ):
+                        continue
+
+                    if (
+                        self._config.enabled
+                        and not stop_event.is_set()
+                        and str(self._state.active_objective or "").strip().startswith(_SCHEDULED_DAILY_PREFIX)
+                        and outcome.phase == AutonomyPhase.IDLE
+                        and not self.orchestrator.has_pending_missions()
+                        and (
+                            outcome.outcome in ("completed", "progress", "blocked", "error", "out_of_sanity")
+                            or scheduled_daily_cycles >= 2
+                        )
+                    ):
+                        self._release_scheduled_daily_locked(
+                            f"定时日常任务结束（{outcome.outcome}），自动恢复原自主运营目标：{self._state.resume_objective or '全权自主'}"
+                        )
                         continue
 
                     if (

@@ -134,3 +134,45 @@ def test_real_m4_replay_workflow() -> None:
     assert plan_d.support_mode == "prefer"
     assert plan_d.recommended_actions[0]["tool"] == "enqueue_push_stages"
     assert plan_d.recommended_actions[0]["args"]["support_mode"] == "prefer"
+
+
+def test_kb_fixes_tier_lists_subprofession_balance_and_operator_specs() -> None:
+    from ak_v3.brain.strategist import (
+        KEY_5STAR_CORE,
+        KEY_6STAR_CORE,
+        LOW_VALUE_EARLY_OPS,
+        META_LOW_STAR_CORE,
+    )
+
+    assert "能天使" in KEY_6STAR_CORE and "能天使" not in KEY_5STAR_CORE
+    assert "维什戴尔" in KEY_6STAR_CORE and "玛恩纳" in KEY_6STAR_CORE
+    assert "安赛尔" in META_LOW_STAR_CORE and "安塞尔" not in META_LOW_STAR_CORE
+    assert "史都华德" in META_LOW_STAR_CORE and "史都华德" not in LOW_VALUE_EARLY_OPS
+
+    gd = GameDataIndex(DATA_DIR)
+    # Operator combat metadata enrichment preserves backward compatibility and exposes elite blocks/ASPD/damage type
+    saria = gd.lookup_operator("塞雷娅")
+    blaze = gd.lookup_operator("煌")
+    myrtle = gd.lookup_operator("桃金娘")
+    kroos = gd.lookup_operator("克洛丝")
+    steward = gd.lookup_operator("史都华德")
+    assert saria is not None and saria["block_by_elite"] == [2, 3, 3]
+    assert blaze is not None and blaze["block_by_elite"] == [2, 2, 3]
+    assert myrtle is not None and "0" in myrtle["combat_note"]
+    assert kroos is not None and kroos["base_attack_time"] == 1.0 and kroos["damage_type"] == "physical"
+    assert steward is not None and steward["damage_type"] == "arts"
+
+    # Squad selection preserves a block-2 pioneer even if two higher-rarity non-pioneer vanguards exist
+    strat = ArknightsStrategist(gamedata=gd)
+    box_vg = [
+        {"name": "风笛", "rarity": 6, "elite": 0, "level": 30, "own": True},
+        {"name": "伊内丝", "rarity": 6, "elite": 0, "level": 30, "own": True},
+        {"name": "芬", "rarity": 3, "elite": 0, "level": 20, "own": True},
+    ]
+    squad = strat.evaluate_core_squad(box_vg)
+    assert "芬" in squad.squad_names[:2]
+
+    # KEY_6STAR_CORE ranks higher than generic 6★ at the same effective level
+    m_core = strat._op_meta({"name": "维什戴尔", "rarity": 6, "elite": 0, "level": 1})
+    m_generic = strat._op_meta({"name": "通用六星测试", "rarity": 6, "elite": 0, "level": 1})
+    assert m_core["score"] > m_generic["score"]

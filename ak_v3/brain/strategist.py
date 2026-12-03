@@ -80,6 +80,38 @@ CORE_ROLE_QUOTAS: tuple[tuple[str, int], ...] = (
     ("近卫", 1),
 )
 
+# Top carry / cornerstone / core support 6★ operators for progression prioritization.
+KEY_6STAR_CORE: frozenset[str] = frozenset(
+    {
+        "维什戴尔",
+        "逻各斯",
+        "玛恩纳",
+        "锏",
+        "纯烬艾雅法拉",
+        "缄默德克萨斯",
+        "麒麟R夜刀",
+        "塞雷娅",
+        "黍",
+        "棘刺",
+        "山",
+        "泥岩",
+        "伊内丝",
+        "风笛",
+        "能天使",
+        "艾雅法拉",
+        "银灰",
+        "煌",
+        "假日威龙陈",
+        "百炼嘉维尔",
+        "重岳",
+        "提丰",
+        "妮芙",
+        "乌尔比安",
+        "娜仁图亚",
+        "荒芜拉普兰德",
+    }
+)
+
 # Curated high-ROI progression tiers beyond rarity.
 KEY_5STAR_CORE: frozenset[str] = frozenset(
     {
@@ -100,7 +132,6 @@ KEY_5STAR_CORE: frozenset[str] = frozenset(
         "极境",
         "柏喙",
         "星极",
-        "能天使",
     }
 )
 META_LOW_STAR_CORE: frozenset[str] = frozenset(
@@ -113,14 +144,17 @@ META_LOW_STAR_CORE: frozenset[str] = frozenset(
         "流星",
         "杰西卡",
         "松果",
+        "白雪",
+        "史都华德",
         "卡达",
         "远山",
+        "伊桑",
         "调香师",
         "苏苏洛",
         "末药",
         "嘉维尔",
         "芙蓉",
-        "安塞尔",
+        "安赛尔",
         "斑点",
         "古米",
         "蛇屠箱",
@@ -129,11 +163,13 @@ META_LOW_STAR_CORE: frozenset[str] = frozenset(
         "慕斯",
         "芳汀",
         "砾",
+        "阿消",
+        "暗索",
         "梓兰",
         "炎熔",
     }
 )
-LOW_VALUE_EARLY_OPS: frozenset[str] = frozenset({"夜刀", "黑角", "巡林者", "杜林", "12F", "安德切尔", "史都华德", "香草"})
+LOW_VALUE_EARLY_OPS: frozenset[str] = frozenset({"夜刀", "黑角", "巡林者", "杜林", "12F", "安德切尔", "香草"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -370,12 +406,13 @@ class ArknightsStrategist:
         gd = self.gamedata.lookup_operator(name) if (name and hasattr(self.gamedata, "lookup_operator")) else None
         rarity = int((row.get("rarity") if row.get("rarity") is not None else (gd or {}).get("rarity", 3)) or 3)
         profession = str(row.get("profession") or (gd or {}).get("profession") or "")
+        sub_profession = str(row.get("sub_profession") or (gd or {}).get("sub_profession") or "")
         elite = int(row.get("elite") or 0)
         level = int(row.get("level") or 1)
         eff_lv = level + elite * 40
         tier_bonus = 0.0
         if rarity >= 6:
-            tier_bonus = 120.0
+            tier_bonus = 140.0 if name in KEY_6STAR_CORE else 115.0
         elif rarity == 5:
             tier_bonus = 75.0 if name in KEY_5STAR_CORE else 55.0
         elif rarity == 4:
@@ -391,6 +428,7 @@ class ArknightsStrategist:
             "name": name,
             "rarity": rarity,
             "profession": profession,
+            "sub_profession": sub_profession,
             "elite": elite,
             "level": level,
             "effective_level": eff_lv,
@@ -410,11 +448,36 @@ class ArknightsStrategist:
         chosen_names: set[str] = set()
         role_gaps: list[str] = []
 
+        preferred_sub_groups: dict[str, tuple[tuple[str, ...], ...]] = {
+            "先锋": (("pioneer",),),  # Ensure at least one block-2 pioneer before flagbearers/chargers
+            "医疗": (("physician", "wandermedic"), ("ringhealer",)),
+            "重装": (("protector",), ("guardian",)),
+        }
+
         for role_name, quota in CORE_ROLE_QUOTAS:
             role_ops = [m for m in metas if m["profession"] == role_name and m["name"] not in chosen_names]
-            picked = role_ops[:quota]
+            picked: list[dict[str, Any]] = []
+            for sub_group in preferred_sub_groups.get(role_name, ()):
+                if len(picked) >= quota:
+                    break
+                hit = next(
+                    (
+                        m
+                        for m in role_ops
+                        if m.get("sub_profession") in sub_group and m["name"] not in chosen_names
+                    ),
+                    None,
+                )
+                if hit is not None:
+                    picked.append(hit)
+                    chosen_names.add(hit["name"])
+            for m in role_ops:
+                if len(picked) >= quota:
+                    break
+                if m["name"] not in chosen_names:
+                    picked.append(m)
+                    chosen_names.add(m["name"])
             chosen.extend(picked)
-            chosen_names.update(m["name"] for m in picked)
             if len(picked) < quota:
                 role_gaps.append(f"缺{role_name}({len(picked)}/{quota})")
 

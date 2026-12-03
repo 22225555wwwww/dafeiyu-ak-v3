@@ -163,6 +163,53 @@ def project_tile(
     )
 
 
+SUB_PROFESSION_COMBAT_SPECS: dict[str, dict[str, Any]] = {
+    "protector": {"block_by_elite": [3, 3, 3], "base_attack_time": 1.2, "damage_type": "physical", "combat_note": "铁卫主T，精一后稳3挡"},
+    "guardian": {"block_by_elite": [2, 3, 3], "base_attack_time": 1.2, "damage_type": "physical", "combat_note": "守护者奶盾：精0仅2挡，精1起阻挡2→3"},
+    "pioneer": {"block_by_elite": [2, 2, 2], "base_attack_time": 1.05, "damage_type": "physical", "combat_note": "尖兵2挡先锋，适合开局抢点卡位"},
+    "charger": {"block_by_elite": [1, 1, 1], "base_attack_time": 1.0, "damage_type": "physical", "combat_note": "冲锋手1挡杀回，忌单守双线"},
+    "bearer": {"block_by_elite": [1, 1, 1], "base_attack_time": 1.3, "damage_type": "physical", "combat_note": "执旗手开回费技能期间阻挡强制为0且停攻，严禁单守主路"},
+    "agent": {"block_by_elite": [1, 1, 1], "base_attack_time": 1.0, "damage_type": "physical", "combat_note": "情报官1挡快活，可远程与反隐"},
+    "centurion": {"block_by_elite": [2, 2, 3], "base_attack_time": 1.2, "damage_type": "physical", "combat_note": "强攻手群卫：精0/精1仅2挡，精2起阻挡2→3"},
+    "lord": {"block_by_elite": [2, 2, 2], "base_attack_time": 1.3, "damage_type": "physical", "combat_note": "领主2挡远卫，可远程及对空"},
+    "fearless": {"block_by_elite": [1, 1, 1], "base_attack_time": 1.5, "damage_type": "physical", "combat_note": "无畏者1挡高攻剑圣，适合单切精英"},
+    "librator": {"block_by_elite": [0, 0, 0], "base_attack_time": 1.2, "damage_type": "physical", "combat_note": "解放者常态0阻挡不攻击，开技能恢复3挡并爆发"},
+    "fighter": {"block_by_elite": [1, 1, 1], "base_attack_time": 0.78, "damage_type": "physical", "combat_note": "斗士高攻速1挡，低费单守"},
+    "fastshot": {"block_by_elite": [0, 0, 0], "base_attack_time": 1.0, "damage_type": "physical", "combat_note": "快狙优先对空，遇重甲易跌入5%保底抛光"},
+    "bombarder": {"block_by_elite": [0, 0, 0], "base_attack_time": 2.8, "damage_type": "physical", "combat_note": "投掷手高DPH物理群伤（不对空或需看具体技能）"},
+    "corecaster": {"block_by_elite": [0, 0, 0], "base_attack_time": 1.6, "damage_type": "arts", "combat_note": "中坚术师法术乘法伤害，专治高护甲重装兵"},
+    "splashcaster": {"block_by_elite": [0, 0, 0], "base_attack_time": 2.9, "damage_type": "arts", "combat_note": "扩散术师高费群体法伤"},
+    "funnel": {"block_by_elite": [0, 0, 0], "base_attack_time": 1.3, "damage_type": "arts", "combat_note": "驭械术师浮游单元持续法伤"},
+    "physician": {"block_by_elite": [0, 0, 0], "base_attack_time": 2.85, "damage_type": "heal", "combat_note": "单体治疗医疗"},
+    "ringhealer": {"block_by_elite": [0, 0, 0], "base_attack_time": 2.85, "damage_type": "heal", "combat_note": "群奶同时治疗3名友方"},
+    "wandermedic": {"block_by_elite": [0, 0, 0], "base_attack_time": 2.85, "damage_type": "heal", "combat_note": "行医兼顾治疗与元素损伤恢复"},
+    "executor": {"block_by_elite": [1, 1, 1], "base_attack_time": 0.93, "damage_type": "physical", "combat_note": "处决者快活1挡，适合吃远程点名与切核"},
+    "pusher": {"block_by_elite": [2, 2, 2], "base_attack_time": 1.2, "damage_type": "physical", "combat_note": "推击手地形杀或打断"},
+    "hookmaster": {"block_by_elite": [2, 2, 2], "base_attack_time": 1.8, "damage_type": "physical", "combat_note": "钩锁师高台/地面拉拽地形杀"},
+}
+
+
+def _enrich_operator_record(row: dict[str, Any], canonical: str) -> dict[str, Any]:
+    out = deepcopy(row)
+    out.setdefault("name", canonical)
+    sub = str(out.get("sub_profession") or "").strip().lower()
+    spec = SUB_PROFESSION_COMBAT_SPECS.get(sub)
+    if spec is not None:
+        out.setdefault("block_by_elite", list(spec["block_by_elite"]))
+        out.setdefault("base_attack_time", spec["base_attack_time"])
+        out.setdefault("damage_type", spec["damage_type"])
+        note = str(spec["combat_note"])
+        if canonical == "蛇屠箱":
+            note += "；二技能壳状防御期间阻挡+1变为4挡"
+        out.setdefault("combat_note", note)
+    else:
+        blk = int(out.get("block") or 0)
+        out.setdefault("block_by_elite", [blk, blk, blk])
+        prof = str(out.get("profession") or "")
+        out.setdefault("damage_type", "arts" if prof == "术师" else ("heal" if prof == "医疗" else "physical"))
+    return out
+
+
 class GameDataIndex:
     """Offline index of Arknights operators, stages, enemies, and Tile-Pos maps."""
 
@@ -276,16 +323,16 @@ class GameDataIndex:
 
     def lookup_operator(self, name: str) -> dict[str, Any] | None:
         canonical = self._operator_names.get(_key(name))
-        return deepcopy(self._operators[canonical]) if canonical is not None else None
+        if canonical is None:
+            return None
+        return _enrich_operator_record(self._operators[canonical], canonical)
 
     def lookup_operator_by_id(self, char_id: str) -> dict[str, Any] | None:
         """Look up an operator compact record by internal character ID (e.g. ``char_123_fang``)."""
         canonical = self._operator_by_id.get(_key(char_id))
         if canonical is None:
             return None
-        row = deepcopy(self._operators[canonical])
-        row.setdefault("name", canonical)
-        return row
+        return _enrich_operator_record(self._operators[canonical], canonical)
 
     def lookup_range(self, range_id: str) -> list[tuple[int, int]] | None:
         """Return right-facing top-down ``[(dcol, drow), ...]`` offsets for ``range_id``."""

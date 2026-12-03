@@ -2852,11 +2852,13 @@ class MaaToolkit:
                 "specialaccess": True,
             },
         }
+        has_battle = bool({"fight", "annihilation"} & set(dedup))
+        non_battle_timeout_s = 300
         if not explicit_nav_for_fight:
             toml = "\n".join(_task_toml(DAILY_MODULES[m], {"enable": True, **specific.get(m, {})}) for m in dedup)
 
             def _op() -> ToolResult:
-                _, err = self._run_task_toml(toml, timeout_s=2700, t0=t0)
+                _, err = self._run_task_toml(toml, timeout_s=2700 if has_battle else non_battle_timeout_s, t0=t0)
                 if err is not None:
                     return err
                 ledger = getattr(self.memory, "ledger", None)
@@ -2879,7 +2881,7 @@ class MaaToolkit:
 
         def _op() -> ToolResult:
             if before_toml:
-                _, err = self._run_task_toml(before_toml, timeout_s=2700, t0=t0)
+                _, err = self._run_task_toml(before_toml, timeout_s=non_battle_timeout_s, t0=t0)
                 if err is not None:
                     return err
             need_nav = True
@@ -2895,7 +2897,7 @@ class MaaToolkit:
             if err is not None:
                 return err
             if after_toml:
-                _, err = self._run_task_toml(after_toml, timeout_s=2700, t0=t0)
+                _, err = self._run_task_toml(after_toml, timeout_s=non_battle_timeout_s, t0=t0)
                 if err is not None:
                     return err
             ledger = getattr(self.memory, "ledger", None)
