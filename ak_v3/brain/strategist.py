@@ -80,6 +80,29 @@ CORE_ROLE_QUOTAS: tuple[tuple[str, int], ...] = (
     ("近卫", 1),
 )
 
+PROFESSION_CHIP_STAGE: dict[str, str] = {
+    "重装": "PR-A",
+    "医疗": "PR-A",
+    "狙击": "PR-B",
+    "术师": "PR-B",
+    "先锋": "PR-C",
+    "辅助": "PR-C",
+    "近卫": "PR-D",
+    "特种": "PR-D",
+}
+
+SELECTOR_RECOMMENDATION_POOL: tuple[tuple[str, str, str], ...] = (
+    ("桃金娘", "先锋", "全游最优先 4★ 爆费旗手，极低成本率先精二解锁满配助战"),
+    ("拉普兰德", "近卫", "5★ 沉默对策远卫，处理自爆虫/隐匿词条与双线补伤极稳"),
+    ("白面鸮", "医疗", "5★ 全图技力光环群奶，大幅改善高台技能回转"),
+    ("德克萨斯", "先锋", "5★ 挡 2 尖兵+落地群晕+开局初始费用+2"),
+    ("蛇屠箱", "重装", "4★ 高物防 3 挡铁卫，开技能 4 挡防高压漏怪"),
+    ("调香师", "医疗", "4★ 低费全图缓回群奶，开荒群体抬血性价比极高"),
+    ("棘刺", "近卫", "6★ 省心挂机基石，暖机后远程高伤+自回单守一路"),
+    ("山", "近卫", "6★ 仅 9 费极速成型的单守拳卫基石"),
+    ("塞雷娅", "重装", "6★ 铁打全能奶盾+法术脆弱+充能核心"),
+)
+
 # Top carry / cornerstone / core support 6★ operators for progression prioritization.
 KEY_6STAR_CORE: frozenset[str] = frozenset(
     {
@@ -387,6 +410,8 @@ class StrategicPlan:
     core_squad_summary: dict[str, Any] = field(default_factory=dict)
     pending_user_decisions: list[str] = field(default_factory=list)
     support_mode: str = "auto"
+    training_roadmap: dict[str, Any] = field(default_factory=dict)
+    gacha_plan: dict[str, Any] = field(default_factory=dict)
 
     def to_compact_brief(self) -> dict[str, Any]:
         """Serialize a high-density, <= 900 char brief for Strategic Mode prompts."""
@@ -397,14 +422,28 @@ class StrategicPlan:
             "actions": self.recommended_actions[:4],
             "squad": self.core_squad_summary,
         }
+        if self.training_roadmap:
+            brief["train"] = {
+                "stage": self.training_roadmap.get("stage"),
+                "next_e2": self.training_roadmap.get("next_e2_candidate"),
+            }
+        if self.gacha_plan:
+            brief["gacha"] = {
+                "policy": self.gacha_plan.get("policy"),
+                "pity": self.gacha_plan.get("pity_count", 0),
+                "act": self.gacha_plan.get("recommendation"),
+            }
         if self.deficit_summary:
             brief["deficit"] = self.deficit_summary
         if self.pending_user_decisions:
             brief["ask_user"] = self.pending_user_decisions[:2]
         raw = json.dumps(brief, ensure_ascii=False)
         if len(raw) > 880:
-            brief["rationale"] = self.rationale[:90]
+            brief["rationale"] = self.rationale[:80]
             brief["actions"] = self.recommended_actions[:3]
+            raw = json.dumps(brief, ensure_ascii=False)
+        if len(raw) > 880:
+            brief.pop("gacha", None)
         return brief
 
 
@@ -424,6 +463,7 @@ class ArknightsStrategist:
         sub_profession = str(row.get("sub_profession") or (gd or {}).get("sub_profession") or "")
         elite = int(row.get("elite") or 0)
         level = int(row.get("level") or 1)
+        skill_level = int(row.get("skill_level") or 0) if row.get("skill_level") is not None else 0
         eff_lv = level + elite * 40
         tier_bonus = 0.0
         if rarity >= 6:
@@ -446,6 +486,7 @@ class ArknightsStrategist:
             "sub_profession": sub_profession,
             "elite": elite,
             "level": level,
+            "skill_level": skill_level,
             "effective_level": eff_lv,
             "score": score,
         }
@@ -516,12 +557,201 @@ class ArknightsStrategist:
             role_gaps=role_gaps,
         )
 
+    def _e2_candidate(self, squad: CoreSquadSummary) -> dict[str, Any] | None:
+        """Pick the highest-ROI operator to push to Elite 2 first/next."""
+        eligible = [op for op in squad.core_ops if op["rarity"] >= 4 and op["elite"] < 2]
+        if not eligible:
+            return None
+        # Prefer T0 6★ carry/cornerstone, or Myrtle (cheapest E2 to unlock E2 friend support), then other 6★/core 5★.
+        def _rank(op: dict[str, Any]) -> tuple[int, float]:
+            n = op["name"]
+            if op["rarity"] >= 6 and n in KEY_6STAR_CORE:
+                return (0, -op["score"])
+            if n == "桃金娘":
+                return (1, -op["score"])
+            if op["rarity"] >= 6:
+                return (2, -op["score"])
+            if op["rarity"] == 5 and n in KEY_5STAR_CORE:
+                return (3, -op["score"])
+            return (4, -op["score"])
+
+        eligible.sort(key=_rank)
+        return eligible[0]
+
+    def build_training_roadmap(
+        self,
+        squad: CoreSquadSummary,
+        depot: DepotSnapshot,
+        cleared_stages: Iterable[str],
+        *,
+        target_danger: int = 20,
+        now_dt: datetime | None = None,
+        all_resources_open: bool = False,
+        server: str = "CN_Official",
+    ) -> dict[str, Any]:
+        """Build 4-stage operator progression roadmap with chip (PR) & skill (CA) linkage."""
+        core = [op for op in squad.core_ops if op["rarity"] >= 3]
+        e2_ops = [op for op in core if op["elite"] >= 2]
+        e1_ops = [op for op in core if op["elite"] >= 1]
+        next_e2_op = self._e2_candidate(squad)
+        next_e2_name = next_e2_op["name"] if next_e2_op is not None else ""
+
+        if not e1_ops and target_danger < 35:
+            stage = "stage_1_e0_core"
+            goal = "锁定 12 人均衡核心拉至精0 Lv.30-40，绝不喂 1-2★"
+        elif not e2_ops and (len(e1_ops) < min(4, len(core)) or target_danger < 55):
+            stage = "stage_2_e1_skills"
+            goal = "核心队升至精一 Lv.30-50，技能拉到 Lv.4→Lv.7 质变"
+        elif not e2_ops:
+            stage = "stage_3_first_e2"
+            goal = f"集中资源抢首个精二（{next_e2_name or '主力6★/桃金娘'}），解锁满配助战"
+        else:
+            stage = "stage_4_e2_core"
+            goal = "核心 6★ 依次精二 Lv.60 停手并转向核心技能专三"
+
+        targets = self._pick_raise_targets(
+            squad,
+            target_danger_lv=max(20, target_danger),
+            limit=3,
+            preferred_e2_name=next_e2_name,
+        )
+        chip_kind = ""
+        if next_e2_op is not None and (stage in ("stage_2_e1_skills", "stage_3_first_e2") or next_e2_op["elite"] == 1):
+            chip_kind = PROFESSION_CHIP_STAGE.get(next_e2_op.get("profession", ""), "")
+        elif targets:
+            first_prof = next((op.get("profession", "") for op in core if op["name"] == targets[0]["operator_name"]), "")
+            chip_kind = PROFESSION_CHIP_STAGE.get(first_prof, "")
+
+        chip_stage = (
+            best_resource_stage(
+                chip_kind,
+                cleared_stages,
+                now_dt=now_dt,
+                all_resources_open=all_resources_open,
+                server=server,
+            )
+            if chip_kind
+            else None
+        )
+        skill_stage = best_resource_stage(
+            "CA",
+            cleared_stages,
+            now_dt=now_dt,
+            all_resources_open=all_resources_open,
+            server=server,
+        )
+        return {
+            "stage": stage,
+            "goal": goal,
+            "next_e2_candidate": next_e2_name,
+            "chip_stage_today": chip_stage.code if chip_stage is not None else "",
+            "skill_stage_today": skill_stage.code if skill_stage is not None else "",
+            "depot_exp": int(depot.total_exp or 0),
+            "targets": targets,
+        }
+
+    def recommend_selector_candidates(
+        self,
+        squad: CoreSquadSummary,
+        box: Sequence[dict[str, Any]],
+    ) -> list[dict[str, str]]:
+        """Recommend top-3 operators for unspent selector/voucher tickets based on Box gaps."""
+        owned = {
+            str(r.get("name") or "").strip()
+            for r in (box or ())
+            if isinstance(r, dict) and r.get("own", True) and str(r.get("name") or "").strip()
+        }
+        gap_roles = {str(g).lstrip("缺").split("(", 1)[0] for g in squad.role_gaps}
+        recs: list[dict[str, str]] = []
+        for name, role, reason in SELECTOR_RECOMMENDATION_POOL:
+            if name in owned:
+                continue
+            priority_tag = f"补{role}缺口" if role in gap_roles else "通用提上限"
+            recs.append({"name": name, "profession": role, "tag": priority_tag, "reason": reason})
+        recs.sort(key=lambda r: (0 if r["tag"].startswith("补") else 1))
+        return recs[:3]
+
+    def evaluate_gacha_plan(
+        self,
+        *,
+        squad: CoreSquadSummary,
+        box: Sequence[dict[str, Any]],
+        depot: DepotSnapshot,
+        orundum_cur: int,
+        allow_orundum_gacha: bool,
+        gacha_policy: str,
+        reserve_orundum: int,
+        max_pulls_per_banner: int,
+        gacha_summary: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Compute policy-compliant gacha advice with strict 0-originite / reserve-orundum gates."""
+        summary = gacha_summary or {}
+        pity_count = int(summary.get("pity_count", 0) or 0)
+        soft_pity = pity_count >= 50
+        policy = gacha_policy if gacha_policy in ("newbie_only", "conservative_save", "role_gap_fill") else "conservative_save"
+        reserve = max(0, int(reserve_orundum or 0))
+        surplus = max(0, int(orundum_cur or 0) - reserve)
+        selector_recs = self.recommend_selector_candidates(squad, box) if depot.selector_tickets else []
+
+        action = "hold"
+        auto_enqueue = False
+        reason = "先攒资源等高价值卡池，绝不消耗至纯源石。"
+        if not allow_orundum_gacha:
+            action = "free_only"
+            reason = "未开启合成玉抽卡授权，仅限领取免费寻访，不碰合成玉与源石。"
+        elif not squad.has_six_star and (depot.permits_ten >= 1 or orundum_cur >= 3800 or depot.permits_single >= 1):
+            action = "gacha_ten" if (depot.permits_ten >= 1 or orundum_cur >= 3800) else "gacha_once"
+            auto_enqueue = True
+            reason = "尚无 6★ 核心，先拿新手保底六星提升队伍下限。"
+        elif policy == "newbie_only":
+            action = "free_only"
+            reason = "已持有 6★ 核心（newbie_only 策略），锁定合成玉只吃免费单抽。"
+        elif policy == "conservative_save":
+            if soft_pity:
+                action = "notify_soft_pity"
+                reason = f"当前水位已达 {pity_count} 抽（进入 50 抽软保底区间），建议由博士确认目标 UP 池后再出手。"
+            elif surplus >= 6000 and depot.permits_ten >= 1:
+                action = "free_or_permit_ready"
+                reason = f"合成玉({orundum_cur})已超保留线({reserve})且有十连券，可在确认卡池后择机投入。"
+            else:
+                action = "save_orundum"
+                reason = f"攒玉保底线 {reserve}（当前 {orundum_cur}，水位 {pity_count} 抽），优先只抽免费寻访。"
+        elif policy == "role_gap_fill":
+            has_gaps = bool(squad.role_gaps) or len(squad.core_ops) < 8
+            if has_gaps and (depot.permits_ten >= 1 or (surplus >= 6000 and max_pulls_per_banner >= 10)):
+                action = "gacha_ten"
+                auto_enqueue = True
+                reason = f"存在编队缺口({','.join(squad.role_gaps) or '核心不足'})且冗余玉({surplus})充足，执行上限内十连补强。"
+            elif has_gaps and depot.permits_single >= 1:
+                action = "gacha_once"
+                auto_enqueue = True
+                reason = "用单抽凭证垫池补全阵容缺口，不动保留合成玉底线。"
+            else:
+                action = "save_orundum"
+                reason = f"暂无急缺且严守保留线({reserve})，继续攒玉待强力 UP 池。"
+
+        return {
+            "policy": policy,
+            "allow_orundum_gacha": bool(allow_orundum_gacha),
+            "reserve_orundum": reserve,
+            "orundum_cur": int(orundum_cur or 0),
+            "surplus_orundum": surplus,
+            "pity_count": pity_count,
+            "soft_pity_active": soft_pity,
+            "recommendation": action,
+            "auto_enqueue": auto_enqueue,
+            "reason": reason,
+            "selector_recommendations": selector_recs,
+            "forbid_originite": True,
+        }
+
     def _pick_raise_targets(
         self,
         squad: CoreSquadSummary,
         *,
         target_danger_lv: int,
         limit: int = 3,
+        preferred_e2_name: str = "",
     ) -> list[dict[str, Any]]:
         """Select highest-ROI non-2★ core operators to raise & estimate EXP/LMD cost."""
         desired_eff = max(20, min(55, target_danger_lv + 5))
@@ -530,6 +760,7 @@ class ArknightsStrategist:
         candidates = [op for op in squad.core_ops if op["rarity"] >= 3]
         candidates.sort(
             key=lambda m: (
+                m["name"] != preferred_e2_name,
                 m["name"] not in KEY_5STAR_CORE and m["rarity"] < 6 and m["name"] not in META_LOW_STAR_CORE,
                 role_priority.get(m["profession"], 6),
                 -m["rarity"],
@@ -544,11 +775,13 @@ class ArknightsStrategist:
             rarity = op["rarity"]
             elite = op["elite"]
             cur_lv = op["level"]
+            skill_lv = int(op.get("skill_level") or 0)
             e0_cap = E0_LEVEL_CAPS.get(rarity, 40)
 
             if elite == 0 and cur_lv < min(e0_cap, desired_eff):
                 tgt_lv = min(e0_cap, desired_eff)
                 exp_need, lmd_need = estimate_levelup_cost(rarity, 0, cur_lv, tgt_lv)
+                tgt_skill = 4 if (skill_lv > 0 and skill_lv < 4 and tgt_lv >= 20) else None
                 plan_ops.append(
                     {
                         "operator_name": op["name"],
@@ -557,6 +790,7 @@ class ArknightsStrategist:
                         "cur_level": cur_lv,
                         "target_level": tgt_lv,
                         "target_elite": None,
+                        "target_skill_level": tgt_skill,
                         "exp_need": exp_need,
                         "lmd_need": lmd_need,
                     }
@@ -564,6 +798,7 @@ class ArknightsStrategist:
             elif elite == 0 and cur_lv >= e0_cap and target_danger_lv >= 35 and rarity >= 3:
                 promo_lmd = estimate_promotion_e1_cost(rarity)
                 post_exp, post_lmd = estimate_levelup_cost(rarity, 1, 1, 20)
+                tgt_skill = 7 if (skill_lv > 0 and skill_lv < 7) else None
                 plan_ops.append(
                     {
                         "operator_name": op["name"],
@@ -572,15 +807,36 @@ class ArknightsStrategist:
                         "cur_level": cur_lv,
                         "target_level": 20,
                         "target_elite": 1,
+                        "target_skill_level": tgt_skill,
                         "exp_need": post_exp,
                         "lmd_need": promo_lmd + post_lmd,
                     }
                 )
-            elif elite == 1 and op["effective_level"] < target_danger_lv + 5:
+            elif elite == 1:
+                # 3★ stops at E1 Lv.55; standard 4★ stops at E1 Lv.60 except Myrtle / preferred E2 candidate.
                 e1_cap = E1_LEVEL_CAPS.get(rarity, 60)
-                tgt_lv = min(e1_cap, max(cur_lv + 10, target_danger_lv - 35))
-                if tgt_lv > cur_lv:
+                allow_e2 = op["name"] == preferred_e2_name and (rarity >= 5 or op["name"] == "桃金娘")
+                if allow_e2 and cur_lv >= e1_cap and target_danger_lv >= 60:
+                    promo_lmd = estimate_promotion_cost(rarity, 2)
+                    post_exp, post_lmd = estimate_levelup_cost(rarity, 2, 1, 20)
+                    tgt_skill = 7 if (skill_lv > 0 and skill_lv < 7) else None
+                    plan_ops.append(
+                        {
+                            "operator_name": op["name"],
+                            "rarity": rarity,
+                            "cur_elite": 1,
+                            "cur_level": cur_lv,
+                            "target_level": 20,
+                            "target_elite": 2,
+                            "target_skill_level": tgt_skill,
+                            "exp_need": post_exp,
+                            "lmd_need": promo_lmd + post_lmd,
+                        }
+                    )
+                elif allow_e2 and cur_lv < e1_cap and target_danger_lv >= 60:
+                    tgt_lv = min(e1_cap, max(cur_lv + 15, target_danger_lv - 30))
                     exp_need, lmd_need = estimate_levelup_cost(rarity, 1, cur_lv, tgt_lv)
+                    tgt_skill = 7 if (skill_lv > 0 and skill_lv < 7) else None
                     plan_ops.append(
                         {
                             "operator_name": op["name"],
@@ -589,6 +845,44 @@ class ArknightsStrategist:
                             "cur_level": cur_lv,
                             "target_level": tgt_lv,
                             "target_elite": None,
+                            "target_skill_level": tgt_skill,
+                            "exp_need": exp_need,
+                            "lmd_need": lmd_need,
+                        }
+                    )
+                elif op["effective_level"] < target_danger_lv + 5:
+                    stop_e1 = 55 if rarity == 3 else (60 if rarity == 4 else e1_cap)
+                    tgt_lv = min(stop_e1, max(cur_lv + 10, target_danger_lv - 35))
+                    if tgt_lv > cur_lv:
+                        exp_need, lmd_need = estimate_levelup_cost(rarity, 1, cur_lv, tgt_lv)
+                        tgt_skill = 7 if (skill_lv > 0 and skill_lv < 7) else None
+                        plan_ops.append(
+                            {
+                                "operator_name": op["name"],
+                                "rarity": rarity,
+                                "cur_elite": 1,
+                                "cur_level": cur_lv,
+                                "target_level": tgt_lv,
+                                "target_elite": None,
+                                "target_skill_level": tgt_skill,
+                                "exp_need": exp_need,
+                                "lmd_need": lmd_need,
+                            }
+                        )
+            elif elite == 2 and rarity >= 6 and cur_lv < 60 and op["effective_level"] < target_danger_lv + 5:
+                # 6★ E2 cost-effective stop line at Lv.60
+                tgt_lv = min(60, max(cur_lv + 10, target_danger_lv - 75))
+                if tgt_lv > cur_lv:
+                    exp_need, lmd_need = estimate_levelup_cost(rarity, 2, cur_lv, tgt_lv)
+                    plan_ops.append(
+                        {
+                            "operator_name": op["name"],
+                            "rarity": rarity,
+                            "cur_elite": 2,
+                            "cur_level": cur_lv,
+                            "target_level": tgt_lv,
+                            "target_elite": None,
+                            "target_skill_level": None,
                             "exp_need": exp_need,
                             "lmd_need": lmd_need,
                         }
@@ -614,6 +908,10 @@ class ArknightsStrategist:
         stale_fields: Iterable[str] = (),
         all_resources_open: bool = False,
         server: str = "CN_Official",
+        gacha_policy: str = "conservative_save",
+        gacha_reserve_orundum: int = 18000,
+        gacha_max_pulls_per_banner: int = 10,
+        gacha_summary: dict[str, Any] | None = None,
     ) -> StrategicPlan:
         """Compute deterministic 0-token progression plan and update CampaignState."""
         depot = depot or DepotSnapshot()
@@ -639,9 +937,15 @@ class ArknightsStrategist:
         target_danger = parse_danger_level(str(next_meta.get("danger_level") or ""))
         has_friends = bool(friend_supports)
 
-        pending_user: list[str] = []
-        if depot.selector_tickets:
-            pending_user.append(f"仓库发现干员自选/邀请券（{', '.join(depot.selector_tickets)}），需由博士拍板选谁后再开启")
+        training_roadmap = self.build_training_roadmap(
+            squad,
+            depot,
+            cleared_set,
+            target_danger=target_danger,
+            now_dt=now_dt,
+            all_resources_open=all_resources_open,
+            server=server,
+        )
 
         last_cat = str((last_mission_report or {}).get("failure_category") or "")
         last_status = str((last_mission_report or {}).get("status") or "")
@@ -666,6 +970,28 @@ class ArknightsStrategist:
         sanity_max = int(snapshot.sanity_max) if sanity_max_known else 0
         lmd_cur = int(snapshot.lmd) if lmd_known else 0
         orundum_cur = int(snapshot.orundum) if orundum_known else 0
+
+        gacha_plan = self.evaluate_gacha_plan(
+            squad=squad,
+            box=box,
+            depot=depot,
+            orundum_cur=orundum_cur,
+            allow_orundum_gacha=allow_orundum_gacha,
+            gacha_policy=gacha_policy,
+            reserve_orundum=gacha_reserve_orundum,
+            max_pulls_per_banner=gacha_max_pulls_per_banner,
+            gacha_summary=gacha_summary,
+        )
+
+        pending_user: list[str] = []
+        if depot.selector_tickets:
+            rec_names = "/".join(r["name"] for r in gacha_plan.get("selector_recommendations", [])[:3])
+            rec_hint = f"（建议优先：{rec_names}）" if rec_names else ""
+            pending_user.append(
+                f"仓库发现干员自选/邀请券（{', '.join(depot.selector_tickets)}）{rec_hint}，需由博士拍板选谁后再开启"
+            )
+        if gacha_plan.get("recommendation") == "notify_soft_pity":
+            pending_user.append(gacha_plan["reason"])
         telemetry_needs_calibration = not (sanity_known and sanity_max_known and lmd_known)
         stage_needs_calibration = (
             ("current_main_stage" in stale_set)
@@ -800,7 +1126,13 @@ class ArknightsStrategist:
             )
 
             if behind_level or combat_blocked:
-                raise_plan = self._pick_raise_targets(squad, target_danger_lv=max(target_danger, 20), limit=3)
+                preferred_e2_name = str(training_roadmap.get("next_e2_candidate") or "")
+                raise_plan = self._pick_raise_targets(
+                    squad,
+                    target_danger_lv=max(target_danger, 20),
+                    limit=3,
+                    preferred_e2_name=preferred_e2_name,
+                )
                 total_exp_need = sum(item["exp_need"] for item in raise_plan)
                 total_lmd_need = sum(item["lmd_need"] for item in raise_plan)
                 exp_deficit = max(0, total_exp_need - depot.total_exp)
@@ -871,6 +1203,7 @@ class ArknightsStrategist:
                                             "operator_name": op["operator_name"],
                                             "target_level": op["target_level"],
                                             **({"target_elite": op["target_elite"]} if op["target_elite"] is not None else {}),
+                                            **({"target_skill_level": op["target_skill_level"]} if op.get("target_skill_level") is not None else {}),
                                         }
                                         for op in raise_plan
                                     ]
@@ -937,6 +1270,16 @@ class ArknightsStrategist:
                             },
                         }
                     ]
+            elif gacha_plan.get("auto_enqueue") and gacha_plan.get("recommendation") in ("gacha_ten", "gacha_once"):
+                g_act = str(gacha_plan["recommendation"])
+                milestone_id = "role_gap_gacha"
+                milestone_title = "按缺口预算执行寻访补强阵容"
+                rationale = str(gacha_plan["reason"])
+                actions = [
+                    {"tool": "enqueue_account_action", "args": {"action": g_act}},
+                    {"tool": "enqueue_account_action", "args": {"action": "scan_box"}},
+                    {"tool": "enqueue_account_action", "args": {"action": "scan_depot"}},
+                ]
             else:
                 # Normal progression: burn overflowing sanity only when sanity_max is validly known.
                 is_overflow = sanity_known and sanity_max_known and sanity_cur > sanity_max
@@ -971,6 +1314,8 @@ class ArknightsStrategist:
             core_squad_summary=squad_brief,
             pending_user_decisions=pending_user,
             support_mode=support_mode,
+            training_roadmap=training_roadmap,
+            gacha_plan=gacha_plan,
         )
 
         if persist_campaign_state and self.memory is not None:
@@ -993,6 +1338,8 @@ class ArknightsStrategist:
                     core_squad=squad.squad_names[:12],
                     pending_user_decisions=pending_user,
                     last_strategy_summary=rationale[:200],
+                    training_roadmap=training_roadmap,
+                    gacha_plan=gacha_plan,
                 )
                 try:
                     save_fn(updated_state)

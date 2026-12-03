@@ -1013,6 +1013,18 @@ class LocalMissionOrchestrator:
             res = self.maa_toolkit.maa_scan_box()
         elif action in _SUPPORTED_ACCOUNT_ACTIONS:
             res = self.maa_toolkit.maa_utility(action=action)
+            if action in ("gacha_ten", "gacha_once") and res.ok:
+                ledger = getattr(self.memory, "ledger", None)
+                rec_fn = getattr(ledger, "record_gacha_pull", None) if ledger is not None else None
+                if callable(rec_fn):
+                    try:
+                        rec_fn(
+                            pulls=10 if action == "gacha_ten" else 1,
+                            banner_type=str(item.params.get("banner_type") or "standard"),
+                            cost_type=str(item.params.get("cost_type") or "orundum_or_permit"),
+                        )
+                    except Exception:
+                        pass
         else:
             res = ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error=f"未知账号动作：{action}")
         attempts.append({"source": action, "ok": res.ok, "code": res.code.value, "error": res.error})

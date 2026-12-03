@@ -319,6 +319,8 @@ class CampaignState(BaseModel):
     core_squad: list[str] = Field(default_factory=list)
     pending_user_decisions: list[str] = Field(default_factory=list)
     last_strategy_summary: str = ""
+    training_roadmap: dict[str, Any] = Field(default_factory=dict)
+    gacha_plan: dict[str, Any] = Field(default_factory=dict)
     updated_at: str = ""
 
 
@@ -378,6 +380,9 @@ class RuntimeConfig(BaseModel):
     continuous: bool = True
     guard_enabled: bool = True
     allow_orundum_gacha: bool = False
+    gacha_policy: Literal["newbie_only", "conservative_save", "role_gap_fill"] = "conservative_save"
+    gacha_reserve_orundum: int = 18000
+    gacha_max_pulls_per_banner: int = 10
     default_sleep_minutes: int = 0  # HARD INVARIANT: default 0 (no 60-min cooldown)
     inter_cycle_seconds: int = 4
     max_steps_per_cycle: int = 48

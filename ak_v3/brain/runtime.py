@@ -916,6 +916,10 @@ class AutonomousRuntime:
                 raise ValueError("inter_cycle_seconds 必须为非负整数")
             if validated.max_steps_per_cycle < 1:
                 raise ValueError("max_steps_per_cycle 必须为正整数")
+            if validated.gacha_reserve_orundum < 0:
+                raise ValueError("gacha_reserve_orundum 必须为非负整数")
+            if not (1 <= validated.gacha_max_pulls_per_banner <= 300):
+                raise ValueError("gacha_max_pulls_per_banner 必须在 1 到 300 之间")
 
             self._config = validated
             self.memory.save_runtime_config(validated)

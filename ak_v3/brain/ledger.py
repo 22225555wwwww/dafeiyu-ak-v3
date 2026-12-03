@@ -450,6 +450,18 @@ class AccountLedgerService:
                 source TEXT NOT NULL DEFAULT '',
                 payload_json TEXT NOT NULL DEFAULT '{}'
             );
+            CREATE TABLE IF NOT EXISTS gacha_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                banner_type TEXT NOT NULL DEFAULT 'unknown',
+                pulls INTEGER NOT NULL DEFAULT 1,
+                cost_type TEXT NOT NULL DEFAULT 'unknown',
+                orundum_spent INTEGER NOT NULL DEFAULT 0,
+                permits_spent INTEGER NOT NULL DEFAULT 0,
+                got_six_star INTEGER NOT NULL DEFAULT 0,
+                operators_json TEXT NOT NULL DEFAULT '[]',
+                notes TEXT NOT NULL DEFAULT ''
+            );
             """
         )
         defaults = {
@@ -462,6 +474,8 @@ class AccountLedgerService:
             "depot_status": "unknown",
             "depot_updated_at": "",
             "migrated_legacy": "0",
+            "gacha_pity_count": "0",
+            "newbie_banner_pulls": "0",
         }
         for k, v in defaults.items():
             self._conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", (k, v))
@@ -2148,6 +2162,94 @@ class AccountLedgerService:
             )
 
         return self._mirror_legacy_depot()
+
+    def record_gacha_pull(
+        self,
+        pulls: int,
+        *,
+        banner_type: str = "standard",
+        cost_type: str = "orundum",
+        orundum_spent: int = 0,
+        permits_spent: int = 0,
+        got_six_star: bool = False,
+        operators: Sequence[str] = (),
+        notes: str = "",
+    ) -> dict[str, Any]:
+        """Atomically log gacha pulls and update soft-pity / newbie counters in WAL ledger."""
+        cnt = max(1, int(pulls or 1))
+        btype = str(banner_type or "standard").strip().lower() or "standard"
+        now_s = now_iso()
+        ops_clean = [str(o).strip() for o in (operators or ()) if str(o).strip()]
+        with self._tx(write=True) as conn:
+            rev = self._bump_revision(conn)
+            epoch = self._meta_int(conn, "account_epoch", 1)
+            cur_pity = self._meta_int(conn, "gacha_pity_count", 0)
+            new_pity = 0 if got_six_star else (cur_pity + cnt)
+            newbie_pulls = self._meta_int(conn, "newbie_banner_pulls", 0)
+            if btype == "newbie":
+                newbie_pulls += cnt
+            conn.execute(
+                """
+                INSERT INTO gacha_history(
+                    ts, banner_type, pulls, cost_type, orundum_spent, permits_spent, got_six_star, operators_json, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now_s,
+                    btype,
+                    cnt,
+                    str(cost_type or "unknown"),
+                    max(0, int(orundum_spent or 0)),
+                    max(0, int(permits_spent or 0)),
+                    1 if got_six_star else 0,
+                    json.dumps(ops_clean, ensure_ascii=False),
+                    str(notes or "")[:200],
+                ),
+            )
+            self._set_meta(conn, "gacha_pity_count", str(new_pity))
+            self._set_meta(conn, "newbie_banner_pulls", str(newbie_pulls))
+            self._audit(
+                conn,
+                revision=rev,
+                epoch=epoch,
+                action="record_gacha_pull",
+                decision="committed",
+                reason=f"{btype} x{cnt}",
+                source="gacha_ledger",
+                payload={"pity_count": new_pity, "got_six_star": bool(got_six_star)},
+            )
+        return self.get_gacha_summary()
+
+    def get_gacha_summary(self) -> dict[str, Any]:
+        """Return persisted gacha pity counter and recent pull history."""
+        with self._lock:
+            row_pity = self._conn.execute("SELECT value FROM meta WHERE key='gacha_pity_count'").fetchone()
+            row_newbie = self._conn.execute("SELECT value FROM meta WHERE key='newbie_banner_pulls'").fetchone()
+            row_tot = self._conn.execute("SELECT COALESCE(SUM(pulls), 0) AS total FROM gacha_history").fetchone()
+            recent_rows = self._conn.execute(
+                "SELECT ts, banner_type, pulls, cost_type, got_six_star, operators_json FROM gacha_history ORDER BY id DESC LIMIT 5"
+            ).fetchall()
+        pity = int(row_pity["value"]) if row_pity is not None else 0
+        newbie_pulls = int(row_newbie["value"]) if row_newbie is not None else 0
+        total_pulls = int(row_tot["total"]) if row_tot is not None else 0
+        recent = [
+            {
+                "ts": r["ts"],
+                "banner_type": r["banner_type"],
+                "pulls": int(r["pulls"]),
+                "cost_type": r["cost_type"],
+                "got_six_star": bool(r["got_six_star"]),
+                "operators": json.loads(r["operators_json"] or "[]"),
+            }
+            for r in recent_rows
+        ]
+        return {
+            "pity_count": pity,
+            "soft_pity_active": pity >= 50,
+            "newbie_pulls": newbie_pulls,
+            "total_pulls": total_pulls,
+            "recent_pulls": recent,
+        }
 
     # ------------------------------------------------------------------
     # Legacy JSON read projections (kept synchronized for compatibility)

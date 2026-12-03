@@ -674,6 +674,28 @@ class DafeiyuReActAgent:
             except Exception:
                 all_resources_open = False
 
+        gacha_policy = "conservative_save"
+        gacha_reserve_orundum = 18000
+        gacha_max_pulls_per_banner = 10
+        load_cfg_fn = getattr(self.memory, "load_runtime_config", None)
+        if callable(load_cfg_fn):
+            try:
+                rt_cfg = load_cfg_fn()
+                gacha_policy = str(getattr(rt_cfg, "gacha_policy", "conservative_save") or "conservative_save")
+                gacha_reserve_orundum = int(getattr(rt_cfg, "gacha_reserve_orundum", 18000) or 0)
+                gacha_max_pulls_per_banner = int(getattr(rt_cfg, "gacha_max_pulls_per_banner", 10) or 10)
+            except Exception:
+                pass
+
+        gacha_summary = None
+        ledger_obj = getattr(self.memory, "ledger", None)
+        gacha_sum_fn = getattr(ledger_obj, "get_gacha_summary", None) if ledger_obj is not None else None
+        if callable(gacha_sum_fn):
+            try:
+                gacha_summary = gacha_sum_fn()
+            except Exception:
+                gacha_summary = None
+
         strategist_brief: dict[str, Any] | None = None
         if self.strategist is not None:
             try:
@@ -693,6 +715,10 @@ class DafeiyuReActAgent:
                     stale_fields=stale_fields,
                     all_resources_open=all_resources_open,
                     server=server,
+                    gacha_policy=gacha_policy,
+                    gacha_reserve_orundum=gacha_reserve_orundum,
+                    gacha_max_pulls_per_banner=gacha_max_pulls_per_banner,
+                    gacha_summary=gacha_summary,
                 )
                 strategist_brief = plan.to_compact_brief()
             except Exception:
