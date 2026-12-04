@@ -1100,7 +1100,16 @@ class AccountLedgerService:
                         accepted[curr_key] = int(curr_val)
 
             if current_main_stage is not None and str(current_main_stage).strip():
-                accepted["current_main_stage"] = _norm_stage_code(str(current_main_stage))
+                norm_stg = _norm_stage_code(str(current_main_stage))
+                gd = self.gamedata if (self.gamedata is not None and callable(getattr(self.gamedata, "lookup_stage", None))) else _fallback_gamedata()
+                if gd is not None and callable(getattr(gd, "lookup_stage", None)):
+                    srow = gd.lookup_stage(norm_stg)
+                    if not isinstance(srow, dict) or not srow.get("code"):
+                        rejected["current_main_stage"] = f"unknown stage_code={norm_stg!r}"
+                    else:
+                        accepted["current_main_stage"] = _norm_stage_code(str(srow["code"]))
+                else:
+                    accepted["current_main_stage"] = norm_stg
 
             rev = self._meta_int(conn, "revision", 0)
             if accepted:

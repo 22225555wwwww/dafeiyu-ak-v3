@@ -273,6 +273,8 @@ class FixedActionExecutor:
         self._consecutive_fails: dict[str, int] = {}
         self._consecutive_fail_ts: dict[str, float] = {}
         self._breaker_ttl_s: float = 900.0
+        self._last_home_reconcile_ts: float = 0.0
+        self._home_reconcile_cooldown_s: float = 45.0
         self._recent_actions: list[dict[str, Any]] = []
         self._hud_reader: Any = None
         self._hud_reader_ocr: Any = None
@@ -542,6 +544,74 @@ class FixedActionExecutor:
         except Exception:
             return None
         return None
+
+    def _auto_reconcile_home_progress(
+        self,
+        *,
+        reason: str,
+        failed_stage: str = "",
+        force: bool = False,
+    ) -> dict[str, Any] | None:
+        """Auto-navigate to HOME and run two-frame HUD consensus reconcile on mainline mismatch."""
+        ledger = getattr(self.memory, "ledger", None)
+        ctrl = getattr(self.ui_toolkit, "ctrl", None) or getattr(self.maa_toolkit, "ctrl", None)
+        ocr = (
+            getattr(getattr(self.ui_toolkit, "perception", None), "ocr", None)
+            or getattr(self.maa_toolkit, "_ocr", None)
+            or getattr(self.maa_toolkit, "ocr", None)
+        )
+        nav_fn = getattr(self.maa_toolkit, "maa_navigate", None)
+        if (
+            ledger is None
+            or ctrl is None
+            or ocr is None
+            or not callable(nav_fn)
+            or not callable(getattr(ctrl, "screencap_bgr_with_seq", None))
+        ):
+            return None
+
+        if not force:
+            try:
+                lsnap = ledger.read_snapshot()
+                main_rec = lsnap.fields.get("current_main_stage")
+                main_src = str(getattr(main_rec, "source", "") or "")
+                cur_stg = str(getattr(main_rec, "value", "") or "").strip().upper()
+                age_s = time.monotonic() - float(self._last_home_reconcile_ts or 0.0)
+                if (
+                    main_src in ("hud_roi:home", "passive_hud:home")
+                    and self._last_home_reconcile_ts > 0.0
+                    and age_s < self._home_reconcile_cooldown_s
+                    and failed_stage
+                    and cur_stg
+                    and failed_stage.strip().upper() != cur_stg
+                ):
+                    return None
+            except Exception:
+                pass
+
+        try:
+            self._last_home_reconcile_ts = time.monotonic()
+            nav_res = nav_fn(target="home")
+            if not getattr(nav_res, "ok", False):
+                return {"ok": False, "error": str(getattr(nav_res, "error", "") or "navigate_home_failed")}
+            cal = self._get_hud_reader(ocr).capture_consensus_telemetry(ctrl, ledger, scene="HOME")
+            if not isinstance(cal, dict) or not cal.get("ok"):
+                return {"ok": False, "error": str((cal or {}).get("error") or "capture_consensus_telemetry_failed")}
+            rec_stage = str(
+                cal.get("reconciled_stage")
+                or ledger.read_snapshot().to_account_snapshot().current_main_stage
+                or ""
+            ).strip()
+            return {
+                "ok": True,
+                "reason": reason,
+                "failed_stage": failed_stage,
+                "reconciled_stage": rec_stage,
+                "retracted_stages": list(cal.get("retracted_stages") or []),
+                "backfilled_stages": list(cal.get("backfilled_stages") or []),
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
     def _can_use_friend_support(self, stage: str, support_mode: str) -> bool:
         mode = str(support_mode or "auto").strip().lower()
@@ -941,6 +1011,8 @@ class FixedActionExecutor:
             category, suggested = classify_failure(
                 res, kind=kind, is_predefined=stage_is_predefined, mechanics_hint=mechanics_hint
             )
+            auto_rec: dict[str, Any] | None = None
+            err_text = res.error or ""
             if kind == "push_stage" and category == FailureCategory.NAV_FAILED.value and target:
                 ledger = getattr(self.memory, "ledger", None)
                 if ledger is not None and callable(getattr(ledger, "invalidate_fields", None)):
@@ -948,7 +1020,23 @@ class FixedActionExecutor:
                         ledger.invalidate_fields(("current_main_stage",), reason=f"nav_failed:{target}")
                     except Exception:
                         pass
-            err_text = res.error or ""
+                is_resource = bool(_RESOURCE_STAGE_PREFIX_RE.match(target.strip().upper()))
+                stage_row = (
+                    self.gamedata.lookup_stage(target)
+                    if hasattr(self.gamedata, "lookup_stage")
+                    else None
+                )
+                is_mainline = bool(
+                    not is_resource
+                    and isinstance(stage_row, dict)
+                    and stage_row.get("stage_type") in ("MAIN", "SUB")
+                )
+                if is_mainline and ("未找到节点" in err_text or "尚未解锁" in err_text or category == FailureCategory.NAV_FAILED.value):
+                    auto_rec = self._auto_reconcile_home_progress(
+                        reason=f"nav_failed:{target}",
+                        failed_stage=target,
+                    )
+
             if category == FailureCategory.AUTH_OR_GUARD_HALTED.value:
                 rep_status = "paused_auth" if _AUTH_ERROR_RE.search(err_text) else "paused_guard"
             elif category == FailureCategory.UNKNOWN_UI_STUCK.value:
@@ -957,17 +1045,57 @@ class FixedActionExecutor:
                 rep_status = "out_of_sanity"
             else:
                 rep_status = "failed"
+
+            summary_err = err_text or f"{kind} {target} 失败（{category}）"
+            attempts_out = list(attempts)
+            if isinstance(auto_rec, dict) and auto_rec.get("ok") and auto_rec.get("reconciled_stage"):
+                rec_stage = str(auto_rec["reconciled_stage"])
+                retracted = [str(s) for s in (auto_rec.get("retracted_stages") or []) if s]
+                if rec_stage.upper() != target.upper() or retracted:
+                    retract_part = f"，撤回误记 {','.join(retracted)}" if retracted else ""
+                    reconcile_note = (
+                        f"（已自动回主页校准：权威主线进度为 {rec_stage}{retract_part}；"
+                        f"请直接推进 {rec_stage}，无需在地图搜寻 {target}）"
+                    )
+                else:
+                    reconcile_note = f"（已自动回主页复核：权威主线进度确认为 {rec_stage}）"
+                suggested = f"{suggested}；{reconcile_note}" if suggested else reconcile_note
+                summary_err = f"{summary_err} {reconcile_note}"
+                attempts_out.append(
+                    {
+                        "source": "auto_reconcile_home",
+                        "ok": True,
+                        "code": "OK",
+                        "error": "",
+                        "reconciled_stage": rec_stage,
+                        "retracted_stages": retracted,
+                    }
+                )
+                if rep_status == "need_rescue" and rec_stage.upper() != target.upper():
+                    rep_status = "failed"
+                merged_data = dict(res.data) if isinstance(res.data, dict) else {}
+                merged_data["auto_reconcile"] = auto_rec
+                res = res.model_copy(update={"data": merged_data, "hint": suggested})
+                if callable(emit_event):
+                    emit_event(
+                        _new_event(
+                            "reflex",
+                            f"检测到 {target} 异常{reconcile_note}",
+                            auto_rec,
+                        )
+                    )
+
             report = MissionReport(
                 mission_id=item.id,
                 kind=kind,
                 target=target,
                 status=rep_status,  # type: ignore[arg-type]
                 failure_category=category,
-                attempts=attempts,
+                attempts=attempts_out,
                 box_avg_level=self._compute_box_avg_level(),
                 stage_danger_level=self._stage_danger_level(target),
                 suggested_next=suggested,
-                summary=err_text or f"{kind} {target} 失败（{category}）",
+                summary=summary_err,
                 timestamp=_now_iso(),
             )
             final_status = "failed"
@@ -1770,6 +1898,8 @@ class FixedActionExecutor:
                     res = ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="缺少控制器/OCR/账本，无法执行首页遥测校准")
                 else:
                     cal = self._get_hud_reader(ocr).capture_consensus_telemetry(ctrl, ledger, scene="HOME")
+                    if cal.get("ok"):
+                        self._last_home_reconcile_ts = time.monotonic()
                     res = (
                         ToolResult(ok=True, code=ErrorCode.OK, data=cal)
                         if cal.get("ok")

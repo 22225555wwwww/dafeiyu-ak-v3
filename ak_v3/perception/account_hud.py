@@ -36,9 +36,8 @@ _STAGE_CODE_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9\-])(PR-[A-D]-[12]|TR-(?:S-)?\d{1,2}|[A-Z]{1,4}\d{0,2}-[A-Z]{0,3}\d{1,2}|\d{1,2}-\d{1,2})(?![A-Za-z0-9\-])",
     re.IGNORECASE,
 )
-_STAGE_DETAIL_3STAR_OCR_RE = re.compile(r"(?:三星获得|3星获得|三星通关|3星通关)")
+_STAGE_DETAIL_UNCLAIMED_3STAR_RE = re.compile(r"(?:三星获得|3星获得)")
 _STAGE_DETAIL_LOCKED_TOKENS: tuple[str, ...] = ("未解锁", "锁定", "无法使用代理")
-_STAGE_DETAIL_3STAR_NEG_TOKENS: tuple[str, ...] = ("未获得", "未达成", "未解锁", "锁定", "未三星", "非三星")
 
 # Standard 1280x720 Arknights UI resource bar ROIs (x1, y1, x2, y2).
 _TOP_RESOURCE_ROIS: dict[str, dict[str, tuple[int, int, int, int]]] = {
@@ -659,25 +658,22 @@ def harvest_stage_detail_auto_deploy(
     marks = list(getattr(obs, "marks", ()) or ())
 
     proxy_locked = any(tok in ocr_blob for tok in _STAGE_DETAIL_LOCKED_TOKENS)
-    has_proxy_on = (not proxy_locked) and any(
-        str(getattr(m, "ui_class", "") or "") == "proxy_checkbox_on"
-        and float(getattr(m, "confidence", 0.0) or 0.0) >= 0.72
-        and not bool(getattr(m, "dimmed", False))
-        for m in marks
+    # In Arknights STAGE_DETAIL, 「三星获得」 under the reward Originite icon means 3★ clear reward
+    # is NOT YET CLAIMED (the stage is NOT 3★ cleared). Once truly 3★ cleared, this text disappears.
+    has_unclaimed_3star = bool(_STAGE_DETAIL_UNCLAIMED_3STAR_RE.search(ocr_blob)) and ("已获得" not in ocr_blob)
+    has_proxy_on = (
+        not proxy_locked
+        and not has_unclaimed_3star
+        and any(
+            str(getattr(m, "ui_class", "") or "") == "proxy_checkbox_on"
+            and float(getattr(m, "confidence", 0.0) or 0.0) >= 0.72
+            and not bool(getattr(m, "dimmed", False))
+            for m in marks
+        )
     )
-    has_proxy_off = (not proxy_locked) and any(
-        str(getattr(m, "ui_class", "") or "") == "proxy_checkbox_off"
-        and float(getattr(m, "confidence", 0.0) or 0.0) >= 0.72
-        and not bool(getattr(m, "dimmed", False))
-        for m in marks
-    )
-    has_3star_ocr = bool(_STAGE_DETAIL_3STAR_OCR_RE.search(ocr_blob)) and not any(
-        tok in ocr_blob for tok in _STAGE_DETAIL_3STAR_NEG_TOKENS
-    )
-    if not (has_proxy_on or has_proxy_off or has_3star_ocr):
+    if not has_proxy_on and not has_unclaimed_3star:
         return None
 
-    auto_deploy_confirmed = has_proxy_on or has_proxy_off
     lookup_fn = getattr(gamedata, "lookup_stage", None)
     if not callable(lookup_fn):
         return None
@@ -722,15 +718,41 @@ def harvest_stage_detail_auto_deploy(
         already_auto = stage_code.upper() in {c.upper() for c in snap.auto_deploy_codes()}
         already_3star = stage_code.upper() in {c.upper() for c in snap.verified_3star_codes()}
 
+        if has_unclaimed_3star:
+            if already_3star or already_auto:
+                unmarked = False
+                if callable(getattr(ledger, "unmark_stage", None)):
+                    unmarked = bool(
+                        ledger.unmark_stage(stage_code, source="stage_detail_unstar_contradiction")
+                    )
+                if callable(getattr(ledger, "invalidate_fields", None)):
+                    ledger.invalidate_fields(
+                        ("current_main_stage",),
+                        reason=f"stage_detail_contradiction:{stage_code}",
+                    )
+                logger.warning(
+                    "STAGE_DETAIL(%s) shows unclaimed '三星获得'; retracted contradictory 3★ record (unmarked=%s)",
+                    stage_code,
+                    unmarked,
+                )
+                return {
+                    "ok": True,
+                    "contradiction_detected": True,
+                    "unmarked_stage": stage_code,
+                    "unmarked": unmarked,
+                    "needs_home_reconcile": True,
+                }
+            return None
+
         commit_res: dict[str, Any] | None = None
-        if (auto_deploy_confirmed and not already_auto) or (not auto_deploy_confirmed and not already_3star):
+        if not already_auto:
             commit_res = ledger.commit_stage_result(
                 stage_code=stage_code,
                 victory=True,
                 stars=3,
-                used_support=(not auto_deploy_confirmed),
+                used_support=False,
                 is_drill=False,
-                source=("stage_detail_auto_deploy" if auto_deploy_confirmed else "stage_detail_3star"),
+                source="stage_detail_auto_deploy",
             )
 
         advanced_to = ""

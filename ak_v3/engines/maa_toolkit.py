@@ -2165,12 +2165,17 @@ class MaaToolkit:
             try:
                 from ak_v3.perception.account_hud import harvest_stage_detail_auto_deploy
 
-                harvest_stage_detail_auto_deploy(
+                harvest_res = harvest_stage_detail_auto_deploy(
                     obs,
                     gamedata=self.gamedata,
                     ledger=ledger,
                     expected_stage=expected_stage,
                 )
+                if isinstance(harvest_res, dict) and harvest_res.get("contradiction_detected"):
+                    logger.warning(
+                        "STAGE_DETAIL pre-battle check retracted contradictory 3★ record for %s",
+                        harvest_res.get("unmarked_stage") or expected_stage,
+                    )
             except Exception:
                 pass
         if not force_replay and self.memory.is_stage_3star_cleared(expected_stage):

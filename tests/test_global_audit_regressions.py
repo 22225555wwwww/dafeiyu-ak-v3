@@ -1871,41 +1871,44 @@ def test_stage_clear_recording_post_story_reconcile_and_rescue_loop_fixes(tmp_pa
     guard = SafetyGuard(tmp_path / "guard.json")
     skills_dir = REPO_ROOT / "skills"
 
-    # 1a) STAGE_DETAIL with proxy_checkbox_off records 2-4 3★ + auto_deploy and advances current_main_stage -> S2-5!
+    # 1a) STAGE_DETAIL showing「三星获得」(unclaimed Originite = NOT 3★ cleared!) MUST NOT record 3★ or advance,
+    #     even with proxy_checkbox_off; and if the ledger falsely held a 3★ record, it MUST retract & dirty!
     mem1 = CoalaMemory(tmp_path / "mem1", gamedata=gd)
-    mem1.update_snapshot(current_main_stage="2-4")
-    obs_24_off = _obs(
+    mem1.update_snapshot(current_main_stage="S2-6")
+    obs_s26_unclaimed = _obs(
         "STAGE_DETAIL",
         conf=0.93,
-        ocr_lines=["2-4", "企鹅物流", "三星获得", "代理指挥", "开始行动"],
+        ocr_lines=["S2-6", "术师-2", "报酬", "三星获得", "代理指挥", "开始行动"],
         marks=[
-            UIMark(id=1, kind="text", text="2-4", cx=820, cy=120, box=(780, 100, 860, 140)),
+            UIMark(id=1, kind="text", text="S2-6", cx=820, cy=120, box=(780, 100, 860, 140)),
             UIMark(id=2, kind="icon", ui_class="proxy_checkbox_off", confidence=0.90, cx=1050, cy=560, box=(1030, 540, 1070, 580)),
             UIMark(id=3, kind="text", text="开始行动", cx=1120, cy=650, box=(1030, 620, 1210, 680)),
         ],
     )
-    h1 = harvest_stage_detail_auto_deploy(obs_24_off, gamedata=gd, ledger=mem1.ledger)
-    assert h1 is not None and h1.get("ok") is True
-    assert "2-4" in mem1.ledger.read_snapshot().auto_deploy_codes()
-    assert mem1.read_ledger_snapshot().to_account_snapshot().current_main_stage == "S2-5"
+    assert harvest_stage_detail_auto_deploy(obs_s26_unclaimed, gamedata=gd, ledger=mem1.ledger) is None
+    assert "S2-6" not in mem1.ledger.read_snapshot().cleared_stage_codes()
+    assert mem1.read_ledger_snapshot().to_account_snapshot().current_main_stage == "S2-6"
 
-    # 1b) OCR-only「三星获得」(no proxy checkbox) records 2-5 as 3★ without fabricating auto_deploy,
+    # Contradiction self-check: if S2-6 was falsely marked 3★, seeing「三星获得」retracts it and lets maa_copilot run!
+    mem1.ledger.commit_stage_result(stage_code="S2-6", victory=True, stars=3, used_support=True, source="test_false")
+    contradiction = harvest_stage_detail_auto_deploy(obs_s26_unclaimed, gamedata=gd, ledger=mem1.ledger)
+    assert contradiction is not None and contradiction["contradiction_detected"] is True
+    assert contradiction["unmarked_stage"] == "S2-6"
+    assert "S2-6" not in mem1.ledger.read_snapshot().verified_3star_codes()
+    assert "current_main_stage" in mem1.read_ledger_snapshot().stale_fields
+
+    # 1b) Genuine 3★ clear (proxy_checkbox_on, dimmed=False, NO「三星获得」) records auto_deploy, advances 2-4 -> S2-5,
     #     and maa_copilot(force_replay=False) stops with STAGE_ALREADY_CLEARED while force_replay=True proceeds!
-    obs_25_ocr3 = _obs(
+    obs_24_cleared = _obs(
         "STAGE_DETAIL",
-        conf=0.92,
-        ocr_lines=["2-5", "三星获得", "开始行动"],
+        conf=0.93,
+        ocr_lines=["2-4", "企鹅物流", "常规掉落", "代理指挥", "开始行动"],
         marks=[
-            UIMark(id=1, kind="text", text="2-5", cx=820, cy=120, box=(780, 100, 860, 140)),
-            UIMark(id=2, kind="text", text="开始行动", cx=1120, cy=650, box=(1030, 620, 1210, 680)),
+            UIMark(id=1, kind="text", text="2-4", cx=820, cy=120, box=(780, 100, 860, 140)),
+            UIMark(id=2, kind="icon", ui_class="proxy_checkbox_on", confidence=0.90, cx=1050, cy=560, box=(1030, 540, 1070, 580)),
+            UIMark(id=3, kind="text", text="开始行动", cx=1120, cy=650, box=(1030, 620, 1210, 680)),
         ],
     )
-    h2 = harvest_stage_detail_auto_deploy(obs_25_ocr3, gamedata=gd, ledger=mem1.ledger)
-    assert h2 is not None and h2.get("ok") is True
-    snap1 = mem1.read_ledger_snapshot()
-    assert "2-5" in snap1.verified_3star_codes()
-    assert "2-5" not in snap1.auto_deploy_codes()  # P0 #4 preserved!
-
     mem_gate = CoalaMemory(tmp_path / "mem_gate", gamedata=gd)
     mem_gate.update_snapshot(current_main_stage="2-4")
     job_24 = tmp_path / "job_24.json"
@@ -1914,7 +1917,7 @@ def test_stage_clear_recording_post_story_reconcile_and_rescue_loop_fixes(tmp_pa
     ctrl_gate.external_maa_busy = False
     ctrl_gate.screencap_bgr.return_value = _blank_frame(50)
     perc_gate = MagicMock()
-    perc_gate.observe.return_value = obs_24_off
+    perc_gate.observe.return_value = obs_24_cleared
     runner_gate = MagicMock()
     runner_gate.run_cli.return_value = (0, "AllTasksCompleted", "")
     hud_gate = MagicMock()
@@ -2092,5 +2095,89 @@ def test_stage_clear_recording_post_story_reconcile_and_rescue_loop_fixes(tmp_pa
     assert res_dedupe.outcome == "rescue_resolved"
     assert "已自动补记" not in res_dedupe.summary
     assert mem_dedupe.read_ledger_snapshot().revision == rev_before
+
+    # 6) Invalid/garbled stage code like "S-7" is rejected cleanly by commit_telemetry!
+    bad_tel = mem1.ledger.commit_telemetry(current_main_stage="S-7", source="test_ocr_noise")
+    assert "current_main_stage" in bad_tel["rejected"]
+    assert mem1.read_ledger_snapshot().to_account_snapshot().current_main_stage == "S2-6"
+
+    # 7) Mainline push_stage nav_failed auto-navigates home, reads consensus S2-6, and retracts bogus S2-6/S2-7!
+    mem_auto = CoalaMemory(tmp_path / "mem_auto", gamedata=gd)
+    mem_auto.ledger.commit_stage_result(stage_code="S2-5", victory=True, stars=3, used_support=True, source="test")
+    mem_auto.ledger.commit_stage_result(stage_code="S2-6", victory=True, stars=3, used_support=True, source="false_detail")
+    mem_auto.ledger.commit_telemetry(current_main_stage="S2-7", source="stage_detail_advance")
+    mem_auto.save_box([{"name": "阿米娅", "own": True, "rarity": 5, "elite": 0, "level": 40}])
+
+    seq_box = {"seq": 0}
+    bright_home = np.random.default_rng(7).integers(110, 210, size=(720, 1280, 3), dtype=np.uint8)
+
+    def _cap_seq(*args, **kwargs):
+        seq_box["seq"] += 1
+        return bright_home, seq_box["seq"], False
+
+    auto_ctrl = MagicMock()
+    auto_ctrl.screencap_bgr_with_seq.side_effect = _cap_seq
+
+    class _HomeOcr:
+        ready = True
+
+        def __init__(self) -> None:
+            self._items = [
+                ("LV 8", 0.96),
+                ("ID:100200300", 0.95),
+                ("90", 0.95),
+                ("/168", 0.95),
+                ("当前 S2-6", 0.96),
+                ("4041", 0.95),
+                ("800", 0.95),
+            ] * 2
+            self._idx = 0
+
+        def recognize_crop(self, crop, is_number=False):
+            item = self._items[self._idx]
+            self._idx += 1
+            return item
+
+    auto_ocr = _HomeOcr()
+    auto_perc = MagicMock()
+    auto_perc.ocr = auto_ocr
+    auto_ui = MagicMock()
+    auto_ui.ctrl = auto_ctrl
+    auto_ui.perception = auto_perc
+
+    auto_maa = MagicMock()
+    auto_maa.get_stage_failure_status.return_value = {"fail_count": 0, "tripped": False}
+    auto_maa.find_support_carry_copilots.return_value = []
+    auto_maa.maa_auto_battle.return_value = ToolResult(
+        ok=False,
+        code=ErrorCode.MAA_FAILED,
+        error="已在第 2 章地图搜寻关卡 S2-7 但未找到节点",
+        data={"failure_category": "nav_failed"},
+    )
+    auto_maa.maa_navigate.return_value = ToolResult(ok=True, code=ErrorCode.OK, data={"target": "home"})
+
+    state_auto = RuntimeState()
+    orch_auto = FixedActionExecutor(
+        maa_toolkit=auto_maa,
+        fast_skills=None,
+        ui_toolkit=auto_ui,
+        system1_reflex=None,
+        memory=mem_auto,
+        guard=guard,
+        gamedata=gd,
+        state_getter=lambda: state_auto,
+        state_saver=lambda s: None,
+        lock=threading.RLock(),
+    )
+    nav_err_res, nav_err_rep = orch_auto.execute_push_stage(stage="S2-7", support_mode="auto")
+    assert nav_err_res.ok is False
+    auto_maa.maa_navigate.assert_called_once_with(target="home")
+    assert nav_err_res.data["auto_reconcile"]["reconciled_stage"] == "S2-6"
+    assert "S2-6" in nav_err_res.data["auto_reconcile"]["retracted_stages"]
+    assert "S2-6" in nav_err_rep.summary
+    snap_after_auto = mem_auto.read_ledger_snapshot()
+    assert snap_after_auto.to_account_snapshot().current_main_stage == "S2-6"
+    assert "S2-6" not in snap_after_auto.cleared_stage_codes()
+    assert "S2-5" in snap_after_auto.verified_3star_codes()
 
 
