@@ -469,6 +469,8 @@ class AutonomousRuntime:
                 self._state = self._state.model_copy(update={"last_step": event.summary})
             elif event.kind in ("thought", "phase", "guard", "error"):
                 self._state = self._state.model_copy(update={"last_step": event.summary})
+            elif event.kind == "system" and event.detail.get("llm_thinking"):
+                self._state = self._state.model_copy(update={"last_step": event.summary})
 
         with self._subscribers_lock:
             subscribers = list(self._subscribers.items())
@@ -576,7 +578,7 @@ class AutonomousRuntime:
                         "last_mission_report": None,
                         "next_wake_at": "",
                     }
-                    if preempt:
+                    if preempt and had_directive:
                         state_upd["mission_queue"] = self._skip_pending_missions_locked()
                         self._replan_interrupt = True
                         self._stop_event.set()
@@ -591,10 +593,15 @@ class AutonomousRuntime:
                         if had_directive
                         else "已在全权自主托管模式运行中"
                     )
-                    self._emit_runtime_event("system", msg, {"autonomous_mode": True, "preempt": bool(preempt)})
+                    self._emit_runtime_event(
+                        "system",
+                        msg,
+                        {"autonomous_mode": True, "preempt": bool(preempt and had_directive)},
+                    )
                     requeue_reply = {
                         "ok": True,
                         "requeued": False,
+                        "already_running": not had_directive,
                         "switched_to_autonomous": True,
                         "message": msg,
                     }
@@ -1375,11 +1382,16 @@ class AutonomousRuntime:
                     self._busy = False
                     self._current_job = ""
 
+                    will_replan = bool(
+                        self._config.enabled
+                        and (self._state.queued_objectives or self._state.pending_objective or self._replan_interrupt)
+                    )
+
                     if outcome.outcome != "stopped":
                         self._cycle_count += 1
 
                     state_updates: dict[str, Any] = {}
-                    if outcome.summary:
+                    if outcome.summary and not (will_replan and outcome.outcome == "stopped"):
                         state_updates["last_diary"] = outcome.summary
                         state_updates["last_report"] = outcome.summary
                     if outcome.event_id:
@@ -1390,9 +1402,7 @@ class AutonomousRuntime:
                         self._state = self._state.model_copy(update=state_updates)
 
                     # Queued / preempted objective or manual cancel-to-autonomous arrived while cycle was running
-                    if self._config.enabled and (
-                        self._state.queued_objectives or self._state.pending_objective or self._replan_interrupt
-                    ):
+                    if will_replan:
                         self._replan_interrupt = False
                         stop_event.clear()
                         pending_rescue_reason = ""
@@ -1573,14 +1583,15 @@ class AutonomousRuntime:
                         break
 
                     if not self._state.continuous or not self._config.enabled or stop_event.is_set():
-                        idle_updates: dict[str, Any] = {"phase": AutonomyPhase.IDLE, "next_wake_at": ""}
-                        if not self._state.continuous and outcome.outcome == "completed":
-                            idle_updates["active_objective"] = ""
-                        self._state = self._state.model_copy(update=idle_updates)
-                        if not self._state.continuous:
-                            self._config = self._config.model_copy(update={"enabled": False})
-                            self.memory.save_runtime_config(self._config)
-                        self.memory.save_runtime_state(self._state)
+                        if not self._closed_event.is_set():
+                            idle_updates: dict[str, Any] = {"phase": AutonomyPhase.IDLE, "next_wake_at": ""}
+                            if not self._state.continuous and outcome.outcome == "completed":
+                                idle_updates["active_objective"] = ""
+                            self._state = self._state.model_copy(update=idle_updates)
+                            if not self._state.continuous:
+                                self._config = self._config.model_copy(update={"enabled": False})
+                                self.memory.save_runtime_config(self._config)
+                            self.memory.save_runtime_state(self._state)
                         break
 
                     sleep_s = self._compute_sleep_seconds(outcome)
@@ -1609,13 +1620,14 @@ class AutonomousRuntime:
                     self._busy = False
                     self._current_job = ""
                     self._thread = None
-                    if self._state.phase not in _TERMINAL_PAUSE_PHASES:
-                        self._state = self._state.model_copy(
-                            update={"phase": AutonomyPhase.IDLE, "next_wake_at": ""}
-                        )
-                    else:
-                        self._state = self._state.model_copy(update={"next_wake_at": ""})
-                    self.memory.save_runtime_state(self._state)
+                    if not self._closed_event.is_set():
+                        if self._state.phase not in _TERMINAL_PAUSE_PHASES:
+                            self._state = self._state.model_copy(
+                                update={"phase": AutonomyPhase.IDLE, "next_wake_at": ""}
+                            )
+                        else:
+                            self._state = self._state.model_copy(update={"next_wake_at": ""})
+                        self.memory.save_runtime_state(self._state)
 
     # ------------------------------------------------------------------
     # Status, AstrBot Bridge Brief & Live Vision JPEG
@@ -1748,15 +1760,24 @@ class AutonomousRuntime:
         return None
 
     def close(self) -> None:
-        """Cleanly stop scheduler thread, cancel & close MAA runner, and clear subscribers."""
+        """Cleanly stop scheduler thread and MAA runner on process shutdown without clearing persisted enabled state."""
         self._closed_event.set()
-        self.stop()
         with self._lock:
+            self._replan_interrupt = False
+            self._stop_event.set()
+            self._current_job = ""
             thread = self._thread
+        self._cancel_maa_safely()
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2.5)
         if self._daily_thread.is_alive() and self._daily_thread is not threading.current_thread():
             self._daily_thread.join(timeout=1.5)
+        with self._lock:
+            self._running = False
+            self._busy = False
+            self._current_job = ""
+            if self._thread is thread:
+                self._thread = None
         try:
             self.maa_runner.close()
         except Exception:

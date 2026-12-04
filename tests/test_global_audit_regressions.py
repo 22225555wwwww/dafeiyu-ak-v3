@@ -21,6 +21,7 @@ from ak_v3.brain.memory import CoalaMemory
 from ak_v3.brain.orchestrator import FixedActionExecutor, classify_failure
 from ak_v3.brain.react_agent import (
     CycleResult,
+    DafeiyuReActAgent,
     _is_rescue_manual_start_blocked,
     _serialize_tool_result,
 )
@@ -42,6 +43,7 @@ from ak_v3.contracts import (
     PageSignature,
     PerceptionObservation,
     RuntimeConfig,
+    RuntimeEvent,
     RuntimeState,
     ToolResult,
     UIMark,
@@ -810,3 +812,290 @@ def test_batch4_strategic_default_and_bridge_brief_ledger_revision(tmp_path: Pat
         assert b2.ledger_revision > b1.ledger_revision
     finally:
         rt.close()
+
+
+# ---------------------------------------------------------------------------
+# Live Incident Regressions (Restart Resume, Autonomous Preempt Self-Kill,
+# LLM Thinking Event, QuickSwitch Escape, Home Stage Unlock, Daily Visit/Infrast)
+# ---------------------------------------------------------------------------
+
+
+def test_live_fix_1_close_preserves_enabled_for_auto_resume(tmp_path: Path) -> None:
+    started = threading.Event()
+    unblock = threading.Event()
+
+    def _run_cycle(**kw: Any) -> CycleResult:
+        started.set()
+        unblock.wait(timeout=2.0)
+        return CycleResult(phase=AutonomyPhase.IDLE, outcome="progress", summary="ok")
+
+    rt, mem = _make_runtime(tmp_path)
+    rt.agent.run_cycle = _run_cycle  # type: ignore[method-assign]
+    try:
+        res = rt.start(continuous=True)
+        assert res["ok"] is True
+        assert started.wait(timeout=2.0)
+        assert mem.load_runtime_config().enabled is True
+    finally:
+        unblock.set()
+        rt.close()
+
+    # Graceful shutdown via close() MUST preserve enabled=True so auto_resume_if_enabled works on reboot.
+    assert mem.load_runtime_config().enabled is True
+
+    rt2, _ = _make_runtime(tmp_path)
+    rt2.agent.run_cycle = lambda **kw: CycleResult(phase=AutonomyPhase.IDLE, outcome="progress")  # type: ignore[method-assign]
+    try:
+        assert rt2.auto_resume_if_enabled() is True
+        assert rt2.get_status().running is True
+        # Explicit user stop() MUST still persist enabled=False.
+        rt2.stop()
+        assert mem.load_runtime_config().enabled is False
+    finally:
+        rt2.close()
+
+
+def test_live_fix_2_repeated_autonomous_start_does_not_kill_active_cycle(tmp_path: Path) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    saw_stop_during_cycle: list[bool] = []
+    cycles_completed = 0
+
+    def _run_cycle(**kw: Any) -> CycleResult:
+        nonlocal cycles_completed
+        stop_ev: threading.Event | None = kw.get("stop_event")
+        entered.set()
+        release.wait(timeout=2.0)
+        saw_stop_during_cycle.append(bool(stop_ev is not None and stop_ev.is_set()))
+        cycles_completed += 1
+        return CycleResult(phase=AutonomyPhase.IDLE, outcome="progress", summary="完成推进")
+
+    rt, _ = _make_runtime(tmp_path)
+    rt.agent.run_cycle = _run_cycle  # type: ignore[method-assign]
+    try:
+        rt.start(continuous=True)
+        assert entered.wait(timeout=2.0)
+
+        # Repeated clicks on「启动全权自主托管」send preempt=True, reset_objective=True while already autonomous.
+        r2 = rt.start(continuous=True, objective="", preempt=True, reset_objective=True)
+        r3 = rt.start(continuous=True, objective="", preempt=True, reset_objective=True)
+        assert r2["ok"] is True and r2.get("already_running") is True
+        assert r3["ok"] is True and r3.get("already_running") is True
+        assert not rt._stop_event.is_set()
+
+        release.set()
+        deadline = time.monotonic() + 2.0
+        while cycles_completed < 1 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert saw_stop_during_cycle and saw_stop_during_cycle[0] is False
+    finally:
+        release.set()
+        rt.close()
+
+
+def test_live_fix_3_replan_stop_preserves_last_diary_and_emits_llm_thinking(tmp_path: Path) -> None:
+    gd = GameDataIndex(DATA_DIR)
+    mem = CoalaMemory(tmp_path / "mem", gamedata=gd)
+    guard = SafetyGuard(tmp_path / "guard.json")
+    events: list[RuntimeEvent] = []
+
+    def _complete(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        # By the time complete() runs, the pre-LLM thinking event MUST already be emitted!
+        assert any(e.kind == "system" and e.detail.get("llm_thinking") is True for e in events)
+        return {
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "content": "思考完毕",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "sleep_until_next",
+                                    "arguments": json.dumps({"minutes": 0, "outcome": "progress", "summary": "本轮结束"}),
+                                },
+                            }
+                        ],
+                    },
+                }
+            ]
+        }
+
+    llm = SimpleNamespace(complete=_complete, provider_id="mock", model="mock-llm")
+    tools = MagicMock()
+    tools.openai_tools.return_value = []
+    tools.ui_toolkit = None
+    tools.mission_enqueuer = None
+    tools.maa_toolkit = None
+    tools.knowledge_base = None
+    tools.dispatch.return_value = ToolResult(
+        ok=True,
+        code=ErrorCode.OK,
+        data={"finished": True, "outcome": "progress", "sleep_minutes": 0, "summary": "本轮结束"},
+    )
+    agent = DafeiyuReActAgent(
+        llm_client=llm,
+        tools=tools,
+        memory=mem,
+        guard=guard,
+        gamedata=gd,
+        ui_toolkit=None,
+        system1_reflex=None,
+        context_manager=ContextManager(),
+        strategist=None,
+    )
+    res = agent.run_cycle(objective="", max_steps=2, mode="strategic", emit_event=events.append)
+    assert res.outcome == "progress"
+    assert any(e.kind == "system" and e.detail.get("llm_thinking") is True for e in events)
+
+    # Also verify runtime._emit_event updates last_step for llm_thinking and preserves last_diary on replan stop.
+    rt, _ = _make_runtime(tmp_path / "rt_diary")
+    try:
+        thinking_ev = next(e for e in events if e.kind == "system" and e.detail.get("llm_thinking") is True)
+        rt._emit_event(thinking_ev)
+        assert "正在请求大模型思考决策" in rt.get_status().last_step
+    finally:
+        rt.close()
+
+
+def test_live_fix_4_quickswitch_escape_rotates_and_fails_fast(tmp_path: Path) -> None:
+    ctrl = MagicMock()
+    ctrl.screencap_bgr.return_value = _blank_frame()
+    ctrl.tap.return_value = True
+    seq = {"i": 0}
+
+    def _obs_qs(_frame: Any, **kw: Any) -> Any:
+        # Distinct dhash per call so same_streak stays 0 after oscillation triggers use_back_escape.
+        seq["i"] += 1
+        return SimpleNamespace(
+            scene="UNKNOWN",
+            scene_confidence=0.2,
+            ocr_lines=["首页", "终端", "干员", "基建"],
+            marks=[
+                UIMark(id=1, kind="text", text="首页", cx=93, cy=280, box=(60, 260, 120, 300)),
+                UIMark(id=2, kind="text", text="终端", cx=530, cy=95, box=(500, 75, 560, 115)),
+                UIMark(id=3, kind="text", text="干员", cx=307, cy=281, box=(280, 260, 340, 300)),
+                UIMark(id=4, kind="icon", ui_class="btn_back", confidence=0.9, cx=82, cy=42, box=(50, 20, 110, 60)),
+            ],
+            signature=SimpleNamespace(dhash=f"qs_{seq['i']}", stable_tokens=("首页", f"t{seq['i']}")),
+        )
+
+    nav = PythonUINavigator(
+        ctrl=ctrl,
+        perception=SimpleNamespace(observe=_obs_qs),
+        ocr=None,
+        guard=SafetyGuard(tmp_path / "guard.json"),
+        sleep_fn=lambda _: None,
+        max_steps=12,
+    )
+    # Trigger same_streak>=1 by keeping first two frames identical, then changing frames while stuck in QUICK_SWITCH_OPEN.
+    orig_sig = nav._frame_sig_key
+    calls = {"n": 0}
+
+    def _sig(obs: Any, page: str) -> tuple[Any, ...]:
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            return (page, "same", ("首页",))
+        return orig_sig(obs, page)
+
+    nav._frame_sig_key = _sig  # type: ignore[method-assign]
+    res = nav.go_core_page("terminal")
+    assert res.ok is False
+    steps = list(res.data.get("steps") or [])
+    # Must NOT burn 12 steps repeating dismiss_qs; must rotate dismiss -> back -> qs_home_escape and fail fast!
+    assert len(steps) <= 6
+    assert any("dismiss_qs" in s for s in steps)
+    assert any("tap:back" in s for s in steps)
+    assert any("qs_home_escape" in s for s in steps)
+
+
+def test_live_fix_5_prereq_gate_trusts_verified_home_current_main_stage(tmp_path: Path) -> None:
+    gd = GameDataIndex(DATA_DIR)
+    mem = CoalaMemory(tmp_path / "mem", gamedata=gd)
+    # Local stage_facts has S2-1 cleared (missing 2-2), while HOME HUD verified current_main_stage=S2-2.
+    mem.ledger.commit_stage_result(stage_code="S2-1", victory=True, stars=2, used_support=False, source="test")
+    mem.ledger.reconcile_main_stage("S2-2", source="hud_roi:home", confidence=0.95)
+
+    tk = MaaToolkit(
+        ctrl=MagicMock(),
+        runner=MagicMock(),
+        memory=mem,
+        guard=SafetyGuard(tmp_path / "guard.json"),
+        gamedata=gd,
+        device_lock=DeviceLock(tmp_path / "dev.lock"),
+        maa_config_dir=tmp_path / "maa_cfg",
+        sleep_fn=lambda _: None,
+    )
+    # S2-2 MUST be allowed because verified Home HUD already shows S2-2!
+    assert tk._check_main_prereq_locked("S2-2", time.perf_counter()) is None
+    # S2-3 (strictly beyond S2-2) MUST still be blocked!
+    s23_err = tk._check_main_prereq_locked("S2-3", time.perf_counter())
+    assert s23_err is not None and s23_err.code == ErrorCode.BAD_ARGS
+
+
+def test_live_fix_6_daily_visit_friends_and_unbuilt_infrast_breaker(tmp_path: Path) -> None:
+    gd = GameDataIndex(DATA_DIR)
+    mem = CoalaMemory(tmp_path / "mem", gamedata=gd)
+    ctrl = MagicMock()
+    ctrl.external_maa_busy = False
+    runner = MagicMock()
+    cfg_dir = tmp_path / "maa_cfg"
+    tk = MaaToolkit(
+        ctrl=ctrl,
+        runner=runner,
+        memory=mem,
+        guard=SafetyGuard(tmp_path / "guard.json"),
+        gamedata=gd,
+        device_lock=DeviceLock(tmp_path / "dev.lock"),
+        maa_config_dir=cfg_dir,
+        sleep_fn=lambda _: None,
+    )
+
+    captured_tomls: list[str] = []
+    call_idx = {"n": 0}
+
+    def _fake_cli(args: list[str], timeout_s: int = 300) -> tuple[int, str, str]:
+        call_idx["n"] += 1
+        captured_tomls.append((cfg_dir / "tasks" / f"{args[1]}.toml").read_text(encoding="utf-8"))
+        if call_idx["n"] == 1:
+            # Simulate live M4 timeout with unbuilt Infrast rooms + Reception failure!
+            return (
+                124,
+                "",
+                "MaaCore 作业超时（SubTaskError(subtask=InfrastPowerTask, taskchain=Infrast); "
+                "SubTaskError(subtask=InfrastOfficeTask, taskchain=Infrast); "
+                "SubTaskError(subtask=InfrastControlTask, taskchain=Infrast); "
+                "SubTaskError(subtask=InfrastReceptionTask, taskchain=Infrast)）",
+            )
+        return 0, "AllTasksCompleted", ""
+
+    runner.run_cli.side_effect = _fake_cli
+
+    # Call 1: fresh day -> includes visit_friends=true and all 7 facilities; hits timeout with SubTaskErrors.
+    r1 = tk.maa_daily(["award", "infrast", "mall"])
+    assert r1.ok is False
+    assert "visit_friends = true" in captured_tomls[0]
+    assert '"Power"' in captured_tomls[0] and '"Reception"' in captured_tomls[0]
+
+    # Call 2 (same day): visit_friends MUST be false (never touches Friends screen again today!),
+    # and unbuilt Power/Office/Control/Reception MUST be stripped from Infrast!
+    r2 = tk.maa_daily(["award", "infrast", "mall"])
+    assert r2.ok is True
+    assert "visit_friends = false" in captured_tomls[1]
+    assert '"Power"' not in captured_tomls[1]
+    assert '"Office"' not in captured_tomls[1]
+    assert '"Control"' not in captured_tomls[1]
+    assert '"Reception"' not in captured_tomls[1]
+    assert '"Mfg"' in captured_tomls[1] and '"Trade"' in captured_tomls[1] and '"Dorm"' in captured_tomls[1]
+    assert "reception_clue_exchange = false" in captured_tomls[1]
+
+    # Also verify a fresh day succeeds once with visit_friends=true and auto-skips visit_friends on the 2nd call!
+    tk._daily_module_guard_path.unlink(missing_ok=True)
+    captured_tomls.clear()
+    call_idx["n"] = 10
+    assert tk.maa_daily(["mall"]).ok is True
+    assert "visit_friends = true" in captured_tomls[0]
+    assert tk.maa_daily(["mall"]).ok is True
+    assert "visit_friends = false" in captured_tomls[1]

@@ -55,9 +55,27 @@ from ak_v3.engines.maacore_backend import (
 from ak_v3.gamedata import GameDataIndex
 from ak_v3.guard import DeviceLock, DeviceLockedError
 from ak_v3.persistence import atomic_write_bytes, atomic_write_json, read_json_safe
+from ak_v3.timeutil import now_local
 
 PRTS_QUERY_URL = "https://prts.maa.plus/copilot/query"
 logger = logging.getLogger(__name__)
+
+_DEFAULT_INFRAST_FACILITIES: tuple[str, ...] = ("Mfg", "Trade", "Power", "Control", "Reception", "Office", "Dorm")
+_INFRAST_TASK_TO_FACILITY: dict[str, str] = {
+    "InfrastMfgTask": "Mfg",
+    "InfrastTradeTask": "Trade",
+    "InfrastPowerTask": "Power",
+    "InfrastControlTask": "Control",
+    "InfrastReceptionTask": "Reception",
+    "InfrastOfficeTask": "Office",
+    "InfrastDormTask": "Dorm",
+}
+_VISIT_FRIENDS_ERR_MARKERS: tuple[str, ...] = ("VisitBegin", "FriendsList", "StartToVisit", "InfrastReceptionTask")
+
+
+def _arknights_game_day() -> str:
+    """Return Arknights CN daily reset key (YYYY-MM-DD, rolling over at 04:00 Asia/Shanghai)."""
+    return (now_local() - timedelta(hours=4)).strftime("%Y-%m-%d")
 _METADATA_LINE_RE = re.compile(r"^\s*(?:copilot\s+)?(?:title|doc|description)\s*[:：]", re.IGNORECASE)
 _INLINE_TITLE_RE = re.compile(r'"(?:title|description)"\s*:\s*"(?:\\.|[^"\\])*"', re.IGNORECASE)
 _MAA_FAILURE_RE = re.compile(r"\b(?:TaskChainError|CopilotFailed|MissionFailed)\b|任务出错|作战失败")
@@ -966,6 +984,93 @@ class MaaToolkit:
         base_dir = Path(mem_root).resolve() if isinstance(mem_root, (Path, str)) else self.maa_config_dir.parent
         self._failed_copilots_path = base_dir / "failed_copilots.json"
         self._stage_failures_path = base_dir / "stage_failures.json"
+        self._daily_module_guard_path = base_dir / "daily_module_guard.json"
+        self._daily_guard_lock = threading.Lock()
+
+    def _load_daily_module_guard(self) -> dict[str, Any]:
+        today = _arknights_game_day()
+        default = {
+            "day": today,
+            "visit_friends_done": False,
+            "visit_friends_blocked": False,
+            "blocked_infrast_facilities": [],
+        }
+        with self._daily_guard_lock:
+            raw = read_json_safe(self._daily_module_guard_path, default=None)
+            if not isinstance(raw, dict) or str(raw.get("day") or "") != today:
+                return default
+            blocked = [
+                str(fac)
+                for fac in (raw.get("blocked_infrast_facilities") or [])
+                if str(fac) in _DEFAULT_INFRAST_FACILITIES
+            ]
+            return {
+                "day": today,
+                "visit_friends_done": bool(raw.get("visit_friends_done", False)),
+                "visit_friends_blocked": bool(raw.get("visit_friends_blocked", False)),
+                "blocked_infrast_facilities": list(dict.fromkeys(blocked)),
+            }
+
+    def _update_daily_module_guard(
+        self,
+        *,
+        modules_run: Sequence[str],
+        attempted_visit_friends: bool,
+        diag_text: str,
+        had_error: bool,
+    ) -> None:
+        if not modules_run and not diag_text:
+            return
+        today = _arknights_game_day()
+        has_subtask_err = "SubTaskError" in diag_text
+        newly_blocked_facs: list[str] = []
+        if has_subtask_err or had_error:
+            for task_name, fac_name in _INFRAST_TASK_TO_FACILITY.items():
+                if task_name in diag_text:
+                    newly_blocked_facs.append(fac_name)
+
+        visit_failed = bool(
+            (has_subtask_err or had_error)
+            and any(marker in diag_text for marker in _VISIT_FRIENDS_ERR_MARKERS)
+        )
+        if "Reception" in newly_blocked_facs:
+            visit_failed = True
+
+        with self._daily_guard_lock:
+            raw = read_json_safe(self._daily_module_guard_path, default=None)
+            if isinstance(raw, dict) and str(raw.get("day") or "") == today:
+                state = {
+                    "day": today,
+                    "visit_friends_done": bool(raw.get("visit_friends_done", False)),
+                    "visit_friends_blocked": bool(raw.get("visit_friends_blocked", False)),
+                    "blocked_infrast_facilities": [
+                        str(f) for f in (raw.get("blocked_infrast_facilities") or []) if str(f) in _DEFAULT_INFRAST_FACILITIES
+                    ],
+                }
+            else:
+                state = {
+                    "day": today,
+                    "visit_friends_done": False,
+                    "visit_friends_blocked": False,
+                    "blocked_infrast_facilities": [],
+                }
+            changed = False
+            for fac in newly_blocked_facs:
+                if fac not in state["blocked_infrast_facilities"]:
+                    state["blocked_infrast_facilities"].append(fac)
+                    changed = True
+            if visit_failed and not state["visit_friends_blocked"]:
+                state["visit_friends_blocked"] = True
+                changed = True
+            elif attempted_visit_friends and "mall" in modules_run and not had_error and not visit_failed:
+                if not state["visit_friends_done"]:
+                    state["visit_friends_done"] = True
+                    changed = True
+            if changed:
+                try:
+                    atomic_write_json(self._daily_module_guard_path, state)
+                except Exception:
+                    pass
 
     def _screencap_fresh(self, *, allow_stale: bool = False) -> np.ndarray | None:
         """Capture a fresh frame bypassing external_maa_busy throttling when supported."""
@@ -1500,7 +1605,7 @@ class MaaToolkit:
                 "stall_timeout": "StallTimeout" in clean_err_t,
             }
             if clean_err_t:
-                t_data["stderr"] = clean_err_t[:400]
+                t_data["stderr"] = clean_err_t[:600]
             msg_t = f"MAA 执行超时：{clean_err_t.splitlines()[-1][:200]}" if clean_err_t else "MAA 执行超时，作业已中止"
             return None, _err(ErrorCode.TIMEOUT, msg_t, t0, data=t_data)
         filtered_text = "\n".join(filtered_lines)
@@ -1515,7 +1620,7 @@ class MaaToolkit:
                     err_msg = f"{err_msg}：{last_err_line}"
             err_data: dict[str, Any] = {"returncode": rc, "tail": tail}
             if clean_stderr:
-                err_data["stderr"] = clean_stderr[:400]
+                err_data["stderr"] = clean_stderr[:600]
             return None, _err(ErrorCode.MAA_FAILED, err_msg, t0, data=err_data, hint=hint)
         return stdout or combined, None
 
@@ -1666,6 +1771,38 @@ class MaaToolkit:
         prev_stage = adj.get("prev")
         if prev_stage is None:
             return None
+
+        # Trust non-quarantined Home HUD current_main_stage: if the game itself displays
+        # current_main_stage at or beyond ``stage_code`` (e.g. HOME shows S2-2 while local
+        # stage_facts missed 2-2), ``stage_code`` is already unlocked in-game and must NOT deadlock.
+        cur_main_stage = ""
+        cur_main_quarantined = False
+        read_ledger_fn = getattr(self.memory, "read_ledger_snapshot", None)
+        if callable(read_ledger_fn):
+            try:
+                lsnap = read_ledger_fn()
+                cur_main_quarantined = "current_main_stage" in set(getattr(lsnap, "quarantined_fields", ()) or ())
+                cur_main_stage = str(lsnap.to_account_snapshot().current_main_stage or "").strip()
+            except Exception:
+                cur_main_stage = ""
+        if not cur_main_stage:
+            get_snap_fn = getattr(self.memory, "get_snapshot", None)
+            if callable(get_snap_fn):
+                try:
+                    snap_obj = get_snap_fn()
+                    cur_main_stage = str(getattr(snap_obj, "current_main_stage", "") or "").strip()
+                except Exception:
+                    cur_main_stage = ""
+        if cur_main_stage and not cur_main_quarantined:
+            if cur_main_stage.upper() == stage_code.upper():
+                return None
+            target_row = self.gamedata.lookup_stage(stage_code) or {}
+            cur_row = self.gamedata.lookup_stage(cur_main_stage) or {}
+            target_ord = int(target_row.get("main_order") or 0)
+            cur_ord = int(cur_row.get("main_order") or 0)
+            if target_ord > 0 and cur_ord >= target_ord:
+                return None
+
         prev_code = str(prev_stage.get("code", ""))
         max_cleared_order = max(
             ((self.gamedata.lookup_stage(str(c)) or {}).get("main_order") or -1)
@@ -2902,22 +3039,36 @@ class MaaToolkit:
         if fight_times is not None and int(fight_times) > 0:
             fight_params["times"] = int(fight_times)
 
+        daily_guard = self._load_daily_module_guard()
+        explicit_visit = any(
+            str(raw_m).strip().lower() in {"visit_friends", "friends", "credit_visit"}
+            for raw_m in modules
+        )
+        should_visit_friends = (not daily_guard["visit_friends_blocked"]) and (
+            explicit_visit or not daily_guard["visit_friends_done"]
+        )
+        blocked_facs = set(daily_guard["blocked_infrast_facilities"])
+        active_infrast_facs = [f for f in _DEFAULT_INFRAST_FACILITIES if f not in blocked_facs]
+        if not active_infrast_facs:
+            active_infrast_facs = ["Mfg", "Trade", "Dorm"]
+        reception_available = "Reception" not in blocked_facs
+
         specific: dict[str, dict[str, Any]] = {
             "startup": {"client_type": "Official", "start_game_enabled": True},
             "closedown": {"client_type": "Official"},
             "recruit": {"select": [4, 5, 6], "confirm": [3, 4], "times": 4},
             "infrast": {
                 "mode": 0,
-                "facility": ["Mfg", "Trade", "Power", "Control", "Reception", "Office", "Dorm"],
+                "facility": active_infrast_facs,
                 "drones": drones,
                 "threshold": 0.3,
                 "replenish": True,
                 "dorm_trust_enabled": True,
-                "reception_clue_exchange": True,
-                "reception_send_clue": True,
+                "reception_clue_exchange": reception_available,
+                "reception_send_clue": reception_available,
             },
             "mall": {
-                "visit_friends": True,
+                "visit_friends": should_visit_friends,
                 "shopping": True,
                 "buy_first": ["招聘许可", "龙门币", "加急许可", "寻访凭证"],
                 "blacklist": ["家具零件", "碳", "碳素"],
@@ -2975,17 +3126,47 @@ class MaaToolkit:
                 except Exception:
                     pass
 
+        def _collect_daily_diag(out_s: str | None, err_obj: ToolResult | None) -> str:
+            parts: list[str] = []
+            if out_s:
+                parts.append(str(out_s))
+            if err_obj is not None:
+                if err_obj.error:
+                    parts.append(str(err_obj.error))
+                if isinstance(err_obj.data, dict):
+                    if err_obj.data.get("stderr"):
+                        parts.append(str(err_obj.data["stderr"]))
+                    tail_lines = err_obj.data.get("tail")
+                    if isinstance(tail_lines, list):
+                        parts.extend(str(ln) for ln in tail_lines if ln)
+            return "\n".join(parts)
+
         if not explicit_nav_for_fight:
             toml = "\n".join(_task_toml(DAILY_MODULES[m], {"enable": True, **specific.get(m, {})}) for m in dedup)
 
             def _op() -> ToolResult:
                 out_text, err = self._run_task_toml(toml, timeout_s=2700 if has_battle else non_battle_timeout_s, t0=t0)
+                diag_text = _collect_daily_diag(out_text, err)
+                self._update_daily_module_guard(
+                    modules_run=dedup,
+                    attempted_visit_friends=should_visit_friends,
+                    diag_text=diag_text,
+                    had_error=(err is not None),
+                )
                 if err is not None:
                     return err
                 _finalize_daily_ledger(dedup, out_text)
                 return ToolResult(
                     ok=True, code=ErrorCode.OK,
-                    data={"modules": dedup, "fight_stage": stage, "fight_times": fight_times, "drones": drones, "stone": 0},
+                    data={
+                        "modules": dedup,
+                        "fight_stage": stage,
+                        "fight_times": fight_times,
+                        "drones": drones,
+                        "stone": 0,
+                        "visit_friends": should_visit_friends,
+                        "infrast_facilities": active_infrast_facs,
+                    },
                     latency_ms=_elapsed_ms(t0),
                 )
 
@@ -3004,6 +3185,12 @@ class MaaToolkit:
             try:
                 if before_toml:
                     b_out, err = self._run_task_toml(before_toml, timeout_s=non_battle_timeout_s, t0=t0)
+                    self._update_daily_module_guard(
+                        modules_run=before_mods,
+                        attempted_visit_friends=should_visit_friends,
+                        diag_text=_collect_daily_diag(b_out, err),
+                        had_error=(err is not None),
+                    )
                     if err is not None:
                         return err
                     executed_mods.extend(before_mods)
@@ -3026,6 +3213,12 @@ class MaaToolkit:
                     captured_out.append(f_out)
                 if after_toml:
                     a_out, err = self._run_task_toml(after_toml, timeout_s=non_battle_timeout_s, t0=t0)
+                    self._update_daily_module_guard(
+                        modules_run=after_mods,
+                        attempted_visit_friends=should_visit_friends,
+                        diag_text=_collect_daily_diag(a_out, err),
+                        had_error=(err is not None),
+                    )
                     if err is not None:
                         return err
                     executed_mods.extend(after_mods)
@@ -3036,7 +3229,15 @@ class MaaToolkit:
                     _finalize_daily_ledger(executed_mods, "\n".join(captured_out))
             return ToolResult(
                 ok=True, code=ErrorCode.OK,
-                data={"modules": dedup, "fight_stage": stage, "fight_times": fight_times, "drones": drones, "stone": 0},
+                data={
+                    "modules": dedup,
+                    "fight_stage": stage,
+                    "fight_times": fight_times,
+                    "drones": drones,
+                    "stone": 0,
+                    "visit_friends": should_visit_friends,
+                    "infrast_facilities": active_infrast_facs,
+                },
                 latency_ms=_elapsed_ms(t0),
             )
 

@@ -654,10 +654,13 @@
     }
 
     if (startAutoBtn && startAutoLabel) {
-      const autoActive = Boolean(st.running && isAutonomous);
+      const autoActive = Boolean(st.running && isAutonomous && phase !== 'sleeping');
       startAutoBtn.classList.toggle('is-auto-running', autoActive);
+      startAutoBtn.dataset.autoActive = autoActive ? '1' : '0';
       if (autoActive) {
         startAutoLabel.textContent = '全权自主运行中';
+      } else if (st.running && isAutonomous && phase === 'sleeping') {
+        startAutoLabel.textContent = '立即唤醒自主托管';
       } else if (st.running && !isAutonomous) {
         startAutoLabel.textContent = '切回全权自主（清除定向指令）';
       } else {
@@ -1312,6 +1315,10 @@
   });
 
   async function switchToAutonomous() {
+    if (startAutoBtn && startAutoBtn.dataset.autoActive === '1') {
+      showToast('已在全权自主托管模式运行中，无需重复启动', 'info');
+      return;
+    }
     const { data } = await apiJson('/api/v3/start', {
       method: 'POST',
       body: JSON.stringify({ continuous: true, objective: '', preempt: true, reset_objective: true }),

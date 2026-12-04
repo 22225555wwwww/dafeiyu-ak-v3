@@ -691,6 +691,7 @@ class PythonUINavigator:
         last_page = "UNKNOWN"
         recent_pages: list[str] = []
         use_back_escape = False
+        qs_escape_attempts = 0
 
         for _ in range(self.max_steps):
             frame, obs, page, err = self._observe_step(t0)
@@ -727,12 +728,35 @@ class PythonUINavigator:
                 same_streak = 0
                 last_sig = sig_key
 
+            if page != "QUICK_SWITCH_OPEN":
+                qs_escape_attempts = 0
+
             if page == "QUICK_SWITCH_OPEN":
                 if same_streak >= 1 or use_back_escape:
-                    steps.append(f"tap:dismiss_qs@{_QUICKSWITCH_DISMISS_XY[0]},{_QUICKSWITCH_DISMISS_XY[1]}")
-                    self._tap(*_QUICKSWITCH_DISMISS_XY)
-                    self._sleep(0.65)
-                    use_back_escape = True
+                    if qs_escape_attempts == 0:
+                        qs_escape_attempts += 1
+                        steps.append(f"tap:dismiss_qs@{_QUICKSWITCH_DISMISS_XY[0]},{_QUICKSWITCH_DISMISS_XY[1]}")
+                        self._tap(*_QUICKSWITCH_DISMISS_XY)
+                        self._sleep(0.65)
+                        use_back_escape = True
+                        continue
+                    if qs_escape_attempts == 1:
+                        qs_escape_attempts += 1
+                        self._tap_top_home_or_back(obs, page, steps, prefer_back=True)
+                        use_back_escape = True
+                        continue
+                    qs_escape_attempts += 1
+                    qs_xy = self._resolve_quickswitch_xy(frame, obs, "home") or _QUICKSWITCH_FALLBACKS["home"][1]
+                    steps.append(f"tap:qs_home_escape@{qs_xy[0]},{qs_xy[1]}")
+                    self._tap(*qs_xy)
+                    self._sleep(0.85)
+                    if qs_escape_attempts >= 4:
+                        return _err(
+                            ErrorCode.MAA_FAILED,
+                            "快捷导航浮层脱困失败，无法返回 HOME（持续停留在 QUICK_SWITCH_OPEN）",
+                            t0,
+                            data={"failure_category": "nav_failed", "last_page": page, "steps": steps},
+                        )
                     continue
                 qs_xy = self._resolve_quickswitch_xy(frame, obs, "home") or _QUICKSWITCH_FALLBACKS["home"][1]
                 steps.append(f"tap:qs_home@{qs_xy[0]},{qs_xy[1]}")
@@ -763,6 +787,7 @@ class PythonUINavigator:
         last_page = "UNKNOWN"
         recent_pages: list[str] = []
         use_back_escape = False
+        qs_escape_attempts = 0
 
         for _ in range(self.max_steps):
             frame, obs, page, err = self._observe_step(t0)
@@ -809,20 +834,45 @@ class PythonUINavigator:
 
             if page == "HOME":
                 use_back_escape = False
+                qs_escape_attempts = 0
                 xy = self._resolve_home_entry_xy(frame, obs, clean)
                 steps.append(f"tap:home_{clean}@{xy[0]},{xy[1]}")
                 self._tap(*xy)
                 self._sleep(0.9)
                 continue
 
+            if page != "QUICK_SWITCH_OPEN":
+                qs_escape_attempts = 0
+
             if page == "QUICK_SWITCH_OPEN":
                 if same_streak >= 1 or use_back_escape:
-                    # QuickSwitch stuck (e.g. already opened over target page, or tap missed): dismiss cleanly & route via back/HOME.
-                    steps.append(f"tap:dismiss_qs@{_QUICKSWITCH_DISMISS_XY[0]},{_QUICKSWITCH_DISMISS_XY[1]}")
-                    self._tap(*_QUICKSWITCH_DISMISS_XY)
-                    self._sleep(0.7)
-                    use_back_escape = True
-                    continue
+                    # Rotate escape tactics instead of tapping (640, 520) forever:
+                    # 0 -> dismiss overlay center, 1 -> top-left back, 2 -> qs_home, >=3 -> fail fast to MaaCore.
+                    if qs_escape_attempts == 0:
+                        qs_escape_attempts += 1
+                        steps.append(f"tap:dismiss_qs@{_QUICKSWITCH_DISMISS_XY[0]},{_QUICKSWITCH_DISMISS_XY[1]}")
+                        self._tap(*_QUICKSWITCH_DISMISS_XY)
+                        self._sleep(0.7)
+                        use_back_escape = True
+                        continue
+                    if qs_escape_attempts == 1:
+                        qs_escape_attempts += 1
+                        self._tap_top_home_or_back(obs, page, steps, prefer_back=True)
+                        use_back_escape = True
+                        continue
+                    if qs_escape_attempts == 2:
+                        qs_escape_attempts += 1
+                        home_xy = self._resolve_quickswitch_xy(frame, obs, "home") or _QUICKSWITCH_FALLBACKS["home"][1]
+                        steps.append(f"tap:qs_home_escape@{home_xy[0]},{home_xy[1]}")
+                        self._tap(*home_xy)
+                        self._sleep(0.85)
+                        continue
+                    return _err(
+                        ErrorCode.MAA_FAILED,
+                        f"快捷导航浮层脱困失败，无法到达 {clean}（持续停留在 QUICK_SWITCH_OPEN）",
+                        t0,
+                        data={"failure_category": "nav_failed", "last_page": page, "steps": steps},
+                    )
                 qs_xy = self._resolve_quickswitch_xy(frame, obs, clean)
                 if qs_xy is not None:
                     steps.append(f"tap:qs_{clean}@{qs_xy[0]},{qs_xy[1]}")

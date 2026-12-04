@@ -1515,6 +1515,12 @@ class DafeiyuReActAgent:
             )
 
             t_llm = time.perf_counter()
+            self._emit(
+                emit_event,
+                "system",
+                f"正在请求大模型思考决策（第 {step_idx} 步{' · 深度思考' if use_deep_think else ''}）…",
+                {"step": step_idx, "mode": mode, "deep_think": use_deep_think, "llm_thinking": True},
+            )
             try:
                 compacted_messages = self.context_manager.compact_messages(messages, mode=mode)
                 response = self.llm_client.complete(
