@@ -300,10 +300,15 @@
               <span class="switch-track"></span>
               <span class="switch-label">合成玉抽卡</span>
             </label>
-            <label class="switch-inline" for="cfgGuardEnabled" title="关闭后仅拦截人机验证码，不再因宣传/教学文本停机">
+            <label class="switch-inline" for="cfgGuardEnabled" title="关闭后仅放松非充值/源石类的画面 OCR 熔断，至纯源石/支付/未授权抽卡红线仍永久生效">
               <input id="cfgGuardEnabled" type="checkbox" checked />
               <span class="switch-track"></span>
               <span class="switch-label">安全闸门</span>
+            </label>
+            <label class="switch-inline" for="cfgStrategicMode" title="开启后由战略大脑按知识库与账本单步调用确定性动作，异常才切视觉救援（推荐保持开启）">
+              <input id="cfgStrategicMode" type="checkbox" checked />
+              <span class="switch-track"></span>
+              <span class="switch-label">战略大脑</span>
             </label>
             <span id="nextWakeText" class="mono muted wake-tag"></span>
           </div>

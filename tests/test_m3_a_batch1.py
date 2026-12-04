@@ -172,7 +172,7 @@ def test_a3_real_scene_confidence_and_btn_back_respects_formation_flag(tmp_path:
     )
     res = tk.maa_copilot(str(job), formation=True, auto_navigate=True)
     assert res.ok is True
-    ctrl.tap.assert_called_with(80, 40)
+    ctrl.tap.assert_called_with(80, 40, acquire_lock=False)
     runner.run_cli.assert_called_once()
 
     # formation=False -> must NOT tap back

@@ -44,7 +44,14 @@ from ak_v3.contracts import (
     ToolResult,
 )
 from ak_v3.engines.auto_planner import TacticalAutoPlanner, render_ascii_plan
-from ak_v3.engines.maacore_backend import DAILY_MODULES, DRONE_MODES, RAID_MODES, PersistentMaaCoreBackend, copilot_id
+from ak_v3.engines.maacore_backend import (
+    DAILY_MODULES,
+    DRONE_MODES,
+    RAID_MODES,
+    MaaCliBackend,
+    PersistentMaaCoreBackend,
+    copilot_id,
+)
 from ak_v3.gamedata import GameDataIndex
 from ak_v3.guard import DeviceLock, DeviceLockedError
 from ak_v3.persistence import atomic_write_bytes, atomic_write_json, read_json_safe
@@ -269,7 +276,7 @@ _MAA_ROLE_CANONICAL = {r.casefold(): r for r in _VALID_MAA_ROLES}
 
 
 _STAGE_CODE_CANDIDATE_RE = re.compile(
-    r"(?<![A-Z0-9/])((?:TR-S-\d+|PR-[A-D]-\d+|[A-Z]{1,4}\d?-\d{1,2}|\d{1,2}-\d{1,2}))(?![A-Z0-9/])",
+    r"(?<![A-Z0-9/])((?:TR-S-\d+|PR-[A-D]-\d+|[A-Z]{1,4}\d{0,2}-\d{1,2}|\d{1,2}-\d{1,2}))(?![A-Z0-9/])",
     re.IGNORECASE,
 )
 _STAGE_DETAIL_HEADER_X_MIN = 720
@@ -1487,7 +1494,15 @@ class MaaToolkit:
         if rc == -9 or "cancelled" in stderr.lower() or "已取消" in stderr:
             return None, _err(ErrorCode.CANCELLED, "MAA 作业已被取消", t0, data={"returncode": rc})
         if rc == 124 or "timed out" in stderr.lower() or "超时" in stderr:
-            return None, _err(ErrorCode.TIMEOUT, "MAA 执行超时，作业已中止", t0, data={"returncode": rc})
+            clean_err_t = stderr.strip()
+            t_data: dict[str, Any] = {
+                "returncode": rc,
+                "stall_timeout": "StallTimeout" in clean_err_t,
+            }
+            if clean_err_t:
+                t_data["stderr"] = clean_err_t[:400]
+            msg_t = f"MAA 执行超时：{clean_err_t.splitlines()[-1][:200]}" if clean_err_t else "MAA 执行超时，作业已中止"
+            return None, _err(ErrorCode.TIMEOUT, msg_t, t0, data=t_data)
         filtered_text = "\n".join(filtered_lines)
         if rc != 0 or _MAA_FAILURE_RE.search(filtered_text):
             tail = [line[:200] for line in combined.splitlines()[-8:]]
@@ -1618,9 +1633,38 @@ class MaaToolkit:
         if not isinstance(cleared_raw, (set, frozenset, list, tuple)) or len(cleared_raw) == 0:
             return None
         cleared_upper = {str(x).upper() for x in cleared_raw}
+        if stage_code.upper() in cleared_upper:
+            return None
+
+        # Check DAILY supply chain prerequisites (e.g. LS-2 requires LS-1) unless a higher stage in the same family is already cleared.
+        supply_m = _SUPPLY_FAMILY_RE.match(stage_code.upper())
+        if supply_m is not None and hasattr(self.gamedata, "stage_unlock_prereqs"):
+            fam = supply_m.group(1).upper()
+            try:
+                target_num = int(stage_code.upper().rsplit("-", 1)[-1])
+            except ValueError:
+                target_num = 1
+            higher_cleared = any(
+                c.startswith(f"{fam}-")
+                and c.rsplit("-", 1)[-1].isdigit()
+                and int(c.rsplit("-", 1)[-1]) >= target_num
+                for c in cleared_upper
+            )
+            if not higher_cleared:
+                for pre in self.gamedata.stage_unlock_prereqs(stage_code) or ():
+                    pre_up = str(pre).strip().upper()
+                    if pre_up and pre_up not in cleared_upper:
+                        return _err(
+                            ErrorCode.BAD_ARGS,
+                            f"关卡 {stage_code} 尚未解锁（前置关卡 {pre_up} 未通关）",
+                            t0,
+                            data={"stage": stage_code, "prereq": pre_up, "failure_category": "nav_failed"},
+                            hint=f"资源关必须按阶数依次首通：请先通关前置关卡 {pre_up} 后，{stage_code} 才会出现在地图上！",
+                        )
+
         adj = self.gamedata.adjacent_main_stages(stage_code)
         prev_stage = adj.get("prev")
-        if stage_code.upper() in cleared_upper or prev_stage is None:
+        if prev_stage is None:
             return None
         prev_code = str(prev_stage.get("code", ""))
         max_cleared_order = max(
@@ -2166,11 +2210,14 @@ class MaaToolkit:
         return True, "tapped_stage_node"
 
     def _find_and_tap_stage_on_map(self, stage_code: str) -> tuple[bool, str]:
-        # Sweep right (2x), then back past origin and further left (4x total) so stages on either side are found.
+        # Sweep right (3x), then back past origin and further left (6x total) so 26-stage episodes (e.g. Ep 2) are fully covered.
         swipe_plan = (
             None,
             (980, 360, 320, 360),
             (980, 360, 320, 360),
+            (980, 360, 320, 360),
+            (320, 360, 980, 360),
+            (320, 360, 980, 360),
             (320, 360, 980, 360),
             (320, 360, 980, 360),
             (320, 360, 980, 360),
@@ -2185,15 +2232,28 @@ class MaaToolkit:
                 continue
             xy: tuple[int, int] | None = None
             prev_has_start = False
-            if idx == 0 and self._perception is not None:
+            if self._perception is not None:
                 obs = self._perception.observe(frame, mode="fast", draw_grid=False)
                 detail = self._inspect_stage_detail_from_obs(obs, frame, stage_code)
                 if detail["matches_expected"]:
                     return True, "opened_stage_detail"
                 prev_has_start = bool(detail["has_start"])
-                xy = self._scan_stage_xy_from_obs(obs, frame, stage_code, exclude_detail_header=True)
+                # Dismiss another stage's open STAGE_DETAIL drawer before scanning/swiping so it doesn't occlude nodes or eat swipes.
+                if prev_has_start:
+                    self._unlocked_tap(160, 180)
+                    self._sleep(0.45)
+                    frame2 = self._screencap_fresh(allow_stale=False)
+                    if frame2 is not None:
+                        frame = frame2
+                        obs = self._perception.observe(frame, mode="fast", draw_grid=False)
+                        detail = self._inspect_stage_detail_from_obs(obs, frame, stage_code)
+                        if detail["matches_expected"]:
+                            return True, "opened_stage_detail"
+                        prev_has_start = bool(detail["has_start"])
+                # Only exclude the upper-right header zone when a STAGE_DETAIL drawer is actually open!
+                xy = self._scan_stage_xy_from_obs(obs, frame, stage_code, exclude_detail_header=prev_has_start)
             else:
-                xy = self._scan_stage_xy_on_frame(frame, stage_code, exclude_detail_header=True)
+                xy = self._scan_stage_xy_on_frame(frame, stage_code, exclude_detail_header=False)
             if xy is not None:
                 ok, tap_status = self._tap_node_until_detail_open_locked(
                     stage_code, xy, prev_has_start=prev_has_start
@@ -2328,24 +2388,33 @@ class MaaToolkit:
         if plan_err is not None:
             return task_names, resolved_ep, "", plan_err
 
-        # Already-on-map fast-path: avoid redundant 10s+ GoTerminal -> Episode cycle if node is visible now!
-        if map_search_needed and self._perception is not None:
+        # Already-on-map fast-path: ONLY run on actual STAGE_MAP / STAGE_DETAIL (never on TERMINAL_MAIN!).
+        if (map_search_needed or _SUPPLY_FAMILY_RE.match(stage_code.upper())) and self._perception is not None:
             cur_frame = self._screencap_fresh(allow_stale=False)
             if cur_frame is not None:
-                visible_xy = self._scan_stage_xy_on_frame(cur_frame, stage_code, exclude_detail_header=True)
-                if visible_xy is not None:
-                    was_busy = self.ctrl.external_maa_busy is True
-                    if was_busy:
-                        self.ctrl.set_external_maa_busy(False)
-                    try:
-                        tap_ok, status = self._tap_node_until_detail_open_locked(
-                            stage_code, visible_xy, prev_has_start=True
-                        )
-                    finally:
+                cur_obs = self._perception.observe(cur_frame, mode="fast", draw_grid=False)
+                cur_scene = str(getattr(cur_obs, "scene", "") or "").strip().upper()
+                if cur_scene in ("STAGE_MAP", "STAGE_DETAIL", ""):
+                    detail_cur = self._inspect_stage_detail_from_obs(cur_obs, cur_frame, stage_code)
+                    if detail_cur["matches_expected"]:
+                        return ["direct_map_tap"], resolved_ep, "opened_stage_detail", None
+                    has_drawer = bool(detail_cur["has_start"])
+                    visible_xy = self._scan_stage_xy_from_obs(
+                        cur_obs, cur_frame, stage_code, exclude_detail_header=has_drawer
+                    )
+                    if visible_xy is not None:
+                        was_busy = self.ctrl.external_maa_busy is True
                         if was_busy:
-                            self.ctrl.set_external_maa_busy(True)
-                    if tap_ok:
-                        return ["direct_map_tap"], resolved_ep, status, None
+                            self.ctrl.set_external_maa_busy(False)
+                        try:
+                            tap_ok, status = self._tap_node_until_detail_open_locked(
+                                stage_code, visible_xy, prev_has_start=has_drawer
+                            )
+                        finally:
+                            if was_busy:
+                                self.ctrl.set_external_maa_busy(True)
+                        if tap_ok:
+                            return ["direct_map_tap"], resolved_ep, status, None
 
         if self._ui_navigator is not None:
             code_upper = stage_code.upper()
@@ -2368,7 +2437,9 @@ class MaaToolkit:
                 found = False
                 stage_tap_status = ""
                 if py_res.ok:
-                    if map_search_needed:
+                    # go_supply_family / go_episode ALWAYS land on STAGE_MAP without tapping the target stage node
+                    # (including all 15 _MAA_SUPPLIES_DIRECT_STAGES), so always find & tap the node here!
+                    if map_search_needed or is_supply:
                         was_busy = self.ctrl.external_maa_busy is True
                         if was_busy:
                             self.ctrl.set_external_maa_busy(False)
@@ -2738,16 +2809,13 @@ class MaaToolkit:
             _, err = self._run_task_toml(toml, timeout_s=420, t0=t0)
             if err is not None:
                 return err
+            # NEVER blindly commit unverified new_elite on OperProgress rc=0 (MAA exits 0 even if skipped
+            # due to missing chips/LMD, which would brick subsequent monotonic maa_scan_box validation!).
             ledger = getattr(self.memory, "ledger", None)
             if ledger is not None:
                 try:
-                    if target_elite is not None or target_skill_level is not None:
-                        ledger.commit_operator_delta(
-                            canonical_name,
-                            new_elite=target_elite,
-                            new_skill_level=target_skill_level,
-                            source="maa_train_operator",
-                        )
+                    if callable(getattr(ledger, "invalidate_roster", None)):
+                        ledger.invalidate_roster(reason="maa_train_operator")
                     ledger.invalidate_fields(("lmd",), reason="maa_train_operator")
                     if callable(getattr(ledger, "invalidate_depot", None)):
                         ledger.invalidate_depot(reason="maa_train_operator")
@@ -2869,25 +2937,52 @@ class MaaToolkit:
         }
         has_battle = bool({"fight", "annihilation"} & set(dedup))
         non_battle_timeout_s = 300
+
+        def _finalize_daily_ledger(executed_mods: list[str], out_text: str | None = None) -> None:
+            ledger = getattr(self.memory, "ledger", None)
+            mod_set = set(executed_mods)
+            if not mod_set:
+                return
+            if "depot" in mod_set and out_text:
+                try:
+                    depot_parsed = _extract_json_after(out_text, "DepotInfo")
+                    if isinstance(depot_parsed, dict) and callable(getattr(self.memory, "save_depot", None)):
+                        self.memory.save_depot(depot_parsed)
+                except Exception:
+                    if ledger is not None and callable(getattr(ledger, "invalidate_depot", None)):
+                        ledger.invalidate_depot(reason="maa_daily_depot")
+            if ledger is None:
+                return
+            fields_to_inv: set[str] = set()
+            if {"fight", "award", "mall", "infrast", "annihilation"} & mod_set:
+                fields_to_inv.update(("sanity_cur", "lmd", "orundum"))
+            if "award" in mod_set:
+                fields_to_inv.add("originite")
+            if fields_to_inv:
+                try:
+                    ledger.invalidate_fields(tuple(sorted(fields_to_inv)), reason="maa_daily")
+                except Exception:
+                    pass
+            if ({"fight", "award", "mall", "infrast", "annihilation", "recruit"} & mod_set) and "depot" not in mod_set:
+                if callable(getattr(ledger, "invalidate_depot", None)):
+                    try:
+                        ledger.invalidate_depot(reason="maa_daily")
+                    except Exception:
+                        pass
+            if "recruit" in mod_set and callable(getattr(ledger, "invalidate_roster", None)):
+                try:
+                    ledger.invalidate_roster(reason="maa_daily_recruit")
+                except Exception:
+                    pass
+
         if not explicit_nav_for_fight:
             toml = "\n".join(_task_toml(DAILY_MODULES[m], {"enable": True, **specific.get(m, {})}) for m in dedup)
 
             def _op() -> ToolResult:
-                _, err = self._run_task_toml(toml, timeout_s=2700 if has_battle else non_battle_timeout_s, t0=t0)
+                out_text, err = self._run_task_toml(toml, timeout_s=2700 if has_battle else non_battle_timeout_s, t0=t0)
                 if err is not None:
                     return err
-                ledger = getattr(self.memory, "ledger", None)
-                mod_set = set(dedup)
-                if ledger is not None:
-                    if {"fight", "award", "mall", "infrast", "annihilation"} & mod_set:
-                        ledger.invalidate_fields(("sanity_cur", "lmd", "orundum"), reason="maa_daily")
-                        if callable(getattr(ledger, "invalidate_depot", None)):
-                            ledger.invalidate_depot(reason="maa_daily")
-                    if "recruit" in mod_set:
-                        if callable(getattr(ledger, "invalidate_roster", None)):
-                            ledger.invalidate_roster(reason="maa_daily_recruit")
-                        if callable(getattr(ledger, "invalidate_depot", None)):
-                            ledger.invalidate_depot(reason="maa_daily_recruit")
+                _finalize_daily_ledger(dedup, out_text)
                 return ToolResult(
                     ok=True, code=ErrorCode.OK,
                     data={"modules": dedup, "fight_stage": stage, "fight_times": fight_times, "drones": drones, "stone": 0},
@@ -2904,34 +2999,41 @@ class MaaToolkit:
         after_toml = "\n".join(_task_toml(DAILY_MODULES[m], {"enable": True, **specific.get(m, {})}) for m in after_mods)
 
         def _op() -> ToolResult:
-            if before_toml:
-                _, err = self._run_task_toml(before_toml, timeout_s=non_battle_timeout_s, t0=t0)
+            executed_mods: list[str] = []
+            captured_out: list[str] = []
+            try:
+                if before_toml:
+                    b_out, err = self._run_task_toml(before_toml, timeout_s=non_battle_timeout_s, t0=t0)
+                    if err is not None:
+                        return err
+                    executed_mods.extend(before_mods)
+                    if b_out:
+                        captured_out.append(b_out)
+                need_nav = True
+                if self._perception is not None:
+                    cur_frame = self._screencap_fresh(allow_stale=False)
+                    if cur_frame is not None and self._frame_has_start_action(cur_frame, stage):
+                        need_nav = False
+                if need_nav:
+                    _, _, _, nav_err = self._navigate_to_stage_locked(stage, t0, attach_snapshot=False)
+                    if nav_err is not None:
+                        return nav_err
+                f_out, err = self._run_task_toml(fight_toml, timeout_s=2700, t0=t0)
                 if err is not None:
                     return err
-            need_nav = True
-            if self._perception is not None:
-                cur_frame = self._screencap_fresh(allow_stale=False)
-                if cur_frame is not None and self._frame_has_start_action(cur_frame, stage):
-                    need_nav = False
-            if need_nav:
-                _, _, _, nav_err = self._navigate_to_stage_locked(stage, t0, attach_snapshot=False)
-                if nav_err is not None:
-                    return nav_err
-            _, err = self._run_task_toml(fight_toml, timeout_s=2700, t0=t0)
-            if err is not None:
-                return err
-            if after_toml:
-                _, err = self._run_task_toml(after_toml, timeout_s=non_battle_timeout_s, t0=t0)
-                if err is not None:
-                    return err
-            ledger = getattr(self.memory, "ledger", None)
-            mod_set = set(dedup)
-            if ledger is not None:
-                ledger.invalidate_fields(("sanity_cur", "lmd", "orundum"), reason="maa_daily")
-                if callable(getattr(ledger, "invalidate_depot", None)):
-                    ledger.invalidate_depot(reason="maa_daily")
-                if "recruit" in mod_set and callable(getattr(ledger, "invalidate_roster", None)):
-                    ledger.invalidate_roster(reason="maa_daily_recruit")
+                executed_mods.append("fight")
+                if f_out:
+                    captured_out.append(f_out)
+                if after_toml:
+                    a_out, err = self._run_task_toml(after_toml, timeout_s=non_battle_timeout_s, t0=t0)
+                    if err is not None:
+                        return err
+                    executed_mods.extend(after_mods)
+                    if a_out:
+                        captured_out.append(a_out)
+            finally:
+                if executed_mods:
+                    _finalize_daily_ledger(executed_mods, "\n".join(captured_out))
             return ToolResult(
                 ok=True, code=ErrorCode.OK,
                 data={"modules": dedup, "fight_stage": stage, "fight_times": fight_times, "drones": drones, "stone": 0},
@@ -3094,9 +3196,11 @@ class MaaToolkit:
             and (
                 stage_code in _MAA_SUPPLIES_DIRECT_STAGES
                 or bool(_LOWER_SUPPLY_STAGE_RE.fullmatch(stage_code.upper()))
-                or self.gamedata.stage_episode(stage_code) is not None
+                or (
+                    self.gamedata.stage_episode(stage_code) is not None
+                    and self.gamedata.is_maa_nav_supported(stage_code)
+                )
             )
-            and self.gamedata.is_maa_nav_supported(stage_code)
         )
         use_auto_nav = bool(auto_navigate and loop_times == 1 and raid == "normal" and stage_navigable)
         args = ["copilot", clean_target, "--batch", "--raid", raid, "--loop-times", str(loop_times)]
@@ -3209,6 +3313,7 @@ class MaaToolkit:
                     self._hud_parser is not None
                     and (
                         (err.code == ErrorCode.MAA_FAILED and bool(_COPILOT_IN_BATTLE_RE.search(combined_error)))
+                        or err.code == ErrorCode.TIMEOUT
                         or (err.code == ErrorCode.CANCELLED and bool(watcher_stats.get("deploy_stalled")))
                     )
                 )
@@ -3396,7 +3501,7 @@ class MaaToolkit:
                 if err is not None:
                     return err
                 if (
-                    isinstance(self.runner, PersistentMaaCoreBackend)
+                    isinstance(self.runner, (PersistentMaaCoreBackend, MaaCliBackend))
                     and self._hud_parser is not None
                     and not (loop_times == 1 and watcher_stats.get("saw_victory"))
                 ):
@@ -3425,23 +3530,23 @@ class MaaToolkit:
                     detected_stars = detect_stars_fn(post_frame)
                     if type(detected_stars) is int and 1 <= detected_stars <= 3:
                         stars = detected_stars
-                        if stars < 3:
-                            parse_hud_fn = getattr(self._hud_parser, "parse_hud", None)
-                            for _ in range(4):
-                                self._sleep(0.55)
-                                poll_frame = self._screencap_fresh(allow_stale=False)
-                                if poll_frame is None:
+                    if stars is None or stars < 3:
+                        parse_hud_fn = getattr(self._hud_parser, "parse_hud", None)
+                        for _ in range(4):
+                            self._sleep(0.55)
+                            poll_frame = self._screencap_fresh(allow_stale=False)
+                            if poll_frame is None:
+                                break
+                            if callable(parse_hud_fn):
+                                poll_hud = parse_hud_fn(poll_frame)
+                                poll_sub = getattr(poll_hud, "sub_state", None)
+                                if poll_sub not in (None, BattleSubState.VICTORY):
                                     break
-                                if callable(parse_hud_fn):
-                                    poll_hud = parse_hud_fn(poll_frame)
-                                    poll_sub = getattr(poll_hud, "sub_state", None)
-                                    if poll_sub not in (None, BattleSubState.VICTORY):
-                                        break
-                                cur_stars = detect_stars_fn(poll_frame)
-                                if type(cur_stars) is int and 1 <= cur_stars <= 3:
-                                    stars = max(stars, cur_stars)
-                                    if stars == 3:
-                                        break
+                            cur_stars = detect_stars_fn(poll_frame)
+                            if type(cur_stars) is int and 1 <= cur_stars <= 3:
+                                stars = cur_stars if stars is None else max(stars, cur_stars)
+                                if stars == 3:
+                                    break
 
             if pid:
                 self._clear_copilot_failure(pid)
@@ -3468,7 +3573,13 @@ class MaaToolkit:
                     nxt = (adj_fn(final_code) or {}).get("next")
                     if isinstance(nxt, dict) and nxt.get("code"):
                         try:
-                            self.memory.update_snapshot(current_main_stage=str(nxt["code"]))
+                            nxt_code = str(nxt["code"])
+                            nxt_order = int(nxt.get("main_order") or 0)
+                            cur_stage = str(self.memory.get_snapshot().current_main_stage or "").strip()
+                            cur_row = self.gamedata.lookup_stage(cur_stage) if cur_stage else None
+                            cur_order = int(cur_row.get("main_order") or 0) if isinstance(cur_row, dict) else 0
+                            if not cur_stage or cur_order <= 0 or nxt_order >= cur_order:
+                                self.memory.update_snapshot(current_main_stage=nxt_code)
                         except Exception:
                             pass
             return ToolResult(
@@ -3852,9 +3963,6 @@ class MaaToolkit:
                     err.image_b64 = img_b64
                 return err
 
-            snap_data, img_b64, safety_err = self._post_nav_snapshot(t0)
-            if safety_err is not None:
-                return safety_err
             ledger = getattr(self.memory, "ledger", None)
             if ledger is not None:
                 try:
@@ -3883,6 +3991,9 @@ class MaaToolkit:
                             ledger.invalidate_roster(reason="maa_utility:raise_potential")
                 except Exception:
                     pass
+            snap_data, img_b64, safety_err = self._post_nav_snapshot(t0)
+            if safety_err is not None:
+                return safety_err
             hint = "潜能提升完成，建议调用 maa_scan_box 更新干员档案。" if norm_action == "raise_potential" else ""
             return ToolResult(
                 ok=True,
@@ -4434,7 +4545,7 @@ class MaaToolkit:
                 if a.get("type") == "Skill" and not a.get("name")
             )
             sig = (v.formation, tuple((d.name, d.location, d.direction) for d in v.placements), device_sigs)
-            if sig in seen_sigs or not v.placements:
+            if sig in seen_sigs or (not v.placements and not (v.copilot_json.get("actions") or [])):
                 continue
             seen_sigs.add(sig)
             by_id[v.variant_id] = v
@@ -4577,15 +4688,22 @@ class MaaToolkit:
             })
 
             if res.ok:
-                cleared_stars = int((res.data or {}).get("stars", 3) or 3)
+                res_dict = res.data if isinstance(res.data, dict) else {}
+                if "stars" in res_dict:
+                    raw_stars = res_dict.get("stars")
+                    cleared_stars: int | None = (
+                        int(raw_stars) if isinstance(raw_stars, int) and not isinstance(raw_stars, bool) else None
+                    )
+                else:
+                    cleared_stars = 3
                 untried_ids = [vid for vid in available_ids if vid not in tried]
-                if cleared_stars < 3 and sub3_retries < 1 and idx < attempts_budget and untried_ids:
+                if cleared_stars is not None and cleared_stars < 3 and sub3_retries < 1 and idx < attempts_budget and untried_ids:
                     sub3_retries += 1
                     best_sub3_result = ToolResult(
                         ok=True,
                         code=ErrorCode.OK,
                         data={
-                            **(res.data or {}),
+                            **res_dict,
                             "stage_code": code,
                             "winning_variant": plan.variant_id,
                             "winning_variant_label": plan.variant_label,
@@ -4604,7 +4722,7 @@ class MaaToolkit:
 
                 saved = False
                 title = f"{code}_{plan.variant_id}_auto"
-                if cleared_stars >= 3:
+                if cleared_stars is not None and cleared_stars >= 3:
                     try:
                         saved = self.memory.save_copilot(code, title, plan.copilot_json)
                     except Exception:
@@ -4613,7 +4731,7 @@ class MaaToolkit:
                     ok=True,
                     code=ErrorCode.OK,
                     data={
-                        **(res.data or {}),
+                        **res_dict,
                         "stage_code": code,
                         "winning_variant": plan.variant_id,
                         "winning_variant_label": plan.variant_label,

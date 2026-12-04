@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from copy import deepcopy
+import heapq
 import json
 import math
 from pathlib import Path
@@ -29,9 +30,10 @@ _POSITION_TILE_HINTS: dict[str, str] = {
     "地面": "地面melee",
     "高台": "高台ranged",
 }
-_EPISODE_STAGE_ID_RE = re.compile(r"main_(\d+)-", re.IGNORECASE)
-_EPISODE_CODE_RE = re.compile(r"^[A-Z]*(\d+)-\d+$", re.IGNORECASE)
-_UNKNOWN_MAIN_CODE_RE = re.compile(r"^(?:[SH])?(\d+)-\d+$", re.IGNORECASE)
+_EPISODE_STAGE_ID_RE = re.compile(r"(?:main|sub|hard|st)_(\d+)-", re.IGNORECASE)
+_EPISODE_CODE_RE = re.compile(r"^(?:JT|END|R|M|H|S)?(\d+)-\d+$", re.IGNORECASE)
+_UNKNOWN_MAIN_CODE_RE = re.compile(r"^([SH])?(\d+)-\d+$", re.IGNORECASE)
+_LOWER_SUPPLY_STAGE_RE = re.compile(r"^(?:LS|CE|AP|CA|SK)-[1-4]$", re.IGNORECASE)
 
 
 def _key(text: str) -> str:
@@ -271,23 +273,96 @@ class GameDataIndex:
         raw_manifest = _read_json(manifest_path) if manifest_path.is_file() else {}
         self._manifest: dict[str, Any] = raw_manifest if isinstance(raw_manifest, dict) else {}
 
-        order = 0
-        for code, stage in self._stages.items():
+        raw_main: list[tuple[int, str, dict[str, Any]]] = []
+        for idx, (code, stage) in enumerate(self._stages.items()):
             for field in ("code", "stage_id", "level_id"):
                 if stage.get(field):
                     self._stage_keys.setdefault(_key(stage[field]), code)
-            is_main = stage.get("stage_type") == "MAIN"
-            if is_main:
-                order += 1
-            stage.setdefault("main_order", order if is_main else None)
             stage_id = _key(stage.get("stage_id", ""))
             level_id = _key(stage.get("level_id", ""))
             stage.setdefault(
                 "is_tutorial",
                 stage_id.startswith(("tr_", "guide_")) or "level_training" in level_id,
             )
-            if is_main:
-                self._main_stages.append(stage)
+            if stage.get("stage_type") == "MAIN":
+                raw_main.append((idx, code, stage))
+            else:
+                stage.setdefault("main_order", None)
+
+        # Topologically sort MAIN stages by official unlock_stages DAG + chapter index
+        # so mandatory S6/S7/S9 sub-gates precede their dependent stages and Ch.15-17 stay ascending.
+        if raw_main:
+            id_to_main_code: dict[str, str] = {}
+            raw_rank: dict[str, int] = {}
+            ep_map: dict[str, int] = {}
+            for raw_pos, (_, code, stage) in enumerate(raw_main):
+                raw_rank[code] = raw_pos
+                id_to_main_code[_key(code)] = code
+                if stage.get("stage_id"):
+                    id_to_main_code[_key(stage["stage_id"])] = code
+                ep = self._parse_episode_from_stage_dict(stage)
+                if ep is not None:
+                    ep_map[code] = ep
+
+            for _ in range(6):
+                progressed = False
+                for raw_pos, (_, code, stage) in enumerate(raw_main):
+                    if code in ep_map:
+                        continue
+                    for u in stage.get("unlock_stages") or ():
+                        uc = id_to_main_code.get(_key(u))
+                        if uc and uc in ep_map:
+                            ep_map[code] = ep_map[uc]
+                            progressed = True
+                            break
+                    if code not in ep_map:
+                        for delta in range(1, 12):
+                            for nb_pos in (raw_pos + delta, raw_pos - delta):
+                                if 0 <= nb_pos < len(raw_main):
+                                    nc = raw_main[nb_pos][1]
+                                    if nc in ep_map:
+                                        ep_map[code] = ep_map[nc]
+                                        progressed = True
+                                        break
+                            if code in ep_map:
+                                break
+                if not progressed:
+                    break
+
+            dag_adj: dict[str, list[str]] = defaultdict(list)
+            indeg: dict[str, int] = {code: 0 for _, code, _ in raw_main}
+            for _, code, stage in raw_main:
+                for u in stage.get("unlock_stages") or ():
+                    uc = id_to_main_code.get(_key(u))
+                    if uc and uc != code and uc in indeg:
+                        dag_adj[uc].append(code)
+                        indeg[code] += 1
+
+            heap: list[tuple[tuple[int, int], str]] = [
+                ((ep_map.get(c, 99), raw_rank[c]), c) for c, deg in indeg.items() if deg == 0
+            ]
+            heapq.heapify(heap)
+            ordered_codes: list[str] = []
+            while heap:
+                _, cur_c = heapq.heappop(heap)
+                ordered_codes.append(cur_c)
+                for nxt_c in dag_adj[cur_c]:
+                    indeg[nxt_c] -= 1
+                    if indeg[nxt_c] == 0:
+                        heapq.heappush(heap, ((ep_map.get(nxt_c, 99), raw_rank[nxt_c]), nxt_c))
+
+            if len(ordered_codes) < len(raw_main):
+                seen_codes = set(ordered_codes)
+                remaining = sorted(
+                    (c for _, c, _ in raw_main if c not in seen_codes),
+                    key=lambda c: (ep_map.get(c, 99), raw_rank[c]),
+                )
+                ordered_codes.extend(remaining)
+
+            for main_idx, code in enumerate(ordered_codes, start=1):
+                stage_obj = self._stages[code]
+                stage_obj["main_order"] = main_idx
+                self._main_stages.append(stage_obj)
 
         self._tile_dir: Path | None = Path(tile_pos_dir).resolve() if tile_pos_dir is not None else None
         self._tiles_by_level: dict[str, Path] = {}
@@ -568,28 +643,43 @@ class GameDataIndex:
                     return ep
         return None
 
-    def stage_episode(self, stage_query: str) -> int | None:
-        """Return Main Story chapter index (``0..17``) for a stage, resolving ``TR-*`` via ``next``."""
+    def stage_episode(self, stage_query: str, *, _depth: int = 0) -> int | None:
+        """Return Main Story chapter index (``0..17``) for MAIN, SUB (S*/H*/TR-S-*), and TR-* stages."""
+        if _depth > 6:
+            return None
         stage = self.lookup_stage(stage_query)
         if stage is None:
             m = _UNKNOWN_MAIN_CODE_RE.fullmatch(str(stage_query or "").strip())
             if m:
-                ep = int(m.group(1))
-                return ep if 0 <= ep <= 17 else None
+                prefix = (m.group(1) or "").upper()
+                ep = int(m.group(2))
+                min_ep = 2 if prefix == "S" else (5 if prefix == "H" else 0)
+                return ep if min_ep <= ep <= 17 else None
             return None
         if stage.get("is_tutorial"):
             nxt = self.adjacent_main_stages(str(stage.get("code") or stage_query)).get("next")
             if isinstance(nxt, dict):
-                return self._parse_episode_from_stage_dict(nxt)
+                ep_nxt = self._parse_episode_from_stage_dict(nxt)
+                if ep_nxt is not None:
+                    return ep_nxt
+            for prereq in stage.get("unlock_stages") or ():
+                ep_pre = self.stage_episode(str(prereq), _depth=_depth + 1)
+                if ep_pre is not None:
+                    return ep_pre
             return None
-        if stage.get("stage_type") != "MAIN" and not str(stage.get("stage_id") or "").startswith("main_"):
+        stage_type = str(stage.get("stage_type") or "").upper()
+        stage_id = str(stage.get("stage_id") or "").lower()
+        if stage_type != "MAIN" and not stage_id.startswith(("main_", "sub_", "hard_", "st_")):
             return None
         return self._parse_episode_from_stage_dict(stage)
 
     def is_maa_nav_supported(self, stage_query: str) -> bool:
-        """Return whether MAA ``StageNavigationTask`` indexes this stage."""
+        """Return whether MAA ``StageNavigationTask`` directly indexes this stage."""
         stage = self.lookup_stage(stage_query)
         if stage is None:
+            return False
+        code = str(stage.get("code") or "").strip().upper()
+        if _LOWER_SUPPLY_STAGE_RE.fullmatch(code):
             return False
         if "maa_nav_supported" in stage:
             return bool(stage["maa_nav_supported"])
@@ -859,7 +949,7 @@ class GameDataIndex:
         return result
 
     def adjacent_main_stages(self, stage_query: str) -> dict[str, dict[str, Any] | None]:
-        """Return adjacent playable Main Story stages (including mandatory ``TR-*`` gates)."""
+        """Return adjacent playable Main Story stages (supporting story-only MAIN nodes too)."""
         stage = self.lookup_stage(stage_query)
         if stage is None:
             return {"prev": None, "next": None}
@@ -870,6 +960,19 @@ class GameDataIndex:
                 prev_s = deepcopy(playable[idx - 1]) if idx > 0 else None
                 next_s = deepcopy(playable[idx + 1]) if idx + 1 < len(playable) else None
                 return {"prev": prev_s, "next": next_s}
+        # Handle story-only MAIN nodes (e.g. 9-1, 14-1, M8-1) via topological main_order.
+        if stage.get("stage_type") == "MAIN" and stage.get("main_order"):
+            target_ord = int(stage["main_order"])
+            prev_s = None
+            next_s = None
+            for row in playable:
+                r_ord = int(row.get("main_order") or 0)
+                if r_ord < target_ord:
+                    prev_s = row
+                elif r_ord > target_ord:
+                    next_s = row
+                    break
+            return {"prev": deepcopy(prev_s) if prev_s else None, "next": deepcopy(next_s) if next_s else None}
         return {"prev": None, "next": None}
 
     def main_stages_from(self, stage_query: str) -> tuple[str, list[dict[str, Any]]]:
@@ -882,6 +985,10 @@ class GameDataIndex:
         for idx, row in enumerate(playable):
             if _key(row.get("code", "")) == target_code:
                 return str(row.get("code") or ""), [deepcopy(s) for s in playable[idx:]]
+        if stage.get("stage_type") == "MAIN" and stage.get("main_order"):
+            target_ord = int(stage["main_order"])
+            tail = [deepcopy(s) for s in playable if int(s.get("main_order") or 0) >= target_ord]
+            return str(stage.get("code") or ""), tail
         return "", []
 
     def campaign_frontier(
@@ -915,8 +1022,20 @@ class GameDataIndex:
         if current_main_stage:
             cur_resolved = self.resolve_stage_code(current_main_stage) or current_main_stage
             cur_idx = code_to_idx.get(_key(cur_resolved), -1)
+            if cur_idx < 0:
+                cur_row = self.lookup_stage(cur_resolved)
+                if isinstance(cur_row, dict) and cur_row.get("stage_type") == "MAIN" and cur_row.get("main_order"):
+                    target_ord = int(cur_row["main_order"])
+                    for idx, stage in enumerate(playable):
+                        if int(stage.get("main_order") or 0) >= target_ord:
+                            cur_idx = idx
+                            break
+                    else:
+                        cur_idx = len(playable)
 
-        if cur_idx >= 0:
+        if cur_idx >= len(playable):
+            cur_start = len(playable)
+        elif cur_idx >= 0:
             cur_code_key = _key(playable[cur_idx].get("code", ""))
             cur_start = cur_idx + 1 if cur_code_key in cleared_norm else cur_idx
         else:
@@ -967,9 +1086,15 @@ class GameDataIndex:
                     )
                     if enabled
                 ]
-                ep = self.stage_episode(str(stage.get("code") or query))
+                code_str = str(stage.get("code") or query)
+                ep = self.stage_episode(code_str)
                 drops = [str(d) for d in (stage.get("drops") or [])[:4] if str(d).strip()]
-                nav_tag = "MAA直达" if self.is_maa_nav_supported(str(stage.get("code") or query)) else "需手操/教学"
+                if self.is_maa_nav_supported(code_str):
+                    nav_tag = "MAA直达"
+                elif _LOWER_SUPPLY_STAGE_RE.fullmatch(code_str.strip().upper()):
+                    nav_tag = "地图寻关导航"
+                else:
+                    nav_tag = "需手操/教学"
                 danger = stage.get("danger_level", "")
                 mech_txt = self.format_stage_mechanics_text(str(stage.get("code") or query), max_chars=240)
                 return (

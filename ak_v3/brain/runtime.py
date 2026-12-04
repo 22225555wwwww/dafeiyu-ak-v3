@@ -59,7 +59,14 @@ _GROUP_CMD_PREFIXES = ("群友自然语言指令：", "群友自然语言指挥�
 _SCHEDULED_DAILY_PREFIX = "定时日常任务（"
 _DAILY_CATCHUP_WINDOW_MIN = 30
 _DAILY_TIME_RE = re.compile(r"^(\d{1,2})[:：](\d{2})$")
-_STAGE_TARGET_RE = re.compile(r"\b(?:TR-\d+|LS-\d+|CE-\d+|AP-\d+|CA-\d+|SK-\d+|[SH]?\d+-\d+)\b", re.IGNORECASE)
+_STAGE_TARGET_RE = re.compile(
+    r"(?<![A-Za-z0-9\-])(?:PR-[A-D]-[12]|TR-(?:S-)?\d{1,2}|(?:LS|CE|AP|CA|SK|OF)-\d{1,2}|(?:JT|EX|MO|R|M|H|S)\d{1,2}-\d{1,2}|\d{1,2}-\d{1,2})(?![A-Za-z0-9\-])",
+    re.IGNORECASE,
+)
+_RESCUE_MANUAL_STAY_RE = re.compile(
+    r"TR-(?:S-)?\d{1,2}|教学|残局|战斗|领奖|签到|公告|剧情|手操|编队",
+    re.IGNORECASE,
+)
 _AUTONOMOUS_RESET_CUES = (
     "全权自主",
     "自由发挥",
@@ -74,6 +81,9 @@ _BOUNDED_ACTION_CUES = (
     "扫box",
     "扫描box",
     "扫描干员",
+    "干员box",
+    "干员 box",
+    "扫描并更新",
     "扫仓库",
     "扫描仓库",
     "做日常",
@@ -91,6 +101,8 @@ _BOUNDED_ACTION_CUES = (
     "重扫",
     "查局面",
     "查看当前局面",
+    "查看当前游戏局面",
+    "当前游戏局面",
     "看一眼",
     "抽卡",
     "十连",
@@ -441,8 +453,10 @@ class AutonomousRuntime:
         with self._lock:
             return list(self._events)[-limit:]
 
-    def _emit_event(self, event: RuntimeEvent) -> None:
+    def _emit_event(self, event: RuntimeEvent, *, expected_token: int | None = None) -> None:
         with self._lock:
+            if expected_token is not None and expected_token != self._run_token:
+                return
             self._events.append(event)
             if event.kind == "tool_call":
                 self._step_count += 1
@@ -683,16 +697,81 @@ class AutonomousRuntime:
                     }
             else:
                 # Case 2: Launch fresh scheduler loop.
+                # If a previous thread is still unwinding after stop(), wait briefly outside lock
+                # to eliminate dual-thread concurrency on shared agent/orchestrator/battle_engine.
+                dying_thread = self._thread if (self._thread is not None and self._thread.is_alive()) else None
+                if dying_thread is not None:
+                    self._stop_event.set()
+                    dying_maa = True
+                else:
+                    dying_maa = False
+                if dying_thread is None:
+                    self._run_token += 1
+                    token = self._run_token
+                    self._stop_event = threading.Event()
+                    self._replan_interrupt = False
+                    if hasattr(self.orchestrator, "reset_failure_breakers"):
+                        self.orchestrator.reset_failure_breakers()
+                    cfg_updates = {"enabled": True}
+                    if persist_continuous:
+                        cfg_updates["continuous"] = cont
+                    self._config = self._config.model_copy(update=cfg_updates)
+                    self.memory.save_runtime_config(self._config)
+                    state_update: dict[str, Any] = {
+                        "active_objective": clean_objective,
+                        "continuous": cont,
+                        "phase": AutonomyPhase.RUNNING,
+                        "next_wake_at": "",
+                    }
+                    if not preserve_queue:
+                        state_update.update(
+                            {
+                                "pending_objective": "",
+                                "queued_objectives": [],
+                                "resume_objective": "",
+                                "last_mission_report": None,
+                            }
+                        )
+                        if reset_objective or (
+                            clean_objective and clean_objective != str(self._state.active_objective or "").strip()
+                        ):
+                            state_update["mission_queue"] = self._skip_pending_missions_locked()
+                    self._state = self._state.model_copy(update=state_update)
+                    self.memory.save_runtime_state(self._state)
+                    self._running = True
+                    self._thread = threading.Thread(
+                        target=self._loop,
+                        args=(token, self._stop_event),
+                        name=f"dafeiyu-v3-runtime-{token}",
+                        daemon=True,
+                    )
+                    self._thread.start()
+                    start_msg = f"已启动自主运营：{clean_objective}" if clean_objective else "已启动自主运营"
+                    self._emit_runtime_event(
+                        "phase",
+                        start_msg,
+                        {"phase": AutonomyPhase.RUNNING.value, "objective": clean_objective, "continuous": cont},
+                    )
+                    return {"ok": True, "requeued": False, "message": start_msg}
+
+        if requeue_reply is None:
+            if dying_maa:
+                self._cancel_maa_safely()
+            if dying_thread is not None:
+                dying_thread.join(timeout=3.0)
+            with self._lock:
                 self._run_token += 1
                 token = self._run_token
                 self._stop_event = threading.Event()
                 self._replan_interrupt = False
+                if hasattr(self.orchestrator, "reset_failure_breakers"):
+                    self.orchestrator.reset_failure_breakers()
                 cfg_updates = {"enabled": True}
                 if persist_continuous:
                     cfg_updates["continuous"] = cont
                 self._config = self._config.model_copy(update=cfg_updates)
                 self.memory.save_runtime_config(self._config)
-                state_update: dict[str, Any] = {
+                state_update = {
                     "active_objective": clean_objective,
                     "continuous": cont,
                     "phase": AutonomyPhase.RUNNING,
@@ -789,6 +868,8 @@ class AutonomousRuntime:
                 updates["mission_queue"] = self._skip_pending_missions_locked()
             self._state = self._state.model_copy(update=updates)
             self.memory.save_runtime_state(self._state)
+            if hasattr(self.orchestrator, "reset_failure_breakers"):
+                self.orchestrator.reset_failure_breakers()
             if was_running and (cancel_current or self._state.phase == AutonomyPhase.SLEEPING):
                 self._replan_interrupt = True
                 self._stop_event.set()
@@ -835,9 +916,11 @@ class AutonomousRuntime:
         return {"ok": True, "removed": removed, "queued_objectives": queue, "pending_objective": next_pending}
 
     def clear_mission_queue(self) -> dict[str, Any]:
-        """Skip all pending/running items in LocalMissionOrchestrator's mission_queue."""
+        """Skip all pending/running items in LocalMissionOrchestrator and cancel active execution."""
+        should_cancel_maa = False
         with self._lock:
             pending_count = sum(1 for it in self._state.mission_queue if it.status in ("pending", "running"))
+            has_running = any(it.status == "running" for it in self._state.mission_queue)
             self._state = self._state.model_copy(
                 update={
                     "mission_queue": self._skip_pending_missions_locked(),
@@ -845,9 +928,21 @@ class AutonomousRuntime:
                 }
             )
             self.memory.save_runtime_state(self._state)
-        msg = f"已清空本地任务队列（跳过 {pending_count} 项待执行任务）"
-        self._emit_runtime_event("system", msg, {"cleared_count": pending_count})
-        return {"ok": True, "cleared_count": pending_count, "message": msg}
+            if hasattr(self.orchestrator, "reset_failure_breakers"):
+                self.orchestrator.reset_failure_breakers()
+            if has_running and self._running:
+                self._replan_interrupt = True
+                self._stop_event.set()
+                should_cancel_maa = self._is_maa_busy()
+        if should_cancel_maa:
+            self._cancel_maa_safely()
+        msg = (
+            f"已中断当前动作并清空任务队列（跳过 {pending_count} 项）"
+            if has_running
+            else f"已清空本地任务队列（跳过 {pending_count} 项待执行任务）"
+        )
+        self._emit_runtime_event("system", msg, {"cleared_count": pending_count, "cancelled_running": has_running})
+        return {"ok": True, "cleared_count": pending_count, "cancelled_running": has_running, "message": msg}
 
     def stop(self, *, clear_objective: bool = True) -> dict[str, Any]:
         """Stop autonomous loop immediately and cancel active MAA execution."""
@@ -856,6 +951,8 @@ class AutonomousRuntime:
             self.memory.save_runtime_config(self._config)
             self._replan_interrupt = False
             self._stop_event.set()
+            if hasattr(self.orchestrator, "reset_failure_breakers"):
+                self.orchestrator.reset_failure_breakers()
             updates: dict[str, Any] = {
                 "pending_objective": "",
                 "queued_objectives": [],
@@ -1011,12 +1108,20 @@ class AutonomousRuntime:
                 and self._config.enabled
             )
             cont_mode = self._state.continuous if was_running else False
+            use_strategic = bool(self._config.strategic_mode)
 
-        objective = (
-            f"定时日常任务（{chosen_slot}）：请优先使用 collect_rewards(include_startup=True, include_infrast=True, include_recruit=True, include_mall=True) "
-            "完成每日签到、基建收菜换班、公开招募、信用商店采购与任务领奖（未解锁基建前底层会自动跳过 infrast）；"
-            '完成后立刻调用 sleep_until_next(minutes=0, outcome="progress", summary="定时日常已完成") 恢复原主线运营。'
-        )
+        if use_strategic:
+            objective = (
+                f"定时日常任务（{chosen_slot}）：请优先使用 collect_rewards(include_startup=True, include_infrast=True, include_recruit=True, include_mall=True) "
+                "完成每日签到、基建收菜换班、公开招募、信用商店采购与任务领奖（未解锁基建前底层会自动跳过 infrast）；"
+                '完成后立刻调用 sleep_until_next(minutes=0, outcome="completed", summary="定时日常已完成") 恢复原主线运营。'
+            )
+        else:
+            objective = (
+                f"定时日常任务（{chosen_slot}）：请优先使用 maa_daily(modules=[\"startup\",\"infrast\",\"recruit\",\"mall\",\"award\"]) "
+                "完成每日签到、基建收菜换班、公开招募、信用商店采购与任务领奖；"
+                '完成后立刻调用 finish_cycle(outcome="completed", sleep_minutes=0, summary="定时日常已完成") 恢复原主线运营。'
+            )
         res = self.start(objective=objective, continuous=cont_mode, preempt=False, persist_continuous=False)
         if not res.get("ok"):
             return None
@@ -1116,9 +1221,17 @@ class AutonomousRuntime:
         last_failure_sig = ""
         same_failure_streak = 0
         battle_continue_streak = 0
-        set_stop = getattr(self.battle_engine, "set_stop_checker", None)
-        if callable(set_stop):
-            set_stop(stop_event.is_set)
+        rescue_streak = 0
+        with self._lock:
+            if token != self._run_token:
+                return
+            set_stop = getattr(self.battle_engine, "set_stop_checker", None)
+            if callable(set_stop):
+                set_stop(stop_event.is_set)
+
+        def _token_emit(ev: RuntimeEvent) -> None:
+            self._emit_event(ev, expected_token=token)
+
         try:
             while True:
                 with self._lock:
@@ -1202,12 +1315,13 @@ class AutonomousRuntime:
                 # Operational Brain runs single-step atomic tools directly through FixedActionExecutor
                 # (legacy multi-step blind mission queue loop removed).
                 ran_strategic = False
+                ran_rescue = False
                 try:
                     run_kwargs: dict[str, Any] = {
                         "objective": objective,
                         "max_steps": max_steps,
                         "stop_event": stop_event,
-                        "emit_event": self._emit_event,
+                        "emit_event": _token_emit,
                         "on_vision_frame": self._on_vision_frame,
                     }
                     try:
@@ -1219,6 +1333,7 @@ class AutonomousRuntime:
 
                     active_rescue_reason = ""
                     if pending_rescue_reason and "mode" in sig_params:
+                        ran_rescue = True
                         active_rescue_reason = pending_rescue_reason
                         run_kwargs["mode"] = "rescue"
                         run_kwargs["max_steps"] = min(12 if pending_rescue_auto_exit else 24, max_steps)
@@ -1269,7 +1384,7 @@ class AutonomousRuntime:
                         state_updates["last_report"] = outcome.summary
                     if outcome.event_id:
                         state_updates["latest_event_id"] = outcome.event_id
-                    if ran_strategic or outcome.outcome == "rescue_resolved":
+                    if ran_strategic or ran_rescue or outcome.outcome == "rescue_resolved":
                         state_updates["last_mission_report"] = None
                     if state_updates:
                         self._state = self._state.model_copy(update=state_updates)
@@ -1282,6 +1397,7 @@ class AutonomousRuntime:
                         stop_event.clear()
                         pending_rescue_reason = ""
                         battle_continue_streak = 0
+                        rescue_streak = 0
                         force_strategic_replan = False
                         continue
 
@@ -1292,7 +1408,9 @@ class AutonomousRuntime:
                     ):
                         battle_continue_streak = 0
                         pending_rescue_reason = getattr(outcome, "rescue_reason", "") or outcome.summary
-                        pending_rescue_auto_exit = False
+                        # Auto-exit Rescue back to Strategic once a safe UI page is reached for UI/nav/modal blocks;
+                        # keep auto_exit=False only for explicit tutorial/combat/claim/announcement flows.
+                        pending_rescue_auto_exit = not bool(_RESCUE_MANUAL_STAY_RE.search(pending_rescue_reason))
                         continue
 
                     if (
@@ -1312,16 +1430,59 @@ class AutonomousRuntime:
                     if outcome.outcome != "battle_continue":
                         battle_continue_streak = 0
 
+                    if ran_strategic and outcome.outcome != "need_rescue":
+                        rescue_streak = 0
+
+                    # Rescue Mode completing cleanly MUST hand back to Strategic Mode without falsely
+                    # terminating/releasing the outer objective or breaking out of continuous=False.
+                    if (
+                        ran_rescue
+                        and self._config.enabled
+                        and not stop_event.is_set()
+                        and outcome.phase == AutonomyPhase.IDLE
+                        and outcome.outcome in ("rescue_resolved", "progress", "completed")
+                    ):
+                        if hasattr(self.orchestrator, "reset_failure_breakers"):
+                            self.orchestrator.reset_failure_breakers()
+                        if strategic_mode and rescue_streak < 3:
+                            rescue_streak += 1
+                            self._state = self._state.model_copy(
+                                update={"phase": AutonomyPhase.RUNNING, "next_wake_at": ""}
+                            )
+                            self.memory.save_runtime_state(self._state)
+                            continue
+
                     if (
                         self._config.enabled
                         and not stop_event.is_set()
                         and str(self._state.active_objective or "").strip().startswith(_SCHEDULED_DAILY_PREFIX)
                         and outcome.phase == AutonomyPhase.IDLE
                         and (
-                            outcome.outcome in ("completed", "progress", "blocked", "error", "out_of_sanity")
+                            outcome.outcome in ("completed", "progress", "idle", "blocked", "error", "out_of_sanity")
                             or scheduled_daily_cycles >= 2
                         )
                     ):
+                        if not self._state.continuous:
+                            old_sched = self._state.active_objective
+                            self._state = self._state.model_copy(
+                                update={
+                                    "active_objective": "",
+                                    "resume_objective": "",
+                                    "last_mission_report": None,
+                                    "mission_queue": self._skip_pending_missions_locked(),
+                                    "phase": AutonomyPhase.IDLE,
+                                    "next_wake_at": "",
+                                }
+                            )
+                            self._config = self._config.model_copy(update={"enabled": False})
+                            self.memory.save_runtime_config(self._config)
+                            self.memory.save_runtime_state(self._state)
+                            self._emit_runtime_event(
+                                "system",
+                                f"单次定时日常任务结束（{outcome.outcome}），已自动恢复空闲待机",
+                                {"released_scheduled_objective": old_sched},
+                            )
+                            break
                         self._release_scheduled_daily_locked(
                             f"定时日常任务结束（{outcome.outcome}），自动恢复原自主运营目标：{self._state.resume_objective or '全权自主'}"
                         )
@@ -1331,7 +1492,7 @@ class AutonomousRuntime:
                         self._config.enabled
                         and not stop_event.is_set()
                         and self._state.resume_objective
-                        and outcome.outcome in ("completed", "progress")
+                        and outcome.outcome in ("completed", "progress", "idle")
                         and outcome.phase == AutonomyPhase.IDLE
                     ):
                         restored = self._state.resume_objective
@@ -1437,6 +1598,8 @@ class AutonomousRuntime:
 
                 if sleep_s > 0:
                     stop_event.wait(timeout=sleep_s)
+                    if sleep_s >= 60 and hasattr(self.orchestrator, "reset_failure_breakers"):
+                        self.orchestrator.reset_failure_breakers()
         except Exception as exc:
             self._emit_runtime_event("error", f"调度循环异常：{self._redact(str(exc))}")
         finally:
@@ -1528,6 +1691,13 @@ class AutonomousRuntime:
         box = self.memory.get_box()
         lessons = [entry.model_dump(mode="json") for entry in self.memory.get_lessons(limit=5)]
         copilots_count = self.memory.count_copilots()
+        ledger_rev = 0
+        read_ledger_fn = getattr(self.memory, "read_ledger_snapshot", None)
+        if callable(read_ledger_fn):
+            try:
+                ledger_rev = int(getattr(read_ledger_fn(), "revision", 0) or 0)
+            except Exception:
+                ledger_rev = 0
 
         with self._lock:
             phase = self._state.phase
@@ -1549,6 +1719,7 @@ class AutonomousRuntime:
                 box_top=_format_box_top(box, limit=12),
                 recent_lessons=lessons,
                 local_copilots_count=copilots_count,
+                ledger_revision=ledger_rev,
                 snapshot=snapshot,
             )
 

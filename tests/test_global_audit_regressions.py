@@ -1,0 +1,812 @@
+"""Comprehensive cross-module regression tests for the Global Audit (Batches 1-4)."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+import json
+from pathlib import Path
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+
+from ak_v3.brain.context_manager import ContextManager, _compact_tool_payload
+from ak_v3.brain.ledger import AccountLedgerService
+from ak_v3.brain.memory import CoalaMemory
+from ak_v3.brain.orchestrator import FixedActionExecutor, classify_failure
+from ak_v3.brain.react_agent import (
+    CycleResult,
+    _is_rescue_manual_start_blocked,
+    _serialize_tool_result,
+)
+from ak_v3.brain.runtime import (
+    AutonomousRuntime,
+    _is_bounded_user_directive,
+    _is_pure_autonomous_command,
+    _targeted_stages_satisfied,
+)
+from ak_v3.brain.strategist import _is_infrast_unlocked
+from ak_v3.brain.system1_reflex import System1Reflex
+from ak_v3.brain.tools import ToolRegistry
+from ak_v3.contracts import (
+    AutonomyPhase,
+    BattleHUDState,
+    BattleSubState,
+    ErrorCode,
+    FailureCategory,
+    PageSignature,
+    PerceptionObservation,
+    RuntimeConfig,
+    RuntimeState,
+    ToolResult,
+    UIMark,
+)
+from ak_v3.device.controller import DeviceController
+from ak_v3.device.video_stream import H264StreamHub, _Subscriber
+from ak_v3.engines.auto_planner import TacticalAutoPlanner
+from ak_v3.engines.battle_engine import TacticalBattleEngine
+from ak_v3.engines.fast_skills import FastOperatorSkills, _is_slot_depleted
+from ak_v3.engines.maa_toolkit import MaaToolkit
+from ak_v3.engines.maacore_backend import MaaCliBackend
+from ak_v3.engines.ui_navigator import PythonUINavigator
+from ak_v3.gamedata import GameDataIndex
+from ak_v3.guard import DeviceLock, SafetyGuard
+from ak_v3.perception.account_hud import (
+    AccountHUDReader,
+    harvest_stage_detail_auto_deploy,
+    parse_sanity_ratio,
+)
+from ak_v3.perception.engine import _detect_dimmed
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DATA_DIR = REPO_ROOT / "data"
+
+
+def _blank_frame(val: int = 40) -> np.ndarray:
+    return np.full((720, 1280, 3), val, dtype=np.uint8)
+
+
+def _obs(
+    scene: str,
+    *,
+    conf: float = 0.92,
+    marks: list[UIMark] | None = None,
+    ocr_lines: list[str] | None = None,
+    dhash: str = "a" * 16,
+) -> PerceptionObservation:
+    return PerceptionObservation(
+        timestamp=0.0,
+        scene=scene,
+        scene_confidence=conf,
+        marks=marks or [],
+        ocr_lines=ocr_lines or [],
+        signature=PageSignature(dhash=dhash, is_dark_modal=False),
+        annotated_jpeg=b"\xff\xd8\xff\xd9",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Batch 1: Rescue/Strategic, Breakers, sleep_until_next, Regex, Compaction
+# ---------------------------------------------------------------------------
+
+
+def test_p0_1_rescue_prompt_and_manual_start_guardrail() -> None:
+    prompt = ContextManager.build_rescue_system_prompt(
+        current_main_stage="S2-1",
+        rescue_reason="LS-2 导航失败",
+    )
+    assert "严禁" in prompt and "开始行动" in prompt and "rescue_resolved" in prompt
+
+    stage_detail_obs = {
+        "scene": "STAGE_DETAIL",
+        "ocr_lines": ["LS-1", "战术演习", "开始行动"],
+        "marks": [
+            {"id": 12, "cls": "btn_start_action", "text": "开始行动", "cx": 1120, "cy": 610, "bbox": [1040, 570, 1220, 650]},
+            {"id": 3, "cls": "btn_back", "text": "", "cx": 82, "cy": 38, "bbox": [50, 18, 114, 58]},
+        ],
+    }
+    # Normal stage: click_mark on 开始行动 or tap on 开始行动 MUST be blocked.
+    assert _is_rescue_manual_start_blocked(
+        json.dumps({"actions": [{"type": "click_mark", "mark_id": 12}]}),
+        stage_detail_obs,
+        rescue_reason="LS-2 导航失败",
+        objective="刷 LS-2",
+    ) is True
+    assert _is_rescue_manual_start_blocked(
+        json.dumps({"actions": [{"type": "tap", "x": 1120, "y": 610}]}),
+        stage_detail_obs,
+        rescue_reason="LS-2 导航失败",
+        objective="刷 LS-2",
+    ) is True
+    # Tapping Back is allowed.
+    assert _is_rescue_manual_start_blocked(
+        json.dumps({"actions": [{"type": "click_mark", "mark_id": 3}]}),
+        stage_detail_obs,
+        rescue_reason="LS-2 导航失败",
+        objective="刷 LS-2",
+    ) is False
+    # Predefined tutorial stage (TR-7) is allowed.
+    assert _is_rescue_manual_start_blocked(
+        json.dumps({"actions": [{"type": "click_mark", "mark_id": 12}]}),
+        stage_detail_obs,
+        rescue_reason="TR-7 教学关聚光灯",
+        objective="推进 TR-7",
+    ) is False
+
+
+def test_p0_2_circuit_breaker_ttl_cross_unlock_and_no_sanity_lockout(tmp_path: Path) -> None:
+    gd = GameDataIndex(DATA_DIR)
+    mem = CoalaMemory(tmp_path / "mem", gamedata=gd)
+    guard = SafetyGuard(tmp_path / "guard.json")
+    maa = MagicMock()
+    ui = MagicMock()
+    lock = threading.RLock()
+    state = RuntimeState()
+
+    orch = FixedActionExecutor(
+        maa_toolkit=maa,
+        fast_skills=MagicMock(),
+        ui_toolkit=ui,
+        system1_reflex=None,
+        memory=mem,
+        guard=guard,
+        gamedata=gd,
+        state_getter=lambda: state,
+        state_saver=lambda s: None,
+        lock=lock,
+    )
+
+    # 1) out_of_sanity failures MUST NOT trip the circuit breaker.
+    mem.ledger.commit_stage_result(stage_code="LS-1", victory=True, stars=3, used_support=False, source="test")
+    maa.maa_daily.return_value = ToolResult(ok=False, code=ErrorCode.MAA_FAILED, error="理智不足无法继续刷图")
+    for _ in range(3):
+        res, rep = orch.execute_farm_stage(stage="LS-1", times=1)
+        assert rep.status == "out_of_sanity"
+        assert not (res.data or {}).get("consecutive_failure_limit")
+
+    # 2) Non-sanity failures trip breaker at streak==2, then farm_stage success unlocks raise_operator:*!
+    orch._consecutive_fails["raise_operator:阿米娅"] = 2
+    orch._consecutive_fail_ts["raise_operator:阿米娅"] = time.monotonic()
+    maa.maa_daily.return_value = ToolResult(ok=True, code=ErrorCode.OK, data={"stage": "LS-1"})
+    ok_res, _ = orch.execute_farm_stage(stage="LS-1", times=1)
+    assert ok_res.ok is True
+    assert "raise_operator:阿米娅" not in orch._consecutive_fails
+
+    # 3) TTL expiry automatically clears stale breakers.
+    orch._consecutive_fails["farm_stage:LS-1"] = 2
+    orch._consecutive_fail_ts["farm_stage:LS-1"] = time.monotonic() - 1000.0
+    assert orch.queue_status()["consecutive_failure_breakers"] == {}
+
+
+def test_p0_5_sleep_until_next_preserves_zero_minutes_and_all_outcomes(tmp_path: Path) -> None:
+    mem = CoalaMemory(tmp_path / "mem")
+    guard = SafetyGuard(tmp_path / "guard.json")
+    reg = ToolRegistry(
+        ui_toolkit=MagicMock(),
+        battle_engine=MagicMock(),
+        maa_toolkit=MagicMock(),
+        gamedata=GameDataIndex(DATA_DIR),
+        memory=mem,
+        guard=guard,
+        skills_dir=REPO_ROOT / "skills",
+    )
+    r0 = reg.dispatch("sleep_until_next", {"minutes": 0, "outcome": "completed", "summary": "扫完仓库了"})
+    assert r0.ok is True
+    assert r0.data["sleep_minutes"] == 0
+    assert r0.data["outcome"] == "completed"
+    assert r0.data["needs_user"] is False
+
+    r_oos = reg.dispatch("sleep_until_next", {"minutes": 25, "outcome": "out_of_sanity", "summary": "理智空了"})
+    assert r_oos.data["outcome"] == "out_of_sanity" and r_oos.data["sleep_minutes"] == 25
+
+    r_user = reg.dispatch("sleep_until_next", {"minutes": 0, "outcome": "needs_user", "summary": "请确认5星自选券"})
+    assert r_user.data["outcome"] == "needs_user" and r_user.data["needs_user"] is True
+
+    # visual_rescue tolerates legacy goal= alias too.
+    r_vis = reg.dispatch("visual_rescue", {"goal": "关闭公告"})
+    assert r_vis.ok is True and r_vis.data["reason"] == "关闭公告"
+
+
+def test_p1_4_compaction_valid_json_and_live_ledger_preservation() -> None:
+    # 1) _serialize_tool_result keeps live_ledger intact even when payload > 3600 chars.
+    big_items = [{"id": str(i), "name": f"材料{i}", "count": i} for i in range(250)]
+    live_ledger = {"revision": 42, "stage": "S2-1", "sanity": "120/166", "lmd": 45000}
+    res = ToolResult(
+        ok=True,
+        code=ErrorCode.OK,
+        data={"items": big_items, "live_ledger": live_ledger, "mission_status": "completed"},
+    )
+    ser = _serialize_tool_result(res)
+    parsed = json.loads(ser)
+    assert parsed["data"]["live_ledger"] == live_ledger
+
+    # 2) _compact_tool_payload ALWAYS produces valid JSON (even on long error + live_ledger).
+    long_payload = json.dumps(
+        {
+            "ok": False,
+            "code": "VERIFICATION_FAILED",
+            "error": "这是一段非常非常长的中文报错文本" * 15,
+            "data": {
+                "mission_status": "failed",
+                "failure_category": "combat_mid_defeat",
+                "stage": "2-3",
+                "live_ledger": live_ledger,
+                "safe_3star_farm_stages": ["LS-2", "CE-2", "SK-2", "AP-2", "CA-2"],
+            },
+        },
+        ensure_ascii=False,
+    )
+    compacted_str = _compact_tool_payload(long_payload, tool_name="push_stage")
+    compacted_obj = json.loads(compacted_str)
+    assert compacted_obj["tool"] == "push_stage"
+    assert compacted_obj["failure_category"] == "combat_mid_defeat"
+
+    # 3) compact_messages does NOT strip older tool payloads when already under budget!
+    cm = ContextManager(budgets={"strategic": 28000})
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "u"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "sync_state", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"ok": True, "data": {"live_ledger": live_ledger, "extra": "x" * 260}})},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "push_stage", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c2", "content": '{"ok":true}'},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "farm_stage", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c3", "content": '{"ok":true}'},
+    ]
+    out = cm.compact_messages(msgs, mode="strategic", keep_recent_tool_turns=2)
+    assert json.loads(out[3]["content"])["data"]["live_ledger"] == live_ledger
+
+
+def test_p1_5_cjk_stage_regex_and_bounded_webui_chips(tmp_path: Path) -> None:
+    gd = GameDataIndex(DATA_DIR)
+    mem = CoalaMemory(tmp_path / "mem", gamedata=gd)
+    mem.ledger.commit_stage_result(stage_code="1-10", victory=True, stars=3, used_support=False, source="test")
+    mem.ledger.commit_stage_result(stage_code="PR-A-1", victory=True, stars=3, used_support=False, source="test")
+    mem.ledger.commit_stage_result(stage_code="JT8-3", victory=True, stars=3, used_support=False, source="test")
+
+    for directive in (
+        "帮我打通1-10",
+        "刷3把LS-2",
+        "打1-9",
+        "打PR-A-1",
+        "打通JT8-3",
+        "扫描并更新当前干员 Box 练度。",
+        "查看当前游戏局面、主线进度与资源状况并汇报。",
+    ):
+        assert _is_bounded_user_directive(directive) is True, directive
+
+    assert _is_pure_autonomous_command("打通1-10后全权自主") is False
+    assert _targeted_stages_satisfied("帮我打通1-10", gd, mem) == ["1-10"]
+    assert _targeted_stages_satisfied("打PR-A-1", gd, mem) == ["PR-A-1"]
+    assert _targeted_stages_satisfied("通JT8-3吧", gd, mem) == ["JT8-3"]
+
+
+def _make_runtime(tmp_path: Path, gd: GameDataIndex | None = None) -> tuple[AutonomousRuntime, CoalaMemory]:
+    g = gd or GameDataIndex(DATA_DIR)
+    mem = CoalaMemory(tmp_path / "mem", gamedata=g)
+    guard = SafetyGuard(tmp_path / "guard.json")
+    ctrl = MagicMock()
+    ctrl.connected = True
+    ctrl.external_maa_busy = False
+    maa_runner = MagicMock()
+    maa_runner.mode = "native"
+    llm = MagicMock()
+    llm.provider_id = "mock"
+    llm.model = "mock-model"
+    rt = AutonomousRuntime(
+        ctrl=ctrl,
+        perception=MagicMock(),
+        ui_toolkit=MagicMock(),
+        battle_engine=MagicMock(),
+        maa_toolkit=MagicMock(),
+        maa_runner=maa_runner,
+        gamedata=g,
+        memory=mem,
+        guard=guard,
+        llm_client=llm,
+        skills_dir=REPO_ROOT / "skills",
+    )
+    return rt, mem
+
+
+def test_p1_6_idle_scheduled_daily_exits_after_one_cycle_without_extra_autonomy(tmp_path: Path) -> None:
+    rt, _ = _make_runtime(tmp_path)
+    seen_objectives: list[str] = []
+
+    def fake_run_cycle(objective: str = "", **kwargs: Any) -> CycleResult:
+        seen_objectives.append(objective)
+        return CycleResult(
+            phase=AutonomyPhase.IDLE,
+            outcome="completed",
+            summary="定时日常已完成",
+            sleep_minutes=0,
+        )
+
+    rt.agent.run_cycle = fake_run_cycle  # type: ignore[method-assign]
+    rt.update_config({"strategic_mode": True, "inter_cycle_seconds": 0, "daily_routine_enabled": True})
+    try:
+        from datetime import datetime, timedelta, timezone
+
+        now_slot = datetime(2026, 12, 4, 18, 5, tzinfo=timezone(timedelta(hours=8)))
+        fired = rt.check_daily_schedule(now=now_slot)
+        assert fired == "18:00"
+        deadline = time.monotonic() + 3.0
+        while rt.get_status().running and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert len(seen_objectives) == 1
+        assert seen_objectives[0].startswith("定时日常任务（18:00）")
+        assert rt.get_status().config.enabled is False
+    finally:
+        rt.close()
+
+
+def test_p0_1_rescue_handoff_preserves_outer_objective_and_returns_to_strategic(tmp_path: Path) -> None:
+    rt, _ = _make_runtime(tmp_path)
+    calls: list[dict[str, Any]] = []
+    done = threading.Event()
+
+    def fake_run_cycle(
+        objective: str = "",
+        *,
+        mode: str = "full",
+        auto_exit_on_safe_scene: bool = True,
+        rescue_reason: str = "",
+        **kwargs: Any,
+    ) -> CycleResult:
+        calls.append({"mode": mode, "auto_exit": auto_exit_on_safe_scene, "objective": objective})
+        if len(calls) == 1:
+            return CycleResult(
+                phase=AutonomyPhase.IDLE,
+                outcome="need_rescue",
+                summary="弹窗阻塞",
+                rescue_reason="未知界面弹窗阻塞",
+            )
+        if len(calls) == 2:
+            # Even if Rescue finishes with outcome="progress" (not rescue_resolved), runtime MUST hand back to Strategic!
+            return CycleResult(
+                phase=AutonomyPhase.IDLE,
+                outcome="progress",
+                summary="弹窗已关闭，回到主界面",
+            )
+        done.set()
+        return CycleResult(
+            phase=AutonomyPhase.IDLE,
+            outcome="completed",
+            summary="定向指令已完成",
+        )
+
+    rt.agent.run_cycle = fake_run_cycle  # type: ignore[method-assign]
+    rt.update_config({"strategic_mode": True, "inter_cycle_seconds": 0})
+    try:
+        # One-shot continuous=False: Rescue exit MUST still return to Strategic before exiting!
+        rt.start(objective="帮我扫仓库", continuous=False)
+        assert done.wait(timeout=3.0)
+        deadline = time.monotonic() + 2.0
+        while rt.get_status().running and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert [c["mode"] for c in calls] == ["strategic", "rescue", "strategic"]
+        assert calls[1]["auto_exit"] is True  # UI/modal rescue enables auto_exit_on_safe_scene!
+        assert calls[2]["objective"] == "帮我扫仓库"
+    finally:
+        rt.close()
+
+
+def test_p1_8_system1_hook_point_a_captures_initial_victory_before_tap() -> None:
+    reflex = System1Reflex()
+    ui = MagicMock()
+    vic_res = ToolResult(
+        ok=True,
+        code=ErrorCode.OK,
+        data={
+            "scene": "VICTORY_3STAR",
+            "scene_confidence": 0.96,
+            "ocr_lines": ["行动结束", "S2-1"],
+            "marks": [],
+        },
+    )
+    map_res = ToolResult(
+        ok=True,
+        code=ErrorCode.OK,
+        data={
+            "scene": "STAGE_MAP",
+            "scene_confidence": 0.94,
+            "ocr_lines": ["S2-1"],
+            "marks": [],
+            "changed": True,
+            "signature_similarity": 0.3,
+        },
+    )
+    ui.ui_observe.return_value = vic_res
+    ui.ui_act.return_value = map_res
+
+    observed: list[ToolResult] = []
+    report = reflex.run_burst(ui, initial_result=None, on_observe=observed.append)
+    assert report.initial_result is vic_res
+    assert observed and observed[0] is vic_res
+
+
+# ---------------------------------------------------------------------------
+# Batch 2: Mainline DAG, Ledger Invariants, Gacha Pity, Passive HUD
+# ---------------------------------------------------------------------------
+
+
+def test_p0_3_and_p1_9_mainline_dag_topological_order_and_story_nodes(tmp_path: Path) -> None:
+    gd = GameDataIndex(DATA_DIR)
+    playable = gd._playable_main_stages(include_tutorials=True, include_story=False, include_sub=False)
+    pos = {str(s["code"]).upper(): idx for idx, s in enumerate(playable)}
+
+    # Mandatory S6/S7/S9 gates MUST precede their unlocked mainline stages, and Ch.15 < Ch.16 < Ch.17!
+    assert pos["S6-2"] < pos["6-11"]
+    assert pos["S6-4"] < pos["6-16"]
+    assert pos["S7-2"] < pos["7-17"]
+    assert pos["S9-1"] < pos["9-14"]
+    assert pos["14-22"] < pos["15-2"] < pos["16-2"] < pos["17-2"]
+
+    # Reconciling 6-11 MUST keep cleared S6-1 / S6-2!
+    ledger = AccountLedgerService(tmp_path / "ledger", gamedata=gd)
+    for c in ("6-10", "S6-1", "S6-2", "6-11", "6-12"):
+        ledger.commit_stage_result(stage_code=c, victory=True, stars=3, used_support=False, source="test")
+    rec = ledger.reconcile_main_stage("6-11", source="test", reason="check")
+    assert rec["ok"] is True
+    snap = ledger.read_snapshot()
+    assert "S6-1" in snap.cleared_stage_codes() and "S6-2" in snap.cleared_stage_codes()
+    assert "6-11" not in snap.cleared_stage_codes() and "6-12" not in snap.cleared_stage_codes()
+
+    # Optional SUB S-stages, H-stages, and TR-S-* resolve episodes cleanly; bogus S0-1/H0-1 return None.
+    assert gd.stage_episode("S3-1") == 3
+    assert gd.stage_episode("S5-9") == 5
+    assert gd.stage_episode("S9-2") == 9
+    assert gd.stage_episode("H5-1") == 5
+    assert gd.stage_episode("H12-4") == 12
+    assert gd.stage_episode("TR-S-1") == 0
+    assert gd.stage_episode("TR-S-2") == 2
+    assert gd.stage_episode("S0-1") is None
+    assert gd.stage_episode("H0-1") is None
+    assert gd.is_maa_nav_supported("LS-2") is False
+    assert gd.is_maa_nav_supported("LS-5") is True
+
+    # Story-only MAIN nodes (9-1, 14-1, M8-1) MUST work in main_stages_from / campaign_frontier / reconcile_main_stage!
+    canon_9, tail_9 = gd.main_stages_from("9-1")
+    assert canon_9 == "9-1" and tail_9[0]["code"] == "9-2"
+    fr = gd.campaign_frontier(["0-1"], current_main_stage="14-1", limit=2)
+    assert fr[0]["code"] == "14-2"
+    assert ledger.reconcile_main_stage("9-1", source="test")["ok"] is True
+
+
+def test_p0_4_consume_depot_exp_preserves_stale_and_non_exp_rows(tmp_path: Path) -> None:
+    gd = GameDataIndex(DATA_DIR)
+    ledger = AccountLedgerService(tmp_path / "ledger", gamedata=gd)
+    ledger.commit_depot_scan(
+        [
+            {"id": "2001", "name": "基础作战记录", "count": 5},
+            {"id": "7003", "name": "寻访凭证", "count": 3},
+        ],
+        source="maa_scan_depot",
+    )
+    ledger.invalidate_depot(reason="farm_stage:LS-2")
+    assert ledger.read_snapshot().depot_status == "stale"
+
+    ledger.consume_depot_exp(400, reason="local_levelup")
+    snap = ledger.read_snapshot()
+    # MUST stay stale (NOT flip back to estimated!) so 2nd raise_operator isn't falsely precheck-blocked.
+    assert snap.depot_status == "stale"
+    with ledger._tx(write=False) as conn:
+        permit_row = conn.execute("SELECT source FROM depot_facts WHERE item_id='7003'").fetchone()
+        exp_row = conn.execute("SELECT count, source FROM depot_facts WHERE item_id='2001'").fetchone()
+    assert permit_row["source"] == "maa_scan_depot"
+    assert exp_row["count"] == 3 and exp_row["source"] == "estimated_consume"
+
+
+def test_p2_1_gacha_rebind_and_six_star_pity_reset(tmp_path: Path) -> None:
+    gd = GameDataIndex(DATA_DIR)
+    ledger = AccountLedgerService(tmp_path / "ledger", gamedata=gd)
+    ledger.commit_box_scan([{"id": "char_002_amiya", "name": "阿米娅", "rarity": 5, "elite": 0, "level": 20, "own": True}])
+
+    ledger.record_gacha_pull(10, banner_type="newbie")
+    ledger.record_gacha_pull(20, banner_type="limited")
+    assert ledger.get_gacha_summary()["pity_count"] == 0
+
+    ledger.record_gacha_pull(52, banner_type="standard")
+    assert ledger.get_gacha_summary()["soft_pity_active"] is True
+
+    # Box scan discovering a new 6★ after standard pull resets standard soft pity!
+    ledger.commit_box_scan(
+        [
+            {"id": "char_002_amiya", "name": "阿米娅", "rarity": 5, "elite": 0, "level": 20, "own": True},
+            {"id": "char_103_angel", "name": "能天使", "rarity": 6, "elite": 0, "level": 1, "own": True},
+        ]
+    )
+    assert ledger.get_gacha_summary()["pity_count"] == 0
+
+    # rebind_account clears gacha_history & counters completely.
+    ledger.record_gacha_pull(15, banner_type="standard")
+    ledger.rebind_account(account_fingerprint="999888777", reason="switch")
+    summary = ledger.get_gacha_summary()
+    assert summary["total_pulls"] == 0 and summary["pity_count"] == 0 and summary["newbie_pulls"] == 0
+
+
+def test_p1_1_and_p2_5_passive_hud_gacha_shop_conf_gate_and_4digit_sanity(tmp_path: Path) -> None:
+    gd = GameDataIndex(DATA_DIR)
+    ledger = AccountLedgerService(tmp_path / "ledger", gamedata=gd)
+    assert parse_sanity_ratio("1050/135") == (1050, 135)
+
+    # Low scene_confidence (<0.65) MUST be rejected by passive_harvest & harvest_stage_detail_auto_deploy.
+    ocr = MagicMock()
+    ocr.recognize_crop.return_value = ("1050/135", 0.99)
+    reader = AccountHUDReader(ocr)
+    assert reader.passive_harvest(_blank_frame(), scene="GACHA_SHOP", ledger=ledger, min_interval_s=0.0, scene_confidence=0.40) is None
+
+    # Activity stage BI-8 auto-deploy upgrades; TR-7 tutorial is excluded.
+    obs_bi8 = _obs(
+        "STAGE_DETAIL",
+        conf=0.92,
+        ocr_lines=["BI-8", "代理指挥", "开始行动"],
+        marks=[
+            UIMark(id=1, kind="text", text="BI-8", cx=820, cy=120, box=(780, 100, 860, 140)),
+            UIMark(id=2, kind="icon", ui_class="proxy_checkbox_on", confidence=0.91, cx=1050, cy=560, box=(1030, 540, 1070, 580)),
+        ],
+    )
+    res_bi8 = harvest_stage_detail_auto_deploy(obs_bi8, gamedata=gd, ledger=ledger)
+    assert res_bi8 is not None and "BI-8" in ledger.read_snapshot().auto_deploy_codes()
+
+    obs_tr7 = _obs(
+        "STAGE_DETAIL",
+        conf=0.92,
+        ocr_lines=["TR-7", "代理指挥", "开始行动"],
+        marks=[
+            UIMark(id=1, kind="text", text="TR-7", cx=820, cy=120, box=(780, 100, 860, 140)),
+            UIMark(id=2, kind="icon", ui_class="proxy_checkbox_on", confidence=0.91, cx=1050, cy=560, box=(1030, 540, 1070, 580)),
+        ],
+    )
+    assert harvest_stage_detail_auto_deploy(obs_tr7, gamedata=gd, ledger=ledger) is None
+
+    # DeviceController.set_external_maa_busy(False) invalidates frame freshness.
+    ctrl = DeviceController(adb_target="127.0.0.1:5555", device_lock=DeviceLock(tmp_path / "dev.lock"))
+    ctrl._last_ts = 12345.0
+    ctrl.set_external_maa_busy(True)
+    ctrl.set_external_maa_busy(False)
+    assert ctrl._last_ts == 0.0
+
+    # _is_infrast_unlocked supports current_main_stage and non-numeric chapter prefixes.
+    assert _is_infrast_unlocked(set(), current_main_stage="S2-1") is True
+    assert _is_infrast_unlocked(set(), current_main_stage="JT8-1") is True
+    assert _is_infrast_unlocked(set(), current_main_stage="0-11") is False
+
+
+# ---------------------------------------------------------------------------
+# Batch 3: Navigation, FastSkills, Raise Operator, Battle & MAA Fixes
+# ---------------------------------------------------------------------------
+
+
+def test_p0_6_nav_quickswitch_yolo_dark_topbar_and_supply_direct_node_tap(tmp_path: Path) -> None:
+    # 1) Dark top-bar btn_back / btn_home MUST NOT be marked dimmed.
+    dark_frame = np.full((720, 1280, 3), 24, dtype=np.uint8)
+    assert _detect_dimmed(dark_frame, (40, 16, 120, 60), "", "icon", ui_class="btn_back") is False
+    assert _detect_dimmed(dark_frame, (220, 16, 300, 60), "", "icon", ui_class="btn_home") is False
+
+    # 2) QuickSwitch resolves terminal via YOLO btn_combat even when PPOCR reads「络端」.
+    ctrl = MagicMock()
+    ctrl.screencap_bgr.return_value = _blank_frame()
+    obs_qs = _obs(
+        "QUICK_SWITCH_OPEN",
+        marks=[UIMark(id=1, kind="icon", ui_class="btn_combat", confidence=0.88, cx=530, cy=95, box=(480, 60, 580, 130))],
+        ocr_lines=["络端"],
+    )
+    ocr = MagicMock()
+    ocr.detect_and_recognize.return_value = [{"text": "络端", "cx": 529, "cy": 74, "box": (500, 60, 560, 90)}]
+    nav = PythonUINavigator(
+        ctrl=ctrl,
+        perception=SimpleNamespace(observe=lambda f, **kw: obs_qs),
+        ocr=ocr,
+        guard=SafetyGuard(tmp_path / "guard.json"),
+        sleep_fn=lambda _: None,
+    )
+    assert nav._resolve_quickswitch_xy(_blank_frame(), obs_qs, "terminal") == (530, 95)
+
+    # 3) Supply direct stage (LS-5) STILL invokes _find_and_tap_stage_on_map under PythonUINavigator!
+    gd = GameDataIndex(DATA_DIR)
+    mem = CoalaMemory(tmp_path / "mem", gamedata=gd)
+    mem.ledger.commit_stage_result(stage_code="LS-4", victory=True, stars=3, used_support=False, source="test")
+    ui_nav = MagicMock()
+    ui_nav.fallback_to_maa = False
+    ui_nav.go_supply_family.return_value = ToolResult(ok=True, code=ErrorCode.OK, data={"target": "supply:LS"})
+    tk = MaaToolkit(
+        ctrl=ctrl,
+        runner=MagicMock(),
+        memory=mem,
+        guard=SafetyGuard(tmp_path / "guard2.json"),
+        gamedata=gd,
+        device_lock=DeviceLock(tmp_path / "dev.lock"),
+        maa_config_dir=tmp_path / "maa_cfg",
+        ui_navigator=ui_nav,
+        sleep_fn=lambda _: None,
+    )
+    tk._find_and_tap_stage_on_map = MagicMock(return_value=(True, "opened_stage_detail"))  # type: ignore[method-assign]
+    tasks, _, status, err = tk._navigate_to_stage_locked("LS-5", time.perf_counter(), attach_snapshot=False)
+    assert err is None and status == "opened_stage_detail"
+    ui_nav.go_supply_family.assert_called_once_with("LS")
+    tk._find_and_tap_stage_on_map.assert_called_once_with("LS-5")
+
+    # 4) DAILY prerequisite gate blocks LS-2 when LS-1 is not cleared!
+    mem2 = CoalaMemory(tmp_path / "mem2", gamedata=gd)
+    mem2.ledger.commit_stage_result(stage_code="0-1", victory=True, stars=3, used_support=False, source="test")
+    tk2 = MaaToolkit(
+        ctrl=ctrl,
+        runner=MagicMock(),
+        memory=mem2,
+        guard=SafetyGuard(tmp_path / "guard3.json"),
+        gamedata=gd,
+        device_lock=DeviceLock(tmp_path / "dev2.lock"),
+        maa_config_dir=tmp_path / "maa_cfg2",
+        sleep_fn=lambda _: None,
+    )
+    prereq_err = tk2._check_main_prereq_locked("LS-2", time.perf_counter())
+    assert prereq_err is not None and "LS-1" in prereq_err.error
+
+
+def test_p0_7_train_no_box_brick_stars_none_not_coerced_and_support_deadlock(tmp_path: Path) -> None:
+    gd = GameDataIndex(DATA_DIR)
+    mem = CoalaMemory(tmp_path / "mem", gamedata=gd)
+    mem.ledger.commit_box_scan([{"id": "char_002_amiya", "name": "阿米娅", "rarity": 5, "elite": 0, "level": 50, "own": True}])
+    guard = SafetyGuard(tmp_path / "guard.json")
+    runner = MagicMock()
+    runner.run_cli.return_value = (0, "AllTasksCompleted", "")
+    ctrl = MagicMock()
+    ctrl.external_maa_busy = False
+    tk = MaaToolkit(
+        ctrl=ctrl,
+        runner=runner,
+        memory=mem,
+        guard=guard,
+        gamedata=gd,
+        device_lock=DeviceLock(tmp_path / "dev.lock"),
+        maa_config_dir=tmp_path / "maa_cfg",
+        sleep_fn=lambda _: None,
+    )
+
+    # 1) maa_train_operator MUST invalidate roster instead of blindly committing unverified elite=1!
+    train_res = tk.maa_train_operator("阿米娅", target_elite=1)
+    assert train_res.ok is True
+    assert mem.read_ledger_snapshot().roster_status == "stale"
+    # Subsequent box scan showing real elite=0 lv=50 (if MAA skipped due to missing chips) MUST SUCCEED!
+    rescan = mem.ledger.commit_box_scan([{"id": "char_002_amiya", "name": "阿米娅", "rarity": 5, "elite": 0, "level": 50, "own": True}])
+    assert rescan["ok"] is True
+
+    # 2) maa_auto_battle MUST NOT coerce explicit stars=None to 3 or save unverified copilot!
+    tk.maa_copilot = MagicMock(  # type: ignore[method-assign]
+        return_value=ToolResult(ok=True, code=ErrorCode.OK, data={"battle_outcome": "victory", "stage_code": "1-3", "stars": None})
+    )
+    auto_res = tk.maa_auto_battle("1-3", max_attempts=1)
+    assert auto_res.ok is True
+    assert auto_res.data["stars"] is None
+    assert auto_res.data["saved_copilot"] is False
+
+    # 3) Support-cleared 3★ stage deadlock broken: push_stage(support_mode="off") passes force_replay=True!
+    mem.ledger.commit_stage_result(stage_code="LS-2", victory=True, stars=3, used_support=True, source="maa_copilot")
+    maa_mock = MagicMock()
+    maa_mock.maa_auto_battle.return_value = ToolResult(ok=True, code=ErrorCode.OK, data={"stage_code": "LS-2", "stars": 3})
+    state = RuntimeState()
+    orch = FixedActionExecutor(
+        maa_toolkit=maa_mock,
+        fast_skills=MagicMock(),
+        ui_toolkit=MagicMock(),
+        system1_reflex=None,
+        memory=mem,
+        guard=guard,
+        gamedata=gd,
+        state_getter=lambda: state,
+        state_saver=lambda s: None,
+        lock=threading.RLock(),
+    )
+    push_res, _ = orch.execute_push_stage(stage="LS-2", support_mode="off")
+    assert push_res.ok is True
+    assert maa_mock.maa_auto_battle.call_args.kwargs.get("force_replay") is True
+
+    # 4) raise_operator with BOTH target_elite=1 and target_level=20 runs promote THEN post-elite levelup!
+    fast_mock = MagicMock()
+    fast_mock.fast_levelup_operator.return_value = ToolResult(ok=True, code=ErrorCode.OK, data={"before_lv": 1, "after_lv": 20})
+    maa_mock.maa_train_operator.return_value = ToolResult(ok=True, code=ErrorCode.OK, data={"operator": "阿米娅"})
+    orch.fast_skills = fast_mock
+    r_res, _ = orch.execute_raise_operator(operator_name="阿米娅", target_elite=1, target_level=20)
+    assert r_res.ok is True
+    maa_mock.maa_train_operator.assert_called_once()
+    fast_mock.fast_levelup_operator.assert_called_once_with(operator_name="阿米娅", target_level=20)
+
+
+def test_p0_9_failure_classification_and_fast_skills_slot_tolerance() -> None:
+    # Attribution alignment: mid_collapse -> combat_mid_defeat, late_pressure_or_unknown -> combat_late_defeat.
+    cat_mid, _ = classify_failure(
+        ToolResult(ok=False, code=ErrorCode.VERIFICATION_FAILED, error="defeat", data={"attribution": "mid_collapse"}),
+        kind="push_stage",
+    )
+    assert cat_mid == FailureCategory.COMBAT_MID_DEFEAT.value
+    cat_late, _ = classify_failure(
+        ToolResult(ok=False, code=ErrorCode.VERIFICATION_FAILED, error="defeat", data={"attribution": "late_pressure_or_unknown"}),
+        kind="push_stage",
+    )
+    assert cat_late == FailureCategory.COMBAT_LATE_DEFEAT.value
+
+    # Explicit nav_failed overrides MODAL_OBSTRUCTED.
+    cat_nav, _ = classify_failure(
+        ToolResult(ok=False, code=ErrorCode.MODAL_OBSTRUCTED, error="nav", data={"failure_category": "nav_failed"}),
+        kind="raise_operator",
+    )
+    assert cat_nav == FailureCategory.NAV_FAILED.value
+
+    # Mid-battle StallTimeout is NOT classified as NAV_FAILED.
+    cat_to, _ = classify_failure(
+        ToolResult(ok=False, code=ErrorCode.TIMEOUT, error="StallTimeout", data={"stall_timeout": True}),
+        kind="push_stage",
+    )
+    assert cat_to == FailureCategory.UNKNOWN_UI_STUCK.value
+
+    # Spatial tolerance handles 1-3px YOLO bbox jitter on depleted EXP slots.
+    assert _is_slot_depleted((248, 591), {(246, 592)}) is True
+    assert _is_slot_depleted((388, 591), {(246, 592)}) is False
+
+
+def test_p2_7_auto_planner_14_22_and_battle_engine_no_backwards_stage(tmp_path: Path) -> None:
+    gd = GameDataIndex(DATA_DIR)
+    planner = TacticalAutoPlanner(gd)
+    variants = planner.generate_variants("14-22", [])
+    assert len(variants) >= 1
+
+    # BattleEngine._record_victory_once MUST NOT regress current_main_stage backwards on replay,
+    # and MUST NOT fabricate 3★ when initial_hp < stage max_life!
+    mem = CoalaMemory(tmp_path / "mem", gamedata=gd)
+    mem.update_snapshot(current_main_stage="2-3")
+    be = TacticalBattleEngine(
+        ctrl=MagicMock(),
+        perception=MagicMock(),
+        hud_parser=MagicMock(detect_settlement_stars=MagicMock(return_value=None)),
+        gamedata=gd,
+        guard=SafetyGuard(tmp_path / "guard.json"),
+        memory=mem,
+        device_lock=DeviceLock(tmp_path / "dev.lock"),
+    )
+    # 1-7 has max_life=3; simulate mid-battle takeover where HP was already 2/3 -> must record 2★, not 3★!
+    be._initial_hp = 2
+    be._min_hp = 2
+    be._record_victory_once("1-7")
+    assert mem.get_snapshot().current_main_stage == "2-3"
+    assert "1-7" not in mem.read_ledger_snapshot().verified_3star_codes()
+
+
+# ---------------------------------------------------------------------------
+# Batch 4: H.264 Queue Capacity, RuntimeConfig Default & BridgeBrief revision
+# ---------------------------------------------------------------------------
+
+
+def test_p2_6_h264_queue_delivery_counts_keyframe_as_two_slots() -> None:
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        hub = H264StreamHub("127.0.0.1:5555")
+        sub = _Subscriber(queue=asyncio.Queue(maxsize=hub._QUEUE_SIZE), loop=loop)
+        with hub._lock:
+            hub._queue_delivery(sub, b"\x01kf", b"\x02meta")
+            for i in range(4):
+                hub._queue_delivery(sub, b"\x00d" + bytes([i]), None)
+            # 1 keyframe (2 slots) + 4 deltas (4 slots) == 6 slots -> NO gap!
+            assert sub.pending_gap is False
+        hub._drain_pending(sub)
+        assert sub.waiting_for_keyframe is False
+        assert sub.queue.qsize() == 6
+
+    asyncio.run(_run())
+
+
+def test_batch4_strategic_default_and_bridge_brief_ledger_revision(tmp_path: Path) -> None:
+    assert RuntimeConfig().strategic_mode is True
+    rt, mem = _make_runtime(tmp_path)
+    try:
+        b1 = rt.get_bridge_brief()
+        mem.ledger.commit_depot_scan([{"id": "2001", "name": "基础作战记录", "count": 10}])
+        b2 = rt.get_bridge_brief()
+        assert b2.ledger_revision > b1.ledger_revision
+    finally:
+        rt.close()

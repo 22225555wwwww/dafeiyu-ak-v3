@@ -155,9 +155,26 @@ _BENIGN_LOGIN_PHRASES = (
     "登录第",
     "登录有礼",
     "活动期间登录",
+    "上次登录",
+    "最后登录",
+    "最近登录",
+    "小时前登录",
+    "分钟前登录",
+    "天前登录",
+    "秒前登录",
+    "刚刚登录",
+    "今日登录",
+    "今天登录",
+    "已登录",
+    "未登录",
+    "登录时间",
+    "上次登入",
+    "今日登入",
+    "已登入",
 )
 
 _HOME_LOBBY_ANCHORS = frozenset({"编队", "干员", "基建", "仓库", "任务", "好友", "档案", "公开招募", "干员寻访"})
+_SHOP_BROWSE_ANCHORS = frozenset({"信用交易所", "凭证交易所", "家具商店", "时装商店", "资质凭证", "高级凭证", "情报凭证"})
 _BENIGN_MONTHLY_CARD_PHRASES = ("寻访月卡剩余", "月卡补给", "月卡奖励", "月卡剩余", "月卡每日")
 _BENIGN_ORIGINITE_TOKENS = (
     "源石锭",
@@ -258,6 +275,15 @@ _HARD_CHECKOUT_TERMS = (
     "purchase bundle",
 )
 _NORMAL_HARD_CHECKOUT_TERMS = tuple((_normalize(term), term) for term in _HARD_CHECKOUT_TERMS)
+_HARD_ACTION_PAYMENT_TERMS = (
+    *_HARD_CHECKOUT_TERMS,
+    "充值",
+    "首充",
+    "top up",
+    "recharge",
+    "first purchase",
+)
+_NORMAL_HARD_ACTION_PAYMENT_TERMS = tuple((_normalize(term), term) for term in _HARD_ACTION_PAYMENT_TERMS)
 _PAYMENT_REGEX = re.compile(r"采购中心.*礼包")
 
 _ORIGINITE_TERMS = (
@@ -340,6 +366,14 @@ def _is_home_lobby(texts: list[str]) -> bool:
     return hits >= 2
 
 
+def _is_benign_shop_browse(texts: list[str]) -> bool:
+    """Return True when OCR shows non-RMB shop tabs (Credit / Certificate / Furniture / Fashion)."""
+    norms = [_normalize(t) for t in texts if t]
+    if not any("采购中心" in norm for norm in norms):
+        return False
+    return any(anchor in norm for norm in norms for anchor in _SHOP_BROWSE_ANCHORS)
+
+
 def _strip_phrases(normalized: str, phrases: tuple[str, ...]) -> str:
     cleaned = normalized
     for phrase in phrases:
@@ -347,13 +381,14 @@ def _strip_phrases(normalized: str, phrases: tuple[str, ...]) -> str:
     return cleaned
 
 
-def _match_payment(texts: list[str], *, hard_only: bool = False) -> str:
+def _match_payment(texts: list[str], *, hard_only: bool = False, include_topup: bool = False) -> str:
     if hard_only:
+        terms = _NORMAL_HARD_ACTION_PAYMENT_TERMS if include_topup else _NORMAL_HARD_CHECKOUT_TERMS
         for text in texts:
             normalized = _normalize(text)
             if not normalized:
                 continue
-            for key, term in _NORMAL_HARD_CHECKOUT_TERMS:
+            for key, term in terms:
                 if key in normalized:
                     return f"检测到充值/支付拦截词「{term}」"
         return ""
@@ -503,7 +538,10 @@ class SafetyGuard(SafetyGuardProtocol):
         if originite_reason:
             return SafetyCheckResult(safe=False, reason=originite_reason, category="originite")
 
-        payment_reason = _match_payment(texts, hard_only=_is_home_lobby(texts))
+        payment_reason = _match_payment(
+            texts,
+            hard_only=_is_home_lobby(texts) or _is_benign_shop_browse(texts),
+        )
         if payment_reason:
             return SafetyCheckResult(safe=False, reason=payment_reason, category="payment")
 
@@ -521,10 +559,23 @@ class SafetyGuard(SafetyGuardProtocol):
                 reason=current.halt_reason or "安全保护已停机",
                 category="auth" if "登录" in current.halt_reason or "验证" in current.halt_reason else "payment",
             )
+        gacha_allowed = current.allow_orundum_gacha if allow_orundum_gacha is None else bool(allow_orundum_gacha)
         if not current.enabled:
+            # Permanent hard redlines remain active even when soft screen OCR guard is relaxed:
+            # 1) CAPTCHA gates, 2) Originite Prime spending, 3) real-money checkout/top-up, 4) unauthorized gacha.
             is_cap, cap_reason = is_captcha_screen([text])
             if is_cap:
                 return SafetyCheckResult(safe=False, reason=cap_reason, category="auth")
+            originite_reason = _match_originite([text], block_bare_target=True)
+            if originite_reason:
+                return SafetyCheckResult(safe=False, reason=originite_reason, category="originite")
+            payment_reason = _match_payment([text], hard_only=True, include_topup=True)
+            if payment_reason:
+                return SafetyCheckResult(safe=False, reason=payment_reason, category="payment")
+            if not gacha_allowed:
+                gacha_reason = _match_gacha(text)
+                if gacha_reason:
+                    return SafetyCheckResult(safe=False, reason=gacha_reason, category="gacha")
             return SafetyCheckResult(safe=True, reason="", category="ok")
 
         is_auth, auth_reason = is_login_or_auth_screen([text])
@@ -539,7 +590,6 @@ class SafetyGuard(SafetyGuardProtocol):
         if payment_reason:
             return SafetyCheckResult(safe=False, reason=payment_reason, category="payment")
 
-        gacha_allowed = current.allow_orundum_gacha if allow_orundum_gacha is None else bool(allow_orundum_gacha)
         if not gacha_allowed:
             gacha_reason = _match_gacha(text)
             if gacha_reason:

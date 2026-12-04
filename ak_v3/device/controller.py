@@ -123,12 +123,17 @@ class DeviceController(DeviceControllerProtocol):
             return self._external_maa_busy_count > 0
 
     def set_external_maa_busy(self, busy: bool) -> None:
-        """Refcounted busy flag so nested external MAA jobs throttle safely."""
+        """Refcounted busy flag so nested external MAA jobs throttle safely and invalidate pre-MAA frames on exit."""
+        became_idle = False
         with self._busy_lock:
             if busy:
                 self._external_maa_busy_count += 1
             else:
-                self._external_maa_busy_count = max(0, self._external_maa_busy_count - 1)
+                prev = self._external_maa_busy_count
+                self._external_maa_busy_count = max(0, prev - 1)
+                became_idle = prev > 0 and self._external_maa_busy_count == 0
+        if became_idle:
+            self._invalidate_freshness()
 
     @contextmanager
     def _input_guard(self, *, acquire_lock: bool, owner: str) -> Iterator[None]:

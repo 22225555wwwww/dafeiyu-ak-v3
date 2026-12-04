@@ -142,9 +142,9 @@ def test_gacha_ledger_pity_and_three_policies(tmp_path: Path) -> None:
     ledger = AccountLedgerService(tmp_path / "ledger", gamedata=gd)
 
     s1 = ledger.record_gacha_pull(10, banner_type="newbie", cost_type="permit_ten", permits_spent=1)
-    assert s1["pity_count"] == 10 and s1["newbie_pulls"] == 10 and s1["soft_pity_active"] is False
+    assert s1["pity_count"] == 0 and s1["newbie_pulls"] == 10 and s1["soft_pity_active"] is False
 
-    s2 = ledger.record_gacha_pull(45, banner_type="standard", cost_type="orundum", orundum_spent=27000)
+    s2 = ledger.record_gacha_pull(55, banner_type="standard", cost_type="orundum", orundum_spent=33000)
     assert s2["pity_count"] == 55 and s2["soft_pity_active"] is True
 
     s3 = ledger.record_gacha_pull(1, banner_type="standard", got_six_star=True, operators=["能天使"])

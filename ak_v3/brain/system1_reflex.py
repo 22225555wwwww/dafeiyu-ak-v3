@@ -244,6 +244,7 @@ class ReflexBurstReport:
     auth_detected: bool = False
     auth_reason: str = ""
     guard_halted: bool = False
+    initial_result: ToolResult | None = None
 
 
 def _collect_texts(obs_data: dict[str, Any], extra_error: str = "") -> list[str]:
@@ -656,33 +657,41 @@ class System1Reflex:
         stop_event: threading.Event | None = None,
         yield_requested: Callable[[], bool] | None = None,
         on_step: Callable[[ReflexStepRecord, ToolResult], None] | None = None,
+        on_observe: Callable[[ToolResult], None] | None = None,
         on_vision_frame: Callable[[bytes], None] | None = None,
     ) -> ReflexBurstReport:
         """Execute up to `max_burst` local zero-token reflex actions."""
         if not self.enabled:
-            return ReflexBurstReport((), initial_result, "disabled", False)
+            return ReflexBurstReport((), initial_result, "disabled", False, initial_result=initial_result)
         if is_inspection_only_objective(objective):
-            return ReflexBurstReport((), initial_result, "inspection_only", False)
+            return ReflexBurstReport((), initial_result, "inspection_only", False, initial_result=initial_result)
         if stop_event is not None and stop_event.is_set():
-            return ReflexBurstReport((), initial_result, "stopped", False)
+            return ReflexBurstReport((), initial_result, "stopped", False, initial_result=initial_result)
         if guard is not None and guard.is_halted():
-            return ReflexBurstReport((), initial_result, "guard_halted", False, guard_halted=True)
+            return ReflexBurstReport((), initial_result, "guard_halted", False, guard_halted=True, initial_result=initial_result)
 
         guard_enabled = bool(getattr(guard.status(), "enabled", True)) if guard is not None else True
 
         current_result = initial_result
+        observed_initial = initial_result
         if current_result is None:
             current_result = ui_toolkit.ui_observe(mode="fast")
+            observed_initial = current_result
+            if on_observe is not None:
+                try:
+                    on_observe(current_result)
+                except Exception:
+                    pass
             _push_vision_frame(current_result, on_vision_frame)
             is_auth, auth_reason = _check_result_auth(current_result, guard_enabled=guard_enabled)
             if is_auth:
                 return ReflexBurstReport(
-                    (), current_result, "auth_screen", False, auth_detected=True, auth_reason=auth_reason
+                    (), current_result, "auth_screen", False, auth_detected=True, auth_reason=auth_reason, initial_result=observed_initial
                 )
             if current_result.code == ErrorCode.GUARD_HALTED or (guard is not None and guard.is_halted()):
-                return ReflexBurstReport((), current_result, "guard_halted", False, guard_halted=True)
+                return ReflexBurstReport((), current_result, "guard_halted", False, guard_halted=True, initial_result=observed_initial)
             if not current_result.ok:
-                return ReflexBurstReport((), current_result, "tool_error", False)
+                return ReflexBurstReport((), current_result, "tool_error", False, initial_result=observed_initial)
 
         steps: list[ReflexStepRecord] = []
         any_changed = False
@@ -785,4 +794,5 @@ class System1Reflex:
             last_result=current_result,
             stop_reason=stop_reason,
             any_changed=any_changed,
+            initial_result=observed_initial,
         )

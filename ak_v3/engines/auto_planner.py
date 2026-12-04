@@ -1576,7 +1576,7 @@ class TacticalAutoPlanner:
             if isinstance(dloc, (list, tuple)) and len(dloc) == 2:
                 seen_locs.add((int(dloc[0]), int(dloc[1])))
 
-        if not ordered:
+        if not ordered and not grid.predefined_placed:
             raise AssertionError(f"{grid.stage_code}: plan generated 0 deployments")
 
         non_token_count = sum(1 for d in ordered if not d.is_token)

@@ -54,6 +54,7 @@
   const cfgContinuous = $('cfgContinuous');
   const cfgOrundumGacha = $('cfgOrundumGacha');
   const cfgGuardEnabled = $('cfgGuardEnabled');
+  const cfgStrategicMode = $('cfgStrategicMode');
   const nextWakeText = $('nextWakeText');
   const cfgDailyEnabled = $('cfgDailyEnabled');
   const cfgDailyTimes = $('cfgDailyTimes');
@@ -737,7 +738,9 @@
           missionQueueList.appendChild(pill);
         }
         if (clearQueueBtn) {
+          const hasRunning = mItems.some((it) => it.status === 'running');
           clearQueueBtn.hidden = !mItems.some((it) => it.status === 'pending' || it.status === 'running');
+          clearQueueBtn.textContent = hasRunning ? '中断当前任务' : '清空队列';
         }
       } else {
         missionQueueRow.hidden = true;
@@ -755,6 +758,9 @@
       cfgOrundumGacha.checked = Boolean(st.config.allow_orundum_gacha);
       if (cfgGuardEnabled && typeof st.config.guard_enabled === 'boolean') {
         cfgGuardEnabled.checked = st.config.guard_enabled;
+      }
+      if (cfgStrategicMode && typeof st.config.strategic_mode === 'boolean') {
+        cfgStrategicMode.checked = st.config.strategic_mode;
       }
       if (cfgDailyEnabled && typeof st.config.daily_routine_enabled === 'boolean') {
         cfgDailyEnabled.checked = st.config.daily_routine_enabled;
@@ -1579,6 +1585,13 @@
   if (cfgGuardEnabled) {
     cfgGuardEnabled.addEventListener('change', async () => {
       const ok = await pushConfig({ guard_enabled: Boolean(cfgGuardEnabled.checked) }, '安全闸门');
+      if (!ok) refreshStatusOnce();
+    });
+  }
+
+  if (cfgStrategicMode) {
+    cfgStrategicMode.addEventListener('change', async () => {
+      const ok = await pushConfig({ strategic_mode: Boolean(cfgStrategicMode.checked) }, '战略大脑模式');
       if (!ok) refreshStatusOnce();
     });
   }

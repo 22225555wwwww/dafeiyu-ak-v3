@@ -1348,6 +1348,15 @@ class AccountLedgerService:
                         self._audit(conn, revision=rev, epoch=epoch, action="commit_box_scan", decision="rejected", reason=reason, source=source)
                         return {"ok": False, "error": f"干员 {op['name']} 潜能异常倒退"}
 
+            new_six_star_acquired = False
+            if prev_by_id:
+                for op in normalized:
+                    if int(op.get("rarity") or 0) >= 6:
+                        old = prev_by_id.get(op["id"])
+                        if old is None or int(op["potential"]) > int(old["potential"]):
+                            new_six_star_acquired = True
+                            break
+
             rev = self._bump_revision(conn)
             for op in normalized:
                 old = prev_by_id.get(op["id"])
@@ -1392,6 +1401,17 @@ class AccountLedgerService:
                 )
             self._set_meta(conn, "roster_status", "verified")
             self._set_meta(conn, "roster_updated_at", now_s)
+            if new_six_star_acquired and self._meta_int(conn, "gacha_pity_count", 0) > 0:
+                latest_pull = conn.execute(
+                    "SELECT id, banner_type, got_six_star FROM gacha_history ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if (
+                    latest_pull is not None
+                    and str(latest_pull["banner_type"] or "").lower() not in ("newbie", "limited")
+                    and int(latest_pull["got_six_star"] or 0) == 0
+                ):
+                    conn.execute("UPDATE gacha_history SET got_six_star=1 WHERE id=?", (int(latest_pull["id"]),))
+                    self._set_meta(conn, "gacha_pity_count", "0")
             if idempotency_key:
                 conn.execute(
                     "INSERT OR IGNORE INTO idempotency_keys(idempotency_key, account_epoch, committed_revision, created_at) "
@@ -1911,6 +1931,7 @@ class AccountLedgerService:
             conn.execute("DELETE FROM stage_facts")
             conn.execute("DELETE FROM depot_facts")
             conn.execute("DELETE FROM operation_periods")
+            conn.execute("DELETE FROM gacha_history")
             self._set_meta(conn, "account_epoch", new_epoch)
             self._set_meta(conn, "server", server)
             self._set_meta(conn, "account_fingerprint", clean_fp)
@@ -1918,6 +1939,8 @@ class AccountLedgerService:
             self._set_meta(conn, "depot_updated_at", "")
             self._set_meta(conn, "roster_status", "unknown")
             self._set_meta(conn, "roster_updated_at", "")
+            self._set_meta(conn, "gacha_pity_count", "0")
+            self._set_meta(conn, "newbie_banner_pulls", "0")
             self._audit(
                 conn,
                 revision=rev,
@@ -2267,6 +2290,7 @@ class AccountLedgerService:
                         return k
                 return None
 
+            modified_keys: set[str] = set()
             for cid, cname, val in (
                 ("2004", "高级作战记录", 2000),
                 ("2003", "中级作战记录", 1000),
@@ -2280,6 +2304,7 @@ class AccountLedgerService:
                     use_n = min(int(counts[key]["count"]), remaining // val)
                     if use_n > 0:
                         counts[key]["count"] = int(counts[key]["count"]) - use_n
+                        modified_keys.add(key)
                         remaining -= use_n * val
 
             if remaining > 0:
@@ -2292,17 +2317,21 @@ class AccountLedgerService:
                     key = _find_card_id(cid, cname)
                     if key and int(counts[key]["count"]) > 0:
                         counts[key]["count"] = int(counts[key]["count"]) - 1
+                        modified_keys.add(key)
                         break
 
             rev = self._bump_revision(conn)
             epoch = self._meta_int(conn, "account_epoch", 1)
-            for k, v in counts.items():
+            for k in modified_keys:
+                v = counts[k]
                 conn.execute(
                     "UPDATE depot_facts SET count=?, source='estimated_consume', verified_at=?, updated_revision=? WHERE item_id=?",
                     (int(v["count"]), now_s, rev, k),
                 )
-            self._set_meta(conn, "depot_status", "estimated")
-            self._set_meta(conn, "depot_updated_at", now_s)
+            cur_status = self._meta_str(conn, "depot_status", "unknown")
+            if cur_status != "stale":
+                self._set_meta(conn, "depot_status", "estimated")
+                self._set_meta(conn, "depot_updated_at", now_s)
             self._audit(
                 conn,
                 revision=rev,
@@ -2337,7 +2366,11 @@ class AccountLedgerService:
             rev = self._bump_revision(conn)
             epoch = self._meta_int(conn, "account_epoch", 1)
             cur_pity = self._meta_int(conn, "gacha_pity_count", 0)
-            new_pity = 0 if got_six_star else (cur_pity + cnt)
+            shares_standard_pity = btype not in ("newbie", "limited")
+            if shares_standard_pity:
+                new_pity = 0 if got_six_star else (cur_pity + cnt)
+            else:
+                new_pity = cur_pity
             newbie_pulls = self._meta_int(conn, "newbie_banner_pulls", 0)
             if btype == "newbie":
                 newbie_pulls += cnt
@@ -2375,11 +2408,11 @@ class AccountLedgerService:
 
     def get_gacha_summary(self) -> dict[str, Any]:
         """Return persisted gacha pity counter and recent pull history."""
-        with self._lock:
-            row_pity = self._conn.execute("SELECT value FROM meta WHERE key='gacha_pity_count'").fetchone()
-            row_newbie = self._conn.execute("SELECT value FROM meta WHERE key='newbie_banner_pulls'").fetchone()
-            row_tot = self._conn.execute("SELECT COALESCE(SUM(pulls), 0) AS total FROM gacha_history").fetchone()
-            recent_rows = self._conn.execute(
+        with self._tx(write=False) as conn:
+            row_pity = conn.execute("SELECT value FROM meta WHERE key='gacha_pity_count'").fetchone()
+            row_newbie = conn.execute("SELECT value FROM meta WHERE key='newbie_banner_pulls'").fetchone()
+            row_tot = conn.execute("SELECT COALESCE(SUM(pulls), 0) AS total FROM gacha_history").fetchone()
+            recent_rows = conn.execute(
                 "SELECT ts, banner_type, pulls, cost_type, got_six_star, operators_json FROM gacha_history ORDER BY id DESC LIMIT 5"
             ).fetchall()
         pity = int(row_pity["value"]) if row_pity is not None else 0

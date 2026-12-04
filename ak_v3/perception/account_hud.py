@@ -33,13 +33,18 @@ _HOME_DOCTOR_LV_INNER_ROI: tuple[int, int, int, int] = (72, 282, 152, 338)
 _STAGE_DETAIL_HEADER_X_MIN = 720
 _STAGE_DETAIL_HEADER_Y_MAX = 260
 _STAGE_CODE_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9])(PR-[A-D]-[12]|(?:TR|LS|CE|AP|CA|SK|OF)-\d+|(?:EX|MO|JT|R|M|H|S)?\d+-\d+)(?![A-Za-z0-9-])",
+    r"(?<![A-Za-z0-9\-])(PR-[A-D]-[12]|TR-(?:S-)?\d{1,2}|[A-Z]{1,4}\d{0,2}-[A-Z]{0,3}\d{1,2}|\d{1,2}-\d{1,2})(?![A-Za-z0-9\-])",
     re.IGNORECASE,
 )
 
 # Standard 1280x720 Arknights UI resource bar ROIs (x1, y1, x2, y2).
 _TOP_RESOURCE_ROIS: dict[str, dict[str, tuple[int, int, int, int]]] = {
     "DEPOT": {
+        "lmd": (720, 12, 875, 58),
+        "orundum": (880, 12, 1045, 58),
+        "originite": (1060, 12, 1215, 58),
+    },
+    "GACHA_SHOP": {
         "lmd": (720, 12, 875, 58),
         "orundum": (880, 12, 1045, 58),
         "originite": (1060, 12, 1215, 58),
@@ -66,12 +71,13 @@ _TOP_RESOURCE_ROIS: dict[str, dict[str, tuple[int, int, int, int]]] = {
 
 _SCENE_CONFIDENCE: dict[str, float] = {
     "DEPOT": 0.95,
+    "GACHA_SHOP": 0.95,
     "SHOP": 0.95,
     "TERMINAL_MAIN": 0.90,
     "HOME": 0.82,
 }
 
-_SANITY_RATIO_RE = re.compile(r"(?:^|\D)(\d{1,3})\s*[/／]\s*(\d{2,3})(?:\D|$)")
+_SANITY_RATIO_RE = re.compile(r"(?:^|\D)(\d{1,4})\s*[/／]\s*(\d{2,3})(?:\D|$)")
 _SANITY_CUR_RE = re.compile(r"^\s*(\d{1,4})\s*$")
 _SANITY_MAX_PILL_RE = re.compile(r"[/／]\s*(\d{2,3})(?:\D|$)")
 _DOCTOR_UID_RE = re.compile(r"ID[:：.\s]*(\d{6,12})", re.IGNORECASE)
@@ -433,10 +439,13 @@ class AccountHUDReader:
         ledger: Any,
         frame_seq: int = 0,
         min_interval_s: float = 3.0,
+        scene_confidence: float | None = None,
     ) -> dict[str, Any] | None:
-        """Zero-cost throttled telemetry harvest whenever perception sees HOME/TERMINAL/DEPOT/SHOP."""
+        """Zero-cost throttled telemetry harvest whenever perception sees HOME/TERMINAL/DEPOT/GACHA_SHOP."""
         norm_scene = str(scene or "").strip().upper()
         if ledger is None or norm_scene not in _TOP_RESOURCE_ROIS:
+            return None
+        if scene_confidence is not None and float(scene_confidence) < 0.65:
             return None
         now_m = time.monotonic()
         with self._passive_lock:
@@ -634,6 +643,9 @@ def harvest_stage_detail_auto_deploy(
         return None
     if str(getattr(obs, "scene", "") or "").strip().upper() != "STAGE_DETAIL":
         return None
+    scene_conf = getattr(obs, "scene_confidence", None)
+    if scene_conf is not None and float(scene_conf) < 0.65:
+        return None
     sig = getattr(obs, "signature", None)
     if getattr(sig, "is_dark_modal", False) or getattr(obs, "has_spotlight", False):
         return None
@@ -667,7 +679,7 @@ def harvest_stage_detail_auto_deploy(
         match = _STAGE_CODE_TOKEN_RE.search(txt)
         if match:
             row = lookup_fn(match.group(1).upper())
-            if isinstance(row, dict) and row.get("code") and not row.get("is_story_only"):
+            if isinstance(row, dict) and row.get("code") and not row.get("is_story_only") and not row.get("is_tutorial"):
                 stage_code = str(row["code"])
                 break
     if not stage_code:

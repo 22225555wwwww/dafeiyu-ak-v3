@@ -18,6 +18,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import json
 import re
 import threading
@@ -83,7 +84,13 @@ _HOME_OCR_MARKERS = ("干员", "编队", "基建", "采购中心", "任务")
 _VICTORY_RESULT_SCENES = frozenset({"BATTLE_RESULT", "VICTORY_3STAR", "VICTORY_SUB3"})
 _VICTORY_OCR_MARKERS = ("行动结束", "行动完成", "作战成功", "MISSION ACCOMPLISHED")
 _DEFEAT_OCR_MARKERS = ("行动失败", "任务失败", "作战失败", "演习失败", "理智返还", "DEFEAT")
-_STAGE_CODE_CANDIDATE_RE = re.compile(r"\b(?:TR-\d+|LS-\d+|CE-\d+|AP-\d+|CA-\d+|SK-\d+|OF-\d+|[SH]?\d+-\d+)\b", re.IGNORECASE)
+_STAGE_CODE_CANDIDATE_RE = re.compile(
+    r"(?<![A-Za-z0-9\-])(?:PR-[A-D]-[12]|TR-(?:S-)?\d{1,2}|(?:LS|CE|AP|CA|SK|OF)-\d{1,2}|(?:JT|EX|MO|R|M|H|S)\d{1,2}-\d{1,2}|\d{1,2}-\d{1,2})(?![A-Za-z0-9\-])",
+    re.IGNORECASE,
+)
+_RESCUE_TUTORIAL_CUE_RE = re.compile(r"TR-(?:S-)?\d{1,2}|教学|演习|教程|预设编队", re.IGNORECASE)
+_START_ACTION_TEXT_RE = re.compile(r"开始行动|作战开始")
+_START_ACTION_CLS = frozenset({"btn_start_action", "btn_start_battle", "btn_battle_start"})
 
 
 def _extract_rescue_victory_info(
@@ -171,6 +178,10 @@ def _is_rescue_safe_data(data: Any) -> str:
 _REFLECTION_NUDGE = (
     "【自省提示】连续无进展，请跳出当前路径：改用直接坐标/拖拽/返回，"
     "或先检查弹窗/聚光灯/剧情对话框，或先升级干员练度再尝试。"
+)
+_STRATEGIC_REFLECTION_NUDGE = (
+    "【自省提示】连续无进展，请跳出当前重试路径：改查 query_knowledge / sync_state 核对情报与家底，"
+    "或切换至 farm_stage / raise_operator / collect_rewards / visual_rescue，或调用 sleep_until_next 收尾休眠。"
 )
 _OBSERVE_SPAM_NUDGE = (
     "【防空转提示】你已连续多次只截屏观察而未执行动作！battle_observe 已含完整网格与手牌，"
@@ -338,15 +349,112 @@ def _serialize_tool_result(result: ToolResult) -> str:
     text = json.dumps(payload, ensure_ascii=False, default=str)
     if len(text) <= _MAX_TOOL_RESULT_CHARS:
         return text
-    compact = {
+    raw_data = result.data if isinstance(result.data, dict) else {}
+    preserved: dict[str, Any] = {}
+    for key in (
+        "live_ledger",
+        "mission_status",
+        "failure_category",
+        "stage",
+        "operator",
+        "summary",
+        "depot_summary",
+        "safe_3star_farm_stages",
+        "precheck_shortage",
+        "consecutive_failure_limit",
+    ):
+        if key in raw_data and raw_data[key] not in (None, ""):
+            preserved[key] = raw_data[key]
+    compact: dict[str, Any] = {
         "ok": result.ok,
         "code": result.code.value,
         "error": result.error[:300],
         "hint": result.hint[:300],
         "latency_ms": result.latency_ms,
-        "data_truncated": text[: _MAX_TOOL_RESULT_CHARS - 200] + "…",
     }
-    return json.dumps(compact, ensure_ascii=False)
+    if preserved:
+        compact["data"] = preserved
+    base_len = len(json.dumps(compact, ensure_ascii=False, default=str))
+    rem = max(200, _MAX_TOOL_RESULT_CHARS - base_len - 40)
+    compact["data_truncated"] = text[:rem] + "…"
+    return json.dumps(compact, ensure_ascii=False, default=str)
+
+
+def _is_rescue_manual_start_blocked(
+    raw_args: str,
+    last_ui_data: dict[str, Any] | None,
+    *,
+    rescue_reason: str,
+    objective: str,
+) -> bool:
+    """Return True if Rescue Mode tries to click「开始行动」on a normal STAGE_DETAIL / SQUAD_PREP."""
+    if not isinstance(last_ui_data, dict):
+        return False
+    scene = str(last_ui_data.get("scene") or "").strip()
+    if scene not in ("STAGE_DETAIL", "SQUAD_PREP"):
+        return False
+    if _RESCUE_TUTORIAL_CUE_RE.search(f"{rescue_reason} {objective}"):
+        return False
+    ocr_blob = " ".join(str(line or "") for line in (last_ui_data.get("ocr_lines") or []))
+    if re.search(r"(?<![A-Za-z0-9\-])TR-(?:S-)?\d{1,2}(?![A-Za-z0-9\-])", ocr_blob, re.IGNORECASE):
+        return False
+    try:
+        parsed = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+    except (json.JSONDecodeError, TypeError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    actions = parsed.get("actions")
+    if not isinstance(actions, list) or not actions:
+        return False
+    marks_by_id: dict[int, dict[str, Any]] = {}
+    start_marks: list[dict[str, Any]] = []
+    for mk in last_ui_data.get("marks") or []:
+        if not isinstance(mk, dict):
+            continue
+        try:
+            mid = int(mk.get("id"))
+        except (TypeError, ValueError):
+            mid = -1
+        if mid >= 0:
+            marks_by_id[mid] = mk
+        mk_text = str(mk.get("text") or "")
+        mk_cls = str(mk.get("cls") or "")
+        if _START_ACTION_TEXT_RE.search(mk_text) or mk_cls in _START_ACTION_CLS:
+            start_marks.append(mk)
+
+    has_start_ocr = bool(_START_ACTION_TEXT_RE.search(ocr_blob))
+    for act in actions:
+        if not isinstance(act, dict):
+            continue
+        atype = str(act.get("type") or "").strip().lower()
+        if atype == "click_mark":
+            try:
+                mid = int(act.get("mark_id"))
+            except (TypeError, ValueError):
+                continue
+            mk = marks_by_id.get(mid)
+            if mk is not None:
+                if _START_ACTION_TEXT_RE.search(str(mk.get("text") or "")) or str(mk.get("cls") or "") in _START_ACTION_CLS:
+                    return True
+        elif atype == "tap":
+            try:
+                tx = float(act.get("x"))
+                ty = float(act.get("y"))
+            except (TypeError, ValueError):
+                continue
+            for mk in start_marks:
+                bbox = mk.get("bbox")
+                if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+                    x1, y1, x2, y2 = (float(v) for v in bbox)
+                    if x1 - 12 <= tx <= x2 + 12 and y1 - 12 <= ty <= y2 + 12:
+                        return True
+                elif mk.get("cx") is not None and mk.get("cy") is not None:
+                    if abs(tx - float(mk["cx"])) <= 90 and abs(ty - float(mk["cy"])) <= 55:
+                        return True
+            if has_start_ocr and tx >= 960 and ty >= 520:
+                return True
+    return False
 
 
 def _is_pure_ui_wait(raw_args: str) -> bool:
@@ -975,16 +1083,22 @@ class DafeiyuReActAgent:
                 },
             )
 
-        return self.system1_reflex.run_burst(
-            self.ui_toolkit,
-            initial_result=initial_result,
-            objective=objective,
-            guard=self.guard,
-            stop_event=stop_event,
-            yield_requested=yield_requested,
-            on_step=_on_reflex_step,
-            on_vision_frame=on_vision_frame,
-        )
+        burst_kwargs: dict[str, Any] = {
+            "initial_result": initial_result,
+            "objective": objective,
+            "guard": self.guard,
+            "stop_event": stop_event,
+            "yield_requested": yield_requested,
+            "on_step": _on_reflex_step,
+            "on_vision_frame": on_vision_frame,
+        }
+        try:
+            run_sig = inspect.signature(self.system1_reflex.run_burst)
+            if "on_observe" in run_sig.parameters:
+                burst_kwargs["on_observe"] = on_step_result
+        except (TypeError, ValueError):
+            pass
+        return self.system1_reflex.run_burst(self.ui_toolkit, **burst_kwargs)
 
     def _handle_reflex_terminal(
         self,
@@ -1246,6 +1360,9 @@ class DafeiyuReActAgent:
         def _track_reflex_report(rep: Any) -> None:
             if mode != "rescue" or rep is None:
                 return
+            init_res = getattr(rep, "initial_result", None)
+            if init_res is not None:
+                _track_rescue_victory_data(getattr(init_res, "data", None))
             for st in getattr(rep, "steps", ()) or ():
                 st_res = getattr(st, "result", None)
                 if st_res is not None:
@@ -1282,11 +1399,26 @@ class DafeiyuReActAgent:
                 try:
                     nxt = (adj_fn(victory_stage_code) or {}).get("next")
                     if isinstance(nxt, dict) and nxt.get("code"):
-                        self.memory.update_snapshot(current_main_stage=str(nxt["code"]))
+                        nxt_code = str(nxt["code"])
+                        nxt_order = int(nxt.get("main_order") or 0)
+                        cur_stage = ""
+                        try:
+                            cur_stage = str(self.memory.get_snapshot().current_main_stage or "").strip()
+                        except Exception:
+                            cur_stage = ""
+                        cur_order = 0
+                        if cur_stage and hasattr(self.gamedata, "lookup_stage"):
+                            crow = self.gamedata.lookup_stage(cur_stage)
+                            if isinstance(crow, dict):
+                                cur_order = int(crow.get("main_order") or 0)
+                        if not cur_stage or cur_order <= 0 or nxt_order >= cur_order:
+                            self.memory.update_snapshot(current_main_stage=nxt_code)
                 except Exception:
                     pass
             star_txt = f"{victory_stars}★" if victory_stars is not None else "星数待核"
             return f"{base_summary}（已自动补记 {victory_stage_code} {star_txt} 通关）"
+
+        last_seen_ui_data: dict[str, Any] | None = None
 
         self._emit(
             emit_event,
@@ -1314,6 +1446,8 @@ class DafeiyuReActAgent:
                 on_step_result=lambda r: _track_rescue_victory_data(getattr(r, "data", None)),
             )
             _track_reflex_report(pre_report)
+            if getattr(pre_report, "last_result", None) is not None and isinstance(pre_report.last_result.data, dict):
+                last_seen_ui_data = pre_report.last_result.data
             steps_executed += len(pre_report.steps)
             terminal = self._handle_reflex_terminal(
                 pre_report,
@@ -1339,20 +1473,22 @@ class DafeiyuReActAgent:
                         "当前步骤已完成，让出执行权以处理排队的群友指令",
                         {"step": steps_executed},
                     )
+                    summary_y = _flush_rescue_victory_if_needed("当前步骤已完成，切去执行排队的群友指令。")
                     return CycleResult(
                         phase=AutonomyPhase.IDLE,
                         outcome="yielded",
-                        summary="当前步骤已完成，切去执行排队的群友指令。",
+                        summary=summary_y,
                         steps=steps_executed,
                         deep_think_used=deep_think_used,
                     )
 
             if stop_event is not None and stop_event.is_set():
                 self._emit(emit_event, "system", "收到停止信号，中断本轮循环", {"step": steps_executed})
+                summary_s = _flush_rescue_victory_if_needed("收到停手指令，我已经停下来啦。")
                 return CycleResult(
                     phase=AutonomyPhase.IDLE,
                     outcome="stopped",
-                    summary="收到停手指令，我已经停下来啦。",
+                    summary=summary_s,
                     steps=steps_executed,
                     deep_think_used=deep_think_used,
                 )
@@ -1434,12 +1570,19 @@ class DafeiyuReActAgent:
                 )
                 if consecutive_non_tool_turns < _MAX_CONSECUTIVE_NON_TOOL_NUDGES:
                     consecutive_non_tool_turns += 1
+                    end_tool_name = "sleep_until_next" if mode == "strategic" else "finish_cycle"
                     if truncated:
                         boost_max_tokens = True
                         nudge_text = (
                             "上一步输出被长度截断且未附带工具调用，请简短一句话说明意图并直接调用工具"
                             "（不要长篇分析，不要只回复纯文字）；只有在目标已完成或需要停手汇报时，"
-                            "才调用 finish_cycle 结束本轮。"
+                            f"才调用 {end_tool_name} 结束本轮。"
+                        )
+                    elif mode == "strategic":
+                        nudge_text = (
+                            "请直接调用战略工具继续执行（例如 push_stage / farm_stage / raise_operator / "
+                            "collect_rewards / sync_state / query_knowledge / visual_rescue），不要只回复纯文字；"
+                            "若本轮目标已完成、理智不足或需休眠等待，请调用 sleep_until_next 结束本轮。"
                         )
                     else:
                         nudge_text = (
@@ -1476,6 +1619,7 @@ class DafeiyuReActAgent:
                         if truncated
                         else (content or "这一轮先处理到这里，等会儿继续推进。")
                     )
+                    final_summary = _flush_rescue_victory_if_needed(final_summary)
                 ev_id = _new_event_id("diary")
                 self.memory.append_diary(
                     summary=final_summary,
@@ -1520,10 +1664,11 @@ class DafeiyuReActAgent:
             for tc in tool_calls:
                 if stop_event is not None and stop_event.is_set():
                     self._emit(emit_event, "system", "工具执行前收到停止信号，立即收尾", {"step": steps_executed})
+                    summary_st = _flush_rescue_victory_if_needed("收到停手指令，我已经停下来啦。")
                     return CycleResult(
                         phase=AutonomyPhase.IDLE,
                         outcome="stopped",
-                        summary="收到停手指令，我已经停下来啦。",
+                        summary=summary_st,
                         steps=steps_executed,
                         deep_think_used=deep_think_used,
                     )
@@ -1584,6 +1729,50 @@ class DafeiyuReActAgent:
                             }
                         )
                         continue
+
+                # Path C: Block Rescue Mode from manually clicking「开始行动」on normal STAGE_DETAIL / SQUAD_PREP
+                # so it NEVER escapes into manual battle instead of handing back to Strategic Mode + MAA.
+                if (
+                    mode == "rescue"
+                    and tool_name == "ui_act"
+                    and _is_rescue_manual_start_blocked(
+                        raw_args,
+                        last_seen_ui_data,
+                        rescue_reason=rescue_reason,
+                        objective=clean_objective,
+                    )
+                ):
+                    self._emit(
+                        emit_event,
+                        "system",
+                        "拦截 Rescue Mode 手动点击「开始行动」，要求交还战略层由 MAA 执行战斗",
+                        {"step": step_idx, "scene": str((last_seen_ui_data or {}).get("scene") or "")},
+                    )
+                    steps_executed += 1
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "content": json.dumps(
+                                {
+                                    "ok": False,
+                                    "code": ErrorCode.VERIFICATION_FAILED.value,
+                                    "error": "救援模式禁止在普通关卡详情/编队页手动点击「开始行动」进入手动战斗！请立刻调用 finish_cycle(outcome='rescue_resolved') 交还战略大脑由 MAA 自动战斗。",
+                                },
+                                ensure_ascii=False,
+                            ),
+                        }
+                    )
+                    pending_user_messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "【强制拦截】当前已在选关/编队界面且非教学关，严禁在救援模式手动点击「开始行动」进入手操！"
+                                "请立刻调用 finish_cycle(outcome=\"rescue_resolved\", summary=\"画面已恢复，交还战略层走 MAA 自动战斗\") 交回控制权。"
+                            ),
+                        }
+                    )
+                    continue
 
                 self._emit(
                     emit_event,
@@ -1926,8 +2115,12 @@ class DafeiyuReActAgent:
 
                 if tool_name in ("ui_act", "ui_observe") and result.ok:
                     last_ui_result = result
+                    if isinstance(result.data, dict):
+                        last_seen_ui_data = result.data
                 elif tool_name in _MUTATING_TOOL_NAMES or tool_name.startswith(("battle_", "maa_", "fast_")):
                     last_ui_result = None
+                    if isinstance(result.data, dict) and result.data.get("scene"):
+                        last_seen_ui_data = result.data
 
             if pending_user_messages:
                 messages.extend(pending_user_messages)
@@ -1953,6 +2146,8 @@ class DafeiyuReActAgent:
                     on_step_result=lambda r: _track_rescue_victory_data(getattr(r, "data", None)),
                 )
                 _track_reflex_report(post_report)
+                if getattr(post_report, "last_result", None) is not None and isinstance(post_report.last_result.data, dict):
+                    last_seen_ui_data = post_report.last_result.data
                 steps_executed += len(post_report.steps)
                 terminal = self._handle_reflex_terminal(
                     post_report,
@@ -1999,7 +2194,12 @@ class DafeiyuReActAgent:
                 deep_think = True
                 if nudge_injected_at != step_idx:
                     nudge_injected_at = step_idx
-                    messages.append({"role": "user", "content": _REFLECTION_NUDGE})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": _STRATEGIC_REFLECTION_NUDGE if mode == "strategic" else _REFLECTION_NUDGE,
+                        }
+                    )
                     self._emit(
                         emit_event,
                         "system",
@@ -2048,7 +2248,7 @@ class DafeiyuReActAgent:
             summary = "战斗还在进行中，我已经先暂停战场，马上无缝接着打完这一局。"
         else:
             max_outcome = "max_steps"
-            summary = "这一轮已经走满步数上限，我先歇几秒马上接着往下推进。"
+            summary = _flush_rescue_victory_if_needed("这一轮已经走满步数上限，我先歇几秒马上接着往下推进。")
         ev_id = _new_event_id("diary")
         self.memory.append_diary(
             summary=summary,

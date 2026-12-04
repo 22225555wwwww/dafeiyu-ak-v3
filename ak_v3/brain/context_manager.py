@@ -136,9 +136,9 @@ def _total_text_chars(messages: Sequence[dict[str, Any]]) -> int:
 
 
 def _compact_tool_payload(raw_content: Any, tool_name: str = "") -> str:
-    """Collapse bulky older tool result JSON into a single compact status line <= 200 chars."""
+    """Collapse bulky older tool result JSON into a compact, ALWAYS-VALID JSON summary."""
     text = str(raw_content or "").strip()
-    if len(text) <= 180:
+    if len(text) <= 220:
         return text
     summary: dict[str, Any] = {}
     if tool_name:
@@ -154,17 +154,56 @@ def _compact_tool_payload(raw_content: Any, tool_name: str = "") -> str:
         if parsed.get("code"):
             summary["code"] = parsed.get("code")
         data = parsed.get("data") if isinstance(parsed.get("data"), dict) else parsed
-        for key in ("scene", "sub_state", "changed", "verified", "stage_code", "current_main_stage", "battle_outcome"):
+        for key in (
+            "scene",
+            "sub_state",
+            "changed",
+            "verified",
+            "stage",
+            "stage_code",
+            "operator",
+            "current_main_stage",
+            "battle_outcome",
+            "mission_status",
+            "failure_category",
+            "precheck_shortage",
+            "consecutive_failure_limit",
+        ):
             if key in data and data[key] not in (None, ""):
                 summary[key] = data[key]
+        if isinstance(data.get("live_ledger"), dict):
+            ll = data["live_ledger"]
+            summary["live_ledger"] = {
+                k: ll[k]
+                for k in ("revision", "stage", "sanity", "lmd", "orundum", "depot_exp", "stale_fields")
+                if k in ll
+            }
+        if isinstance(data.get("safe_3star_farm_stages"), list):
+            summary["safe_3star_farm_stages"] = data["safe_3star_farm_stages"][:4]
         if parsed.get("error"):
-            summary["error"] = str(parsed["error"])[:60]
+            summary["error"] = str(parsed["error"])[:80]
     else:
         summary["raw"] = text[:120]
 
     compact = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
-    if len(compact) > 200:
-        compact = compact[:197] + '…"}'
+    max_compact = 360 if "live_ledger" in summary else 240
+    if len(compact) <= max_compact:
+        return compact
+
+    # Trim verbose fields progressively while guaranteeing valid JSON output.
+    for drop_key in ("raw", "safe_3star_farm_stages", "error", "live_ledger"):
+        if len(compact) <= max_compact:
+            break
+        if drop_key == "error" and "error" in summary:
+            summary["error"] = str(summary["error"])[:32] + "…"
+            compact = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+            if len(compact) <= max_compact:
+                break
+        summary.pop(drop_key, None)
+        compact = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+    if len(compact) > max_compact:
+        minimal = {k: summary[k] for k in ("tool", "ok", "code", "scene", "mission_status", "failure_category") if k in summary}
+        compact = json.dumps(minimal, ensure_ascii=False, separators=(",", ":"))
     return compact
 
 
@@ -236,6 +275,8 @@ class ContextManager:
 
         budget = max_chars if max_chars is not None else self.budgets.get(str(mode), 12000)
         copied: list[dict[str, Any]] = [deepcopy(m) for m in messages]
+        if _total_text_chars(copied) <= budget:
+            return copied
 
         # Build tool_call_id -> tool_name lookup for clean Stage-1 summaries.
         call_names: dict[str, str] = {}
@@ -328,9 +369,10 @@ class ContextManager:
             [
                 "【操作铁律】",
                 "1. 坐标与编号：有 `[id]` 优先 `ui_act(actions=[{\"type\":\"click_mark\",\"mark_id\":id}])`；无编号按钮/地图微调使用 **1280×720 原生坐标** `tap`/`drag`/`back`，严禁乘任何缩放比例；返回核心页面优先 `maa_navigate`（1~3秒直达）。",
-                "2. 战中处理：遇剧情对话直接点右上角「跳过▶」`tap(1184, 53)`；遇教学聚光灯按绿色高亮或箭头完成引导；一旦进入 `sub_state=\"free_combat\"`，暂停态可直接 `battle_deploy`（近卫/重装/先锋放地面 `melee`，狙击/术师/医疗放高台 `ranged`；红色 `[X]CD` 或 `on_cooldown=true`/`deployable=false` 的卡处于再部署冷却中禁止部署！）。布阵/等费用/等冷却/等教学发新卡期间请用 `battle_wait(stage_code, max_seconds=30, wake_on_deployable_change=true)`，系统会在有新干员可部署时自动暂停唤醒（不要反复 3~6s 短等查岗！若想跳过手头低费卡专心攒大费，传 `until_dp=..., wake_on_deployable_change=false`）；若场上有可激活装置（如震撼装置/侦测器/指挥终端），等敌人进范围且费用充足时调 `battle_skill(stage_code, tile=[col, row])` 启动；主力阵型摆完收尾时调 `battle_wait(stage_code, until_end=true, max_seconds=150, auto_skill=true)` 一路盯到结算。严禁在自由战斗态用 `ui_act(tap)` 点手牌或 `ui_act(wait)` 干等！",
-                "3. 结算处理：只要在救援过程中看到胜利结算（如 `行动结束` / 战果页），点掉结算画面回到选关/终端页即可，系统会自动由程序依据像素与战果校验并登记通关，严禁猜测或伪造星数。",
-                "4. 红线：绝不充值、买礼包、花至纯源石，遇登录/验证码/实名认证立刻停手汇报。`finish_cycle.summary` 用 1~3 句口语化中文（禁 Markdown/表格）。",
+                "2. **严禁替 MAA 手打普通关卡**：在 `STAGE_DETAIL` 或编队准备页（`SQUAD_PREP`）**严禁手动点击「开始行动」进入战斗**！只有【预设编队教学关（`TR-*`）】或【进入救援时已经处于战局内（`BATTLE_HUD`）】才允许在救援模式中打完；普通主线/资源本只要画面已清掉弹窗/恢复到 `HOME` / `TERMINAL_MAIN` / `STAGE_MAP` / `STAGE_DETAIL`，立刻调用 `finish_cycle(outcome=\"rescue_resolved\", summary=\"...\")` 交还战略大脑走 MAA 自动战斗！",
+                "3. 战中处理（仅限已在战局内或 `TR-*` 教学关）：遇剧情对话直接点右上角「跳过▶」`tap(1184, 53)`；遇教学聚光灯按绿色高亮或箭头完成引导；一旦进入 `sub_state=\"free_combat\"`，暂停态可直接 `battle_deploy`（近卫/重装/先锋放地面 `melee`，狙击/术师/医疗放高台 `ranged`；红色 `[X]CD` 或 `on_cooldown=true`/`deployable=false` 的卡处于再部署冷却中禁止部署！）。布阵/等费用/等冷却/等教学发新卡期间请用 `battle_wait(stage_code, max_seconds=30, wake_on_deployable_change=true)`，系统会在有新干员可部署时自动暂停唤醒（不要反复 3~6s 短等查岗！若想跳过手头低费卡专心攒大费，传 `until_dp=..., wake_on_deployable_change=false`）；若场上有可激活装置（如震撼装置/侦测器/指挥终端），等敌人进范围且费用充足时调 `battle_skill(stage_code, tile=[col, row])` 启动；主力阵型摆完收尾时调 `battle_wait(stage_code, until_end=true, max_seconds=150, auto_skill=true)` 一路盯到结算。严禁在自由战斗态用 `ui_act(tap)` 点手牌或 `ui_act(wait)` 干等！",
+                "4. 结算处理：只要在救援过程中看到胜利结算（如 `行动结束` / 战果页），点掉结算画面回到选关/终端页即可，系统会自动由程序依据像素与战果校验并登记通关，严禁猜测或伪造星数。",
+                "5. 红线：绝不充值、买礼包、花至纯源石，遇登录/验证码/实名认证立刻停手汇报。`finish_cycle.summary` 用 1~3 句口语化中文（禁 Markdown/表格）。",
             ]
         )
         return "\n".join(lines)

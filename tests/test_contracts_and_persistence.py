@@ -315,7 +315,13 @@ def test_safety_guard_benign_arknights_texts_and_halt_persistence(tmp_path: Path
     assert guard.check_screen_safety(["基建", "在后期可以制造源石碎片换取合成玉。"]).safe
     assert guard.check_action_safety("消耗源石锭").safe
 
-    # Disabling SafetyGuard clears any prior halt, bypasses all keyword blocks, and leaves ONLY strict CAPTCHA gate.
+    # Friends / Support Select / Credit Store benign screens must NOT false-halt when guard_enabled=True.
+    assert guard.check_screen_safety(["好友列表", "上次登录 3小时前", "2小时前登录", "今日登录"]).safe
+    assert guard.check_screen_safety(["采购中心", "信用交易所", "月卡", "礼包", "信用 300"]).safe
+    assert not guard.check_screen_safety(["采购中心", "信用交易所", "确认支付"]).safe
+
+    # Disabling SafetyGuard clears any prior halt and relaxes soft screen OCR halts (leaving CAPTCHA gate),
+    # while check_action_safety STILL enforces permanent hard redlines (originite, checkout/topup, unauthorized gacha).
     guard.halt("检测到充值")
     assert guard.is_halted() is True
     off_status = guard.set_enabled(False)
@@ -323,7 +329,11 @@ def test_safety_guard_benign_arknights_texts_and_halt_persistence(tmp_path: Path
     assert SafetyGuard(tmp_path / "guard.json").status().enabled is False
     for text in ("充值", "月卡", "购买源石", "寻访十次", "账号登录", "确认支付"):
         assert guard.check_screen_safety(["任意页面", text]).safe
-        assert guard.check_action_safety(text).safe
+    assert guard.check_action_safety("账号登录").safe
+    assert guard.check_action_safety("月卡").safe
+    assert guard.check_action_safety("寻访十次", allow_orundum_gacha=True).safe
+    for redline in ("充值", "首充", "确认支付", "微信支付", "购买源石", "至纯源石", "寻访十次"):
+        assert not guard.check_action_safety(redline).safe
     for cap in ("请输入图形验证码", "人机验证", "Cloudflare captcha"):
         res_cap = guard.check_screen_safety([cap])
         assert not res_cap.safe and res_cap.category == "auth"

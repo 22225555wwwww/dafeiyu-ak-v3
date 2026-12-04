@@ -1737,7 +1737,7 @@ def test_maa_toolkit_navigate_train_operator_and_copilot_auto_nav(tmp_path: Path
     assert nav_tr7.data["stage"] == "TR-7"
     assert nav_tr7.data["nav_status"] == "opened_stage_detail"
     ctrl.swipe.assert_called()
-    ctrl.tap.assert_any_call(640, 320)
+    ctrl.tap.assert_any_call(640, 320, acquire_lock=False)
 
     # 6. maa_copilot NEVER appends --auto-nav (prevents 200s Home-screen stall); instead runs
     # deterministic pre-navigation when not on stage detail, skips when 开始行动 is visible, and
@@ -2304,11 +2304,11 @@ def test_maa_navigate_timeout_fallback_and_abort_battle_before_plan(tmp_path: Pa
         name="tr7_abort_recover",
     )
     assert plan_res.ok is True
-    ctrl.tap.assert_any_call(82, 54)
-    ctrl.tap.assert_any_call(180, 70)
-    ctrl.tap.assert_any_call(960, 575)
+    ctrl.tap.assert_any_call(82, 54, acquire_lock=False)
+    ctrl.tap.assert_any_call(180, 70, acquire_lock=False)
+    ctrl.tap.assert_any_call(960, 575, acquire_lock=False)
     assert (640, 300) not in [c.args for c in ctrl.tap.call_args_list]
-    ctrl.tap.assert_any_call(640, 560)
+    ctrl.tap.assert_any_call(640, 560, acquire_lock=False)
 
     # 3. No-op when hud_parser=None or NON_BATTLE.
     no_hud_toolkit = MaaToolkit(

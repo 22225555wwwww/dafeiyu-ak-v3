@@ -248,8 +248,14 @@ def _detect_red_dot(frame_bgr: np.ndarray, box: Box) -> bool:
     return any(int(stats[i][4]) >= 6 and int(stats[i][2]) * int(stats[i][3]) <= 4 * int(stats[i][4]) for i in range(1, num_labels))
 
 
-def _detect_dimmed(frame_bgr: np.ndarray, box: Box, text: str, kind: str) -> bool:
+_TOP_NAV_NON_DIMMED_CLASSES = frozenset({"btn_back", "btn_home"})
+
+
+def _detect_dimmed(frame_bgr: np.ndarray, box: Box, text: str, kind: str, ui_class: str = "") -> bool:
     if kind == "spotlight":
+        return False
+    # Arknights dark top-bar Back / Home buttons are always charcoal-colored and never disabled.
+    if ui_class in _TOP_NAV_NON_DIMMED_CLASSES and box[3] <= 110 and box[0] <= 360:
         return False
     body = frame_bgr[box[1] : box[3], box[0] : box[2]]
     if body.size == 0:
@@ -559,7 +565,11 @@ class PerceptionEngine(PerceptionEngineProtocol):
 
         enriched = [
             mark.model_copy(
-                update={"id": idx, "has_red_dot": _detect_red_dot(frame_720, mark.box), "dimmed": _detect_dimmed(frame_720, mark.box, mark.text, mark.kind)}
+                update={
+                    "id": idx,
+                    "has_red_dot": _detect_red_dot(frame_720, mark.box),
+                    "dimmed": _detect_dimmed(frame_720, mark.box, mark.text, mark.kind, mark.ui_class),
+                }
             )
             for idx, mark in enumerate(raw_marks, start=1)
         ]

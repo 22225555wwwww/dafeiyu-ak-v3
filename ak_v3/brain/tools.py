@@ -123,6 +123,7 @@ class MaaToolkitProtocol(Protocol):
         drones: str = "_NotUse",
         expiring_medicine: int = 0,
         medicine: int = 0,
+        fight_times: int | None = None,
     ) -> ToolResult: ...
     def maa_scan_box(self) -> ToolResult: ...
     def maa_scan_depot(self) -> ToolResult: ...
@@ -135,6 +136,7 @@ class MaaToolkitProtocol(Protocol):
         loop_times: int = 1,
         force_replay: bool = False,
         auto_navigate: bool = True,
+        _require_stage_detail: bool = False,
     ) -> ToolResult: ...
     def maa_run_plan(
         self,
@@ -183,7 +185,9 @@ class MaaToolkitProtocol(Protocol):
         num_craft_batches: int = 16,
     ) -> ToolResult: ...
     def maa_activity(self) -> ToolResult: ...
-    def prts_search(self, stage: str, limit: int = 15, mode: str = "normal") -> ToolResult: ...
+    def prts_search(
+        self, stage: str, limit: int = 15, mode: str = "normal", prefer_support: bool = False
+    ) -> ToolResult: ...
 
 
 def _fn_tool(
@@ -738,11 +742,16 @@ class ToolRegistry:
                 ),
                 _fn_tool(
                     "sleep_until_next",
-                    "本轮运营行动全部完成或理智不足无事可做时调用，汇报本轮进展并休眠等待下次巡检。",
+                    "本轮运营行动全部完成、定向指令已达成、理智不足或需博士介入时调用，汇报本轮进展并决定休眠时长（minutes=0 表示不休眠立即续跑或交还）。",
                     {
                         "summary": {"type": "string", "description": "1~3 句口语化中文汇报本轮做了什么、发现了什么"},
-                        "minutes": {"type": "integer", "default": 10},
-                        "outcome": {"type": "string", "enum": ["progress", "idle", "blocked"], "default": "progress"},
+                        "minutes": {"type": "integer", "default": 10, "description": "休眠分钟数（0~180；0=不休眠立即继续）"},
+                        "outcome": {
+                            "type": "string",
+                            "enum": ["progress", "completed", "idle", "out_of_sanity", "blocked", "needs_user"],
+                            "default": "progress",
+                        },
+                        "needs_user": {"type": "boolean", "default": False},
                     },
                     required=["summary"],
                 ),
@@ -1180,7 +1189,10 @@ class ToolRegistry:
             raise ValueError(f"不支持的 query_knowledge kind：{kind!r}")
 
         if name in ("visual_rescue", "enter_rescue_mode"):
-            clean_reason = str(args.get("reason") or "").strip() or "运营大脑主动申请视觉查看界面"
+            clean_reason = (
+                str(args.get("reason") or args.get("goal") or "").strip()
+                or "运营大脑主动申请视觉查看界面"
+            )
             return ToolResult(
                 ok=True,
                 code=ErrorCode.OK,
@@ -1189,10 +1201,12 @@ class ToolRegistry:
 
         if name == "sleep_until_next":
             summary = str(args.get("summary") or "").strip() or "本轮运营动作已完成，休眠等待下一轮巡检。"
-            minutes = max(0, min(180, _as_int(args.get("minutes"), field_name="minutes", default=10) or 10))
+            raw_minutes = _as_int(args.get("minutes"), field_name="minutes", default=10)
+            minutes = max(0, min(180, 10 if raw_minutes is None else raw_minutes))
             outcome = str(args.get("outcome") or "progress").strip().lower()
-            if outcome not in ("progress", "idle", "blocked"):
+            if outcome not in ("progress", "completed", "idle", "out_of_sanity", "blocked", "needs_user"):
                 outcome = "progress"
+            needs_user = bool(args.get("needs_user", False)) or outcome == "needs_user"
             return ToolResult(
                 ok=True,
                 code=ErrorCode.OK,
@@ -1202,6 +1216,7 @@ class ToolRegistry:
                     "summary": summary,
                     "sleep_minutes": minutes,
                     "outcome": outcome,
+                    "needs_user": needs_user,
                 },
             )
 

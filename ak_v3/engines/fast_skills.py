@@ -34,11 +34,15 @@ _FALLBACK_CONFIRM_SQUAD_XY = (1170, 675)
 _FALLBACK_LEVELUP_ENTRY_XY = (1055, 140)
 _FALLBACK_LEVELUP_CONFIRM_XY = (1172, 604)
 _FALLBACK_EXP_SLOTS: tuple[tuple[int, int, int, int], ...] = (
-    (476, 538, 578, 646),
-    (336, 538, 438, 646),
-    (196, 538, 298, 646),
     (56, 538, 158, 646),
+    (196, 538, 298, 646),
+    (336, 538, 438, 646),
+    (476, 538, 578, 646),
 )
+
+
+def _is_slot_depleted(xy: tuple[int, int], depleted: set[tuple[int, int]], *, tol_px: int = 18) -> bool:
+    return any(abs(xy[0] - dx) <= tol_px and abs(xy[1] - dy) <= tol_px for dx, dy in depleted)
 
 
 def _elapsed_ms(t0: float) -> int:
@@ -560,6 +564,13 @@ class FastOperatorSkills:
     def _is_operator_list(self, obs: Any) -> bool:
         if obs is None or self._is_levelup_screen(obs) or self._is_detail_screen(obs):
             return False
+        # Squad multi-select grid also has operator cards (and is often classified as OPERATOR_LIST),
+        # but shows a bottom-right「确认」button or「已选择」/「清空」controls that regular OPERATOR_LIST lacks.
+        if self._find_mark(obs, {"btn_confirm"}) is not None:
+            return False
+        ocr_blob = " ".join(self._obs_texts(obs))
+        if "已选择" in ocr_blob or ("清空" in ocr_blob and "确认" in ocr_blob):
+            return False
         if str(getattr(obs, "scene", "") or "") == "OPERATOR_LIST":
             return True
         return self._find_mark(obs, {"operator_card"}) is not None
@@ -584,6 +595,13 @@ class FastOperatorSkills:
     def fast_squad_fill(self, operator_names: list[str], clear_first: bool = False) -> ToolResult:
         """Deterministically fill a squad in SQUAD_PREP via quick-squad multi-select."""
         t0 = time.perf_counter()
+        if self.guard is not None and self.guard.is_halted():
+            return _err(
+                ErrorCode.GUARD_HALTED,
+                self.guard.status().halt_reason or "安全闸门已停机",
+                t0,
+                data={"failure_category": "auth_or_guard_halted"},
+            )
         if not isinstance(operator_names, list) or not operator_names or len(operator_names) > 12:
             return _err(ErrorCode.BAD_ARGS, "fast_squad_fill 需要 1~12 名非空干员列表", t0)
 
@@ -607,6 +625,16 @@ class FastOperatorSkills:
                 frame, obs = self._observe_frame(mode="fast")
                 if frame is None or obs is None:
                     return _err(ErrorCode.DEVICE_DISCONNECTED, "采帧失败，无法执行快捷编队", t0)
+                block_reason = self._safety_block_reason(obs)
+                if block_reason:
+                    if self.guard is not None:
+                        self.guard.halt(block_reason)
+                    return _err(
+                        ErrorCode.GUARD_HALTED,
+                        block_reason,
+                        t0,
+                        data={"failure_category": "auth_or_guard_halted"},
+                    )
                 if not self._is_squad_prep(obs):
                     return _err(
                         ErrorCode.MODAL_OBSTRUCTED,
@@ -622,6 +650,16 @@ class FastOperatorSkills:
                 _, grid_obs = self._observe_frame(mode="fast")
                 if grid_obs is None or not self._has_multiselect_grid(grid_obs):
                     return _err(ErrorCode.MODAL_OBSTRUCTED, "未能进入快捷编队多选界面", t0)
+                block_reason = self._safety_block_reason(grid_obs)
+                if block_reason:
+                    if self.guard is not None:
+                        self.guard.halt(block_reason)
+                    return _err(
+                        ErrorCode.GUARD_HALTED,
+                        block_reason,
+                        t0,
+                        data={"failure_category": "auth_or_guard_halted"},
+                    )
 
                 if clear_first:
                     clear_mark = self._find_text_mark(grid_obs, _CLEAR_SQUAD_RE)
@@ -662,15 +700,60 @@ class FastOperatorSkills:
         res = self.maa_toolkit.maa_navigate(target="operators")
         return res
 
-    def _matches_open_operator(self, obs: Any, name: str) -> bool:
+    def _matches_open_operator(self, obs: Any, name: str, *, strict: bool = False) -> bool:
         text = " ".join(self._obs_texts(obs))
         if self._match_operator_name(text, [name]) == name:
             return True
+        if strict:
+            return False
         lookup = getattr(self.gamedata, "lookup_operator", None)
         return not callable(lookup) or not any(
             lookup(token) is not None
             for token in re.findall(r"[\u4e00-\u9fff]{1,6}|[A-Za-z][A-Za-z0-9\-]{2,12}", text)
         )
+
+    def _sync_levelup_to_memory(self, operator_name: str, before_lv: int, after_lv: int) -> bool:
+        """Persist verified level gain directly into ledger/memory so standalone tool calls stay synced."""
+        if self.memory is None or after_lv <= before_lv:
+            return False
+        synced = False
+        ledger = getattr(self.memory, "ledger", None)
+        if ledger is not None:
+            try:
+                res = ledger.commit_operator_delta(
+                    operator_name,
+                    new_level=after_lv,
+                    source="fast_levelup_operator",
+                )
+                ledger.invalidate_fields(("lmd",), reason="fast_levelup_operator")
+                synced = bool(res.get("ok"))
+            except Exception:
+                synced = False
+        try:
+            from ..brain.strategist import estimate_levelup_cost
+
+            rarity = 3
+            cur_elite = 0
+            get_box = getattr(self.memory, "get_box", None)
+            if callable(get_box):
+                for row in get_box() or ():
+                    if isinstance(row, dict) and str(row.get("name") or "").strip() == operator_name:
+                        rarity = int(row.get("rarity") or rarity)
+                        cur_elite = int(row.get("elite") or 0)
+                        break
+            elif self.gamedata is not None and hasattr(self.gamedata, "lookup_operator"):
+                gd_op = self.gamedata.lookup_operator(operator_name)
+                if isinstance(gd_op, dict) and gd_op.get("rarity"):
+                    rarity = int(gd_op["rarity"])
+            consume_fn = getattr(self.memory, "consume_depot_exp", None)
+            if callable(consume_fn):
+                used_exp, _ = estimate_levelup_cost(rarity, cur_elite, before_lv, after_lv)
+                if used_exp > 0:
+                    consume_fn(used_exp, reason="fast_levelup_operator")
+                    synced = True
+        except Exception:
+            pass
+        return synced
 
     def fast_levelup_operator(
         self,
@@ -680,6 +763,13 @@ class FastOperatorSkills:
     ) -> ToolResult:
         """Deterministically feed combat records to level an operator without spending originite."""
         t0 = time.perf_counter()
+        if self.guard is not None and self.guard.is_halted():
+            return _err(
+                ErrorCode.GUARD_HALTED,
+                self.guard.status().halt_reason or "安全闸门已停机",
+                t0,
+                data={"failure_category": "auth_or_guard_halted"},
+            )
         if not isinstance(operator_name, str) or not operator_name.strip():
             return _err(ErrorCode.BAD_ARGS, "operator_name 必须是非空字符串", t0)
         try:
@@ -696,8 +786,20 @@ class FastOperatorSkills:
         if frame0 is None:
             return _err(ErrorCode.DEVICE_DISCONNECTED, "采帧失败，无法进入干员升级流程", t0)
         obs0 = self.perception.observe(frame0, mode="fast", draw_grid=False)
+        pre_block = self._safety_block_reason(obs0)
+        if pre_block:
+            if self.guard is not None:
+                self.guard.halt(pre_block)
+            return _err(
+                ErrorCode.GUARD_HALTED,
+                pre_block,
+                t0,
+                data={"operator": canon, "failure_category": "auth_or_guard_halted"},
+            )
         on_detail_or_levelup = self._is_detail_screen(obs0) or self._is_levelup_screen(obs0)
-        same_operator_open = on_detail_or_levelup and self._matches_open_operator(obs0, canon)
+        # Fail-closed when we can navigate back to OPERATOR_LIST so an unidentified open operator never gets fed by mistake.
+        strict_pre_match = self.maa_toolkit is not None
+        same_operator_open = on_detail_or_levelup and self._matches_open_operator(obs0, canon, strict=strict_pre_match)
         if not (self._is_operator_list(obs0) or same_operator_open):
             nav_res = self._navigate_to_operators_unlocked()
             if nav_res is None:
@@ -777,7 +879,11 @@ class FastOperatorSkills:
 
                 if (
                     (self._is_detail_screen(obs) or self._is_levelup_screen(obs))
-                    and not self._matches_open_operator(obs, canon)
+                    and not self._matches_open_operator(
+                        obs,
+                        canon,
+                        strict=(not entered_from_list and self.maa_toolkit is not None),
+                    )
                 ):
                     return _err(
                         ErrorCode.VERIFICATION_FAILED,
@@ -868,8 +974,8 @@ class FastOperatorSkills:
 
                 block_reason = self._safety_block_reason(obs)
                 if block_reason:
-                    if entered_from_list:
-                        _return_to_list(obs)
+                    if self.guard is not None:
+                        self.guard.halt(block_reason)
                     return _err(
                         ErrorCode.GUARD_HALTED,
                         block_reason,
@@ -953,7 +1059,11 @@ class FastOperatorSkills:
                     text_blob = " ".join(cur_lines)
                     if _LMD_SHORTAGE_RE.search(text_blob) or _EXP_SHORTAGE_RE.search(text_blob):
                         break
-                    slots = [xy for xy in self._resolve_exp_slots(cur_frame, cur_obs) if xy not in depleted_slots]
+                    slots = [
+                        xy
+                        for xy in self._resolve_exp_slots(cur_frame, cur_obs)
+                        if not _is_slot_depleted(xy, depleted_slots)
+                    ]
                     if not slots:
                         break
 
@@ -968,8 +1078,8 @@ class FastOperatorSkills:
                     cur_frame, cur_obs = next_frame, next_obs
                     block_reason = self._safety_block_reason(cur_obs)
                     if block_reason:
-                        if entered_from_list:
-                            _return_to_list(cur_obs)
+                        if self.guard is not None:
+                            self.guard.halt(block_reason)
                         return _err(
                             ErrorCode.GUARD_HALTED,
                             block_reason,
@@ -996,7 +1106,9 @@ class FastOperatorSkills:
                             depleted_slots.add(slot_xy)
                             no_progress_streak = 0
                             remaining_slots = [
-                                xy for xy in self._resolve_exp_slots(cur_frame, cur_obs) if xy not in depleted_slots
+                                xy
+                                for xy in self._resolve_exp_slots(cur_frame, cur_obs)
+                                if not _is_slot_depleted(xy, depleted_slots)
                             ]
                             if not remaining_slots:
                                 break
@@ -1044,17 +1156,44 @@ class FastOperatorSkills:
                             )
                             post_lv_on_levelup, _ = _parse_level_cap(post_texts)
                             block_reason = self._safety_block_reason(post_obs)
-                            if not block_reason and str(getattr(post_obs, "scene", "") or "") in {"MODAL_CONFIRM", "REWARD_POPUP"}:
-                                if self.system1_reflex is not None and hasattr(self.system1_reflex, "plan_action"):
-                                    decision = self.system1_reflex.plan_action(post_obs)
-                                    if decision is not None:
-                                        self._tap_locked(int(decision.x), int(decision.y))
-                                        self._sleep(0.4)
-                                        post_frame, post_obs = self._observe_frame(mode="fast")
-                                else:
+                            if block_reason:
+                                if self.guard is not None:
+                                    self.guard.halt(block_reason)
+                                return _err(
+                                    ErrorCode.GUARD_HALTED,
+                                    block_reason,
+                                    t0,
+                                    data={"operator": canon, "failure_category": "auth_or_guard_halted"},
+                                )
+                            if str(getattr(post_obs, "scene", "") or "") in {"POPUP_MODAL", "MODAL_CONFIRM", "REWARD_POPUP"}:
+                                tapped_popup = False
+                                if self.system1_reflex is not None and hasattr(self.system1_reflex, "decide"):
+                                    obs_payload = {
+                                        "scene": str(getattr(post_obs, "scene", "") or ""),
+                                        "scene_confidence": float(getattr(post_obs, "scene_confidence", 0.0) or 0.0),
+                                        "ocr_lines": list(getattr(post_obs, "ocr_lines", ()) or ()),
+                                        "marks": [
+                                            {
+                                                "id": int(getattr(m, "id", 0) or 0),
+                                                "ui_class": str(getattr(m, "ui_class", "") or ""),
+                                                "text": str(getattr(m, "text", "") or ""),
+                                                "cx": int(getattr(m, "cx", 0) or 0),
+                                                "cy": int(getattr(m, "cy", 0) or 0),
+                                                "dimmed": bool(getattr(m, "dimmed", False)),
+                                                "confidence": float(getattr(m, "confidence", 0.0) or 0.0),
+                                            }
+                                            for m in (getattr(post_obs, "marks", ()) or ())
+                                        ],
+                                    }
+                                    decision = self.system1_reflex.decide(obs_payload)
+                                    act = getattr(decision, "action", None) if decision is not None else None
+                                    if isinstance(act, dict) and act.get("x") is not None and act.get("y") is not None:
+                                        self._tap_locked(int(act["x"]), int(act["y"]))
+                                        tapped_popup = True
+                                if not tapped_popup:
                                     self._tap_locked(640, 360)
-                                    self._sleep(0.4)
-                                    post_frame, post_obs = self._observe_frame(mode="fast")
+                                self._sleep(0.4)
+                                post_frame, post_obs = self._observe_frame(mode="fast")
 
                     # Return to OPERATOR_DETAIL if still in revamped levelup UI so committed LV is read cleanly.
                     if post_obs is not None and self._is_levelup_screen(post_obs):
@@ -1100,11 +1239,12 @@ class FastOperatorSkills:
                                 "after_lv": fail_lv,
                                 "cap": cap,
                                 "spent_confirm": True,
-                                "failure_category": "verification_failed",
+                                "failure_category": "unknown_ui_stuck",
                                 "reason": "confirm_did_not_commit",
                             },
                         )
 
+                    ledger_synced = self._sync_levelup_to_memory(canon, before_lv, after_lv)
                     return _ok(
                         {
                             "operator": canon,
@@ -1113,6 +1253,7 @@ class FastOperatorSkills:
                             "cap": cap,
                             "spent_confirm": True,
                             "need_scan_box": after_lv > before_lv,
+                            "ledger_synced": ledger_synced,
                             "reason": "levelup_completed",
                         },
                         t0,

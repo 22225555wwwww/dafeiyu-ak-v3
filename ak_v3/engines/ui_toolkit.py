@@ -15,6 +15,7 @@ import base64
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 import math
+import threading
 import time
 from typing import Any, Literal
 
@@ -177,6 +178,8 @@ class UIToolkit:
         self.memory = memory
         self.gamedata = gamedata
         self._hud_reader: Any = None
+        self._state_lock = threading.RLock()
+        self._passive_busy = False
 
         self._last_obs: PerceptionObservation | None = None
         self._last_frame: np.ndarray | None = None
@@ -184,7 +187,7 @@ class UIToolkit:
         self._no_effect_counts: dict[str, int] = {}
 
     def _passive_sync_observation(self, frame: np.ndarray | None, obs: PerceptionObservation | None) -> None:
-        """Passively harvest HUD telemetry on HOME/TERMINAL/DEPOT/SHOP and auto-deploy on STAGE_DETAIL."""
+        """Passively harvest HUD telemetry on HOME/TERMINAL/DEPOT/GACHA_SHOP and auto-deploy on STAGE_DETAIL."""
         if frame is None or obs is None or self.memory is None:
             return
         ledger = getattr(self.memory, "ledger", None)
@@ -193,18 +196,30 @@ class UIToolkit:
         scene = str(getattr(obs, "scene", "") or "").strip().upper()
         if not scene:
             return
+        scene_conf = getattr(obs, "scene_confidence", None)
+        if scene_conf is not None and float(scene_conf) < 0.65:
+            return
         if getattr(obs.signature, "is_dark_modal", False) or getattr(obs, "has_spotlight", False):
             return
         try:
-            if scene in ("HOME", "TERMINAL_MAIN", "DEPOT", "SHOP"):
-                if self._hud_reader is None:
-                    ocr = getattr(self.perception, "ocr", None)
-                    if ocr is None:
-                        return
-                    from ak_v3.perception.account_hud import AccountHUDReader
+            if scene in ("HOME", "TERMINAL_MAIN", "DEPOT", "GACHA_SHOP", "SHOP"):
+                with self._state_lock:
+                    reader = self._hud_reader
+                    if reader is None:
+                        ocr = getattr(self.perception, "ocr", None)
+                        if ocr is None:
+                            return
+                        from ak_v3.perception.account_hud import AccountHUDReader
 
-                    self._hud_reader = AccountHUDReader(ocr)
-                self._hud_reader.passive_harvest(frame, scene=scene, ledger=ledger, min_interval_s=3.0)
+                        reader = AccountHUDReader(ocr)
+                        self._hud_reader = reader
+                reader.passive_harvest(
+                    frame,
+                    scene=scene,
+                    ledger=ledger,
+                    min_interval_s=3.0,
+                    scene_confidence=float(scene_conf) if scene_conf is not None else None,
+                )
             elif scene == "STAGE_DETAIL" and self.gamedata is not None:
                 from ak_v3.perception.account_hud import harvest_stage_detail_auto_deploy
 
@@ -214,14 +229,33 @@ class UIToolkit:
 
     def reset_cycle_state(self) -> None:
         """Clear soft anti-loop tracking at the start of a new agent cycle."""
-        self._exhausted_keys.clear()
-        self._no_effect_counts.clear()
+        with self._state_lock:
+            self._exhausted_keys.clear()
+            self._no_effect_counts.clear()
 
     def publish_external_observation(self, obs: PerceptionObservation, frame: np.ndarray) -> None:
-        """Sync marks from a battle overlay observation so immediate ``click_mark`` calls succeed."""
-        self._last_obs = obs
-        self._last_frame = frame
-        self._passive_sync_observation(frame, obs)
+        """Sync marks from a battle/nav observation without holding DeviceLock during synchronous PPOCR."""
+        with self._state_lock:
+            self._last_obs = obs
+            self._last_frame = frame
+            lock_held = bool(self.device_lock is not None and self.device_lock.held_by_current_thread())
+            if lock_held:
+                if self._passive_busy:
+                    return
+                self._passive_busy = True
+        if lock_held:
+            frame_copy = frame.copy() if frame is not None else None
+
+            def _bg() -> None:
+                try:
+                    self._passive_sync_observation(frame_copy, obs)
+                finally:
+                    with self._state_lock:
+                        self._passive_busy = False
+
+            threading.Thread(target=_bg, name="ui-passive-hud", daemon=True).start()
+        else:
+            self._passive_sync_observation(frame, obs)
 
     def _lock_ctx(self, owner: str) -> AbstractContextManager[Any]:
         return nullcontext() if self.device_lock is None else self.device_lock.acquire(timeout_s=2.0, owner=owner)
@@ -284,8 +318,9 @@ class UIToolkit:
             except Exception:
                 pass
 
-        self._last_obs = obs
-        self._last_frame = frame
+        with self._state_lock:
+            self._last_obs = obs
+            self._last_frame = frame
         self._passive_sync_observation(frame, obs)
         return ToolResult(
             ok=True, code=ErrorCode.OK, data=_obs_to_data(obs),
@@ -296,7 +331,9 @@ class UIToolkit:
         if not isinstance(actions, list) or not (1 <= len(actions) <= 4):
             return None, _err(ErrorCode.BAD_ARGS, "actions 必须是包含 1 至 4 个动作字典的列表", t0)
 
-        marks_by_id = {m.id: m for m in self._last_obs.marks} if self._last_obs is not None else {}
+        with self._state_lock:
+            last_obs_snap = self._last_obs
+        marks_by_id = {m.id: m for m in last_obs_snap.marks} if last_obs_snap is not None else {}
         normalized: list[dict[str, Any]] = []
 
         for idx, raw in enumerate(actions):
@@ -584,8 +621,9 @@ class UIToolkit:
             ]
             after_obs = after_obs.model_copy(update={"marks": updated_marks})
 
-        self._last_obs = after_obs
-        self._last_frame = after_frame
+        with self._state_lock:
+            self._last_obs = after_obs
+            self._last_frame = after_frame
         self._passive_sync_observation(after_frame, after_obs)
 
         data = _obs_to_data(after_obs)

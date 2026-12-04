@@ -146,7 +146,7 @@ def test_a3_squad_prep_auto_stepback_before_maa_copilot(tmp_path: Path) -> None:
 
     res = tk.maa_copilot(str(job_path), formation=True, auto_navigate=True)
     assert res.ok is True
-    ctrl.tap.assert_called_with(82, 37)
+    ctrl.tap.assert_called_with(82, 37, acquire_lock=False)
     runner.run_cli.assert_called_once()
 
 
@@ -225,7 +225,7 @@ def test_maa_auto_battle_switches_variants_by_kill_ratio_attribution(tmp_path: P
     assert len(seen_targets_1) == 2
     assert "variant_a_pocket" in seen_targets_1[0]
     assert "variant_b_early_rush" in seen_targets_1[1]
-    ctrl1.tap.assert_called_once_with(640, 620)
+    ctrl1.tap.assert_called_once_with(640, 620, acquire_lock=False)
 
     # 2) Mid collapse (0.25 <= kill_ratio <= 0.85) -> switches to variant_c_heavy_defense
     tk2, _, _, _, _ = _make_toolkit(tmp_path / "case2")
@@ -542,7 +542,7 @@ def test_abort_battle_clears_hanging_deploy_diamond_and_defeat_refund(tmp_path: 
     tk1, ctrl1, _, _, _ = _make_toolkit(tmp_path / "abort_defeat", hud_parser=hud_defeat)
     ctrl1.screencap_bgr.side_effect = [normal_frame, normal_frame, normal_frame]
     assert tk1._abort_battle_if_in_combat_locked() is True
-    ctrl1.tap.assert_any_call(640, 560)
+    ctrl1.tap.assert_any_call(640, 560, acquire_lock=False)
 
     # 2) MODAL_OBSTRUCTED hanging diamond cancels badge (410, 83) then taps gear (82, 54)
     hud_diamond = MagicMock()

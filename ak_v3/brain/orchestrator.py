@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 import inspect
 import re
 import threading
+import time
 from typing import Any, Callable
 import uuid
 
@@ -126,21 +127,6 @@ def classify_failure(
         )
 
     outcome = str(data.get("battle_outcome") or "").lower()
-    if result.code == ErrorCode.TIMEOUT:
-        return (
-            FailureCategory.NAV_FAILED.value if kind in {"push_stage", "farm_stage"} else FailureCategory.UNKNOWN_UI_STUCK.value,
-            "执行超时，请核查当前界面、结算过渡与导航状态或切入 visual_rescue",
-        )
-    if (
-        result.code in (ErrorCode.MODAL_OBSTRUCTED, ErrorCode.DEVICE_BUSY, ErrorCode.DEVICE_DISCONNECTED)
-        or outcome in {"modal_obstructed", "deploy_stalled", "settlement_stuck", "loading_transition", "post_capture_failed", "unverified"}
-        or (not outcome and ("遮挡" in error_text or "未知界面" in error_text))
-    ):
-        return (
-            FailureCategory.UNKNOWN_UI_STUCK.value,
-            "本地执行遇到界面阻塞，建议调用 visual_rescue 视觉接管脱困",
-        )
-
     explicit = str(data.get("failure_category") or "").strip()
     if explicit in _VALID_CATEGORIES:
         hint_map = {
@@ -159,6 +145,32 @@ def classify_failure(
             FailureCategory.UNKNOWN_UI_STUCK.value: "遇到未知界面/遮罩阻塞，建议调用 visual_rescue 视觉接管",
         }
         return explicit, hint_map.get(explicit, result.hint or "请结合知识库与战报调整策略")
+
+    if result.code == ErrorCode.TIMEOUT:
+        is_combat_timeout = bool(
+            outcome
+            or data.get("stall_timeout")
+            or data.get("in_battle")
+            or re.search(r"StallTimeout|战中|战斗|copilot|自动作战", combined_text, re.IGNORECASE)
+        )
+        if is_combat_timeout:
+            return (
+                FailureCategory.UNKNOWN_UI_STUCK.value,
+                "战中或结算等待超时，请调用 visual_rescue 核查当前战斗/结算画面（不要误判主线倒退）",
+            )
+        return (
+            FailureCategory.NAV_FAILED.value if kind in {"push_stage", "farm_stage"} else FailureCategory.UNKNOWN_UI_STUCK.value,
+            "执行超时，请核查当前界面、结算过渡与导航状态或切入 visual_rescue",
+        )
+    if (
+        result.code in (ErrorCode.MODAL_OBSTRUCTED, ErrorCode.DEVICE_BUSY, ErrorCode.DEVICE_DISCONNECTED)
+        or outcome in {"modal_obstructed", "deploy_stalled", "settlement_stuck", "loading_transition", "post_capture_failed", "unverified"}
+        or (not outcome and ("遮挡" in error_text or "未知界面" in error_text))
+    ):
+        return (
+            FailureCategory.UNKNOWN_UI_STUCK.value,
+            "本地执行遇到界面阻塞，建议调用 visual_rescue 视觉接管脱困",
+        )
 
     if _ELITE_CAP_RE.search(error_text or combined_text):
         return (
@@ -196,9 +208,9 @@ def classify_failure(
     attribution = str(data.get("attribution") or "").strip().lower()
     if attribution == "early_leak":
         return FailureCategory.COMBAT_EARLY_LEAK.value, "开局漏怪，检查低费先锋/阻挡与对空配置"
-    if attribution == "late_defeat":
+    if attribution in ("late_defeat", "late_pressure_or_unknown"):
         return FailureCategory.COMBAT_LATE_DEFEAT.value, "尾波高压惜败，建议略微提升核心输出或借好友助战"
-    if attribution == "mid_defeat" or outcome == "defeat" or bool(data.get("stage_breaker_tripped")):
+    if attribution in ("mid_defeat", "mid_collapse") or outcome == "defeat" or bool(data.get("stage_breaker_tripped")):
         return FailureCategory.COMBAT_MID_DEFEAT.value, "作战战败或已触发防死磕熔断，停止硬凹并优先提升核心练度/借好友助战"
 
     if _RESOURCE_SHORTAGE_RE.search(error_text):
@@ -249,7 +261,11 @@ class FixedActionExecutor:
         self._save_state = state_saver
         self._lock = lock
         self._consecutive_fails: dict[str, int] = {}
+        self._consecutive_fail_ts: dict[str, float] = {}
+        self._breaker_ttl_s: float = 900.0
         self._recent_actions: list[dict[str, Any]] = []
+        self._hud_reader: Any = None
+        self._hud_reader_ocr: Any = None
 
     # ------------------------------------------------------------------
     # Lightweight WebUI / RuntimeState compatibility surface
@@ -264,9 +280,27 @@ class FixedActionExecutor:
         with self._lock:
             return list(self._recent_actions[-max(1, limit) :])
 
-    def reset_failure_breakers(self) -> None:
+    def _prune_expired_breakers_locked(self) -> None:
+        now_m = time.monotonic()
+        expired = [
+            k
+            for k, ts in self._consecutive_fail_ts.items()
+            if (now_m - ts) >= self._breaker_ttl_s
+        ]
+        for k in expired:
+            self._consecutive_fail_ts.pop(k, None)
+            self._consecutive_fails.pop(k, None)
+
+    def reset_failure_breakers(self, *, prefixes: tuple[str, ...] | None = None) -> None:
         with self._lock:
-            self._consecutive_fails.clear()
+            if not prefixes:
+                self._consecutive_fails.clear()
+                self._consecutive_fail_ts.clear()
+                return
+            for k in list(self._consecutive_fails):
+                if k.startswith(prefixes):
+                    self._consecutive_fails.pop(k, None)
+                    self._consecutive_fail_ts.pop(k, None)
 
     def _active_resource_shortage_locked(self) -> OperatorResourceShortage | None:
         shortage = self._get_state().operator_resource_shortage
@@ -303,6 +337,7 @@ class FixedActionExecutor:
 
     def queue_status(self) -> dict[str, Any]:
         with self._lock:
+            self._prune_expired_breakers_locked()
             queue = list(getattr(self._get_state(), "mission_queue", []) or [])
             shortage = self._active_resource_shortage_locked()
             breakers = {k: v for k, v in self._consecutive_fails.items() if v >= 2}
@@ -343,7 +378,7 @@ class FixedActionExecutor:
             )
         cleared_fn = getattr(self.memory, "get_cleared_stages", None)
         cleared = {str(c).strip().upper() for c in (cleared_fn() if callable(cleared_fn) else ()) if str(c).strip()}
-        c3_fn = getattr(self.memory, "get_verified_3star_stages", None)
+        c3_fn = getattr(self.memory, "get_3star_cleared_stages", None)
         c3 = {str(c).strip().upper() for c in (c3_fn() if callable(c3_fn) else cleared) if str(c).strip()}
         return cleared, c3
 
@@ -428,12 +463,25 @@ class FixedActionExecutor:
         except Exception:
             pass
 
+    def _get_hud_reader(self, ocr: Any) -> Any:
+        with self._lock:
+            if self._hud_reader is None or self._hud_reader_ocr is not ocr:
+                from ..perception.account_hud import AccountHUDReader
+
+                self._hud_reader = AccountHUDReader(ocr)
+                self._hud_reader_ocr = ocr
+            return self._hud_reader
+
     def _try_passive_post_action_hud(self) -> dict[str, Any] | None:
         """Opportunistically harvest live HUD telemetry if the current screen is already a resource page."""
         ledger = getattr(self.memory, "ledger", None)
         ctrl = getattr(self.ui_toolkit, "ctrl", None) or getattr(self.maa_toolkit, "ctrl", None)
         perception = getattr(self.ui_toolkit, "perception", None) or getattr(self.maa_toolkit, "_perception", None)
-        ocr = getattr(perception, "ocr", None) or getattr(self.maa_toolkit, "ocr", None)
+        ocr = (
+            getattr(perception, "ocr", None)
+            or getattr(self.maa_toolkit, "_ocr", None)
+            or getattr(self.maa_toolkit, "ocr", None)
+        )
         if ledger is None or ctrl is None or perception is None:
             return None
         cap_fn = getattr(ctrl, "screencap_bgr", None)
@@ -441,15 +489,25 @@ class FixedActionExecutor:
         if not callable(cap_fn) or not callable(obs_fn):
             return None
         try:
-            frame = cap_fn(max_age=0.5, allow_stale=True)
+            frame = cap_fn(max_age=0.0, allow_stale=False)
             if frame is None:
                 return None
             obs = obs_fn(frame, mode="fast", draw_grid=False)
             scene = str(getattr(obs, "scene", "") or "").strip().upper()
-            if scene in ("HOME", "TERMINAL_MAIN", "DEPOT", "SHOP") and ocr is not None:
-                from ..perception.account_hud import AccountHUDReader
-
-                return AccountHUDReader(ocr).passive_harvest(frame, scene=scene, ledger=ledger, min_interval_s=0.0)
+            scene_conf = getattr(obs, "scene_confidence", None)
+            if scene_conf is not None and float(scene_conf) < 0.65:
+                return None
+            if getattr(getattr(obs, "signature", None), "is_dark_modal", False) or getattr(obs, "has_spotlight", False):
+                return None
+            if scene in ("HOME", "TERMINAL_MAIN", "DEPOT", "GACHA_SHOP", "SHOP") and ocr is not None:
+                reader = self._get_hud_reader(ocr)
+                return reader.passive_harvest(
+                    frame,
+                    scene=scene,
+                    ledger=ledger,
+                    min_interval_s=0.0,
+                    scene_confidence=float(scene_conf) if scene_conf is not None else None,
+                )
             if scene == "STAGE_DETAIL" and self.gamedata is not None:
                 from ..perception.account_hud import harvest_stage_detail_auto_deploy
 
@@ -483,6 +541,22 @@ class FixedActionExecutor:
         return danger_val > 0 and (danger_val - self._compute_box_avg_level()) >= 8.0
 
     def _run_push_once(self, stage: str, *, allow_auto_planner: bool, support_mode: str = "auto", max_attempts: int = 3) -> ToolResult:
+        # Break support-cleared 3★ deadlock: if a stage is 3★ cleared WITH support (normal_stars==3)
+        # but auto_deploy_unlocked==0, support_mode=="off" must pass force_replay=True so maa_auto_battle
+        # replays without support instead of returning STAGE_ALREADY_CLEARED!
+        need_auto_deploy_replay = False
+        if str(support_mode or "").strip().lower() == "off":
+            read_ledger_fn = getattr(self.memory, "read_ledger_snapshot", None)
+            if callable(read_ledger_fn):
+                try:
+                    lsnap = read_ledger_fn()
+                    c_up = stage.strip().upper()
+                    v3 = {str(c).strip().upper() for c in lsnap.verified_3star_codes()}
+                    ad = {str(c).strip().upper() for c in lsnap.auto_deploy_codes()}
+                    need_auto_deploy_replay = c_up in v3 and c_up not in ad
+                except Exception:
+                    need_auto_deploy_replay = False
+
         if self._should_try_friend_support(stage, support_mode):
             find_fn = getattr(self.maa_toolkit, "find_support_carry_copilot", None)
             if callable(find_fn):
@@ -500,7 +574,14 @@ class FixedActionExecutor:
                     if sup_res.ok or sup_res.code in (ErrorCode.STAGE_ALREADY_CLEARED, ErrorCode.GUARD_HALTED):
                         return sup_res
         if allow_auto_planner:
-            return self.maa_toolkit.maa_auto_battle(stage_code=stage, max_attempts=max_attempts, auto_navigate=True)
+            auto_kwargs: dict[str, Any] = {
+                "stage_code": stage,
+                "max_attempts": max_attempts,
+                "auto_navigate": True,
+            }
+            if need_auto_deploy_replay:
+                auto_kwargs["force_replay"] = True
+            return self.maa_toolkit.maa_auto_battle(**auto_kwargs)
         return ToolResult(
             ok=False,
             code=ErrorCode.VERIFICATION_FAILED,
@@ -559,9 +640,10 @@ class FixedActionExecutor:
             )
             return res, rep
 
-        # P0 #7: Consecutive identical failure circuit breaker (blocks 3rd blind retry).
+        # P0 #7: Consecutive identical failure circuit breaker (blocks 3rd blind retry, auto-expires via TTL).
         breaker_key = f"{kind}:{target.upper()}"
         with self._lock:
+            self._prune_expired_breakers_locked()
             streak = self._consecutive_fails.get(breaker_key, 0)
         if not bypass_breaker and streak >= 2:
             err_msg = (
@@ -604,7 +686,24 @@ class FixedActionExecutor:
         if callable(set_job):
             set_job(f"{kind} {target}".strip())
 
-        res, attempts = runner()
+        try:
+            res, attempts = runner()
+        except Exception as exc:
+            with self._lock:
+                state = self._get_state()
+                queue = [
+                    (q.model_copy(update={"status": "failed"}) if q.id == item.id else q)
+                    for q in (state.mission_queue or [])
+                ]
+                self._save_state(
+                    state.model_copy(
+                        update={
+                            "mission_queue": queue,
+                            "last_step": f"{kind} {target} 执行异常：{exc}",
+                        }
+                    )
+                )
+            raise
         treated_as_ok = bool(res.ok or res.code == ErrorCode.STAGE_ALREADY_CLEARED)
 
         if treated_as_ok:
@@ -676,12 +775,27 @@ class FixedActionExecutor:
         with self._lock:
             if treated_as_ok:
                 self._consecutive_fails.pop(breaker_key, None)
-                # Progression actions (raising ops, gacha, farming, syncing) unlock previously stuck stages.
-                if kind in ("raise_operator", "account_action", "farm_stage"):
-                    for k in [k for k in self._consecutive_fails if k.startswith("push_stage:")]:
+                self._consecutive_fail_ts.pop(breaker_key, None)
+                # Progression actions unlock previously stuck actions across domains.
+                clear_prefixes: tuple[str, ...] = ()
+                if kind in ("farm_stage", "daily_routine"):
+                    clear_prefixes = ("push_stage:", "raise_operator:")
+                elif kind == "raise_operator":
+                    clear_prefixes = ("push_stage:",)
+                elif kind == "account_action":
+                    clear_prefixes = ("push_stage:", "raise_operator:", "farm_stage:", "daily_routine:")
+                elif kind == "push_stage":
+                    clear_prefixes = ("farm_stage:", "raise_operator:")
+                if clear_prefixes:
+                    for k in [k for k in self._consecutive_fails if k.startswith(clear_prefixes)]:
                         self._consecutive_fails.pop(k, None)
-            elif res.code != ErrorCode.CANCELLED:
+                        self._consecutive_fail_ts.pop(k, None)
+            elif (
+                res.code != ErrorCode.CANCELLED
+                and report.status not in ("out_of_sanity", "paused_auth", "paused_guard")
+            ):
                 self._consecutive_fails[breaker_key] = self._consecutive_fails.get(breaker_key, 0) + 1
+                self._consecutive_fail_ts[breaker_key] = time.monotonic()
 
             self._recent_actions.append(
                 {
@@ -702,21 +816,41 @@ class FixedActionExecutor:
                 for q in (state.mission_queue or [])
             ]
             shortage = state.operator_resource_shortage
+            res_data = res.data if isinstance(res.data, dict) else {}
+            completed_runs = int(res_data.get("completed_runs", 0) or 0)
+            action_name = str(params.get("action") or "").strip().lower()
+            depot_now_has_exp = False
+            if treated_as_ok and kind == "account_action" and action_name == "depot":
+                get_depot_fn = getattr(self.memory, "get_depot", None)
+                if callable(get_depot_fn):
+                    try:
+                        d_now = get_depot_fn()
+                        depot_now_has_exp = int(getattr(d_now, "total_exp", 0) or 0) > 0
+                    except Exception:
+                        depot_now_has_exp = False
             if (
                 kind == "raise_operator"
                 and params.get("target_level") is not None
                 and report.failure_category == FailureCategory.RESOURCE_EXHAUSTED.value
                 and report.status != "out_of_sanity"
-                and not (isinstance(res.data, dict) and res.data.get("deferred"))
-                and not (isinstance(res.data, dict) and res.data.get("precheck_shortage"))
+                and not res_data.get("deferred")
+                and not res_data.get("precheck_shortage")
             ):
                 shortage = OperatorResourceShortage(
                     expires_at=datetime.now(timezone.utc) + _OPERATOR_RESOURCE_RETRY_DELAY,
                     reason=report.summary,
                 )
-            elif treated_as_ok and (
-                kind == "farm_stage"
-                or (kind == "daily_routine" and {"award", "infrast", "fight"}.intersection(params.get("modules") or ()))
+            elif (
+                (kind == "farm_stage" and (treated_as_ok or completed_runs > 0))
+                or (
+                    treated_as_ok
+                    and (
+                        kind == "push_stage"
+                        or (kind == "daily_routine" and {"award", "infrast", "fight"}.intersection(params.get("modules") or ()))
+                        or (kind == "account_action" and action_name == "collect_mail")
+                        or depot_now_has_exp
+                    )
+                )
             ):
                 shortage = None
 
@@ -769,7 +903,14 @@ class FixedActionExecutor:
     ) -> tuple[ToolResult, MissionReport]:
         """Collect daily/mail/mission rewards with hard P0 #3 Base (0-11) unlock gate."""
         cleared, _ = self._cleared_stages()
-        infrast_unlocked = _is_infrast_unlocked(cleared)
+        cur_main = ""
+        try:
+            get_snap = getattr(self.memory, "get_snapshot", None)
+            if callable(get_snap):
+                cur_main = str(getattr(get_snap(), "current_main_stage", "") or "").strip()
+        except Exception:
+            cur_main = ""
+        infrast_unlocked = _is_infrast_unlocked(cleared, current_main_stage=cur_main)
         modules: list[str] = []
         if include_startup:
             modules.append("startup")
@@ -907,7 +1048,7 @@ class FixedActionExecutor:
                     except Exception:
                         pass
                 self._try_passive_post_action_hud()
-            if last_res.ok:
+            if done_runs > 0 or last_res.ok:
                 d = dict(last_res.data) if isinstance(last_res.data, dict) else {}
                 d["stage"] = canonical
                 d["completed_runs"] = done_runs
@@ -1031,6 +1172,8 @@ class FixedActionExecutor:
         """Raise one operator with hard P0 #5 arithmetic pre-check & 1★/2★ EXP ban."""
         op_name = str(operator_name or "").strip()
         gd_op = self.gamedata.lookup_operator(op_name) if (op_name and hasattr(self.gamedata, "lookup_operator")) else None
+        if isinstance(gd_op, dict) and gd_op.get("name"):
+            op_name = str(gd_op["name"]).strip()
         op_row = self._current_operator_row(op_name)
         rarity = int(
             (op_row or {}).get("rarity")
@@ -1125,9 +1268,108 @@ class FixedActionExecutor:
                 return res, rep
 
         def _run() -> tuple[ToolResult, list[dict[str, Any]]]:
+            from .strategist import E0_LEVEL_CAPS, E1_LEVEL_CAPS, E2_LEVEL_CAPS
+
             attempts: list[dict[str, Any]] = []
             elite_done = False
             last_res = ToolResult(ok=True, code=ErrorCode.OK, data={"operator": op_name})
+
+            def _sync_level_result(res_lv: ToolResult, *, elite_for_cost: int) -> int | None:
+                if not (res_lv.ok and isinstance(res_lv.data, dict) and isinstance(res_lv.data.get("after_lv"), int)):
+                    return None
+                after_lv = int(res_lv.data["after_lv"])
+                if not res_lv.data.get("ledger_synced"):
+                    self._sync_operator_progress_to_box(op_name, new_level=after_lv)
+                    consume_fn = getattr(self.memory, "consume_depot_exp", None)
+                    before_lv = res_lv.data.get("before_lv")
+                    if callable(consume_fn) and isinstance(before_lv, int) and after_lv > before_lv:
+                        try:
+                            used_exp, _ = estimate_levelup_cost(rarity, elite_for_cost, before_lv, after_lv)
+                            consume_fn(used_exp)
+                        except Exception:
+                            pass
+                return after_lv
+
+            def _invalidate_after_train() -> None:
+                # Never blindly advance elite in SQLite without verified box scan; invalidate roster/depot/lmd cleanly.
+                ledger = getattr(self.memory, "ledger", None)
+                if ledger is not None:
+                    try:
+                        if callable(getattr(ledger, "invalidate_roster", None)):
+                            ledger.invalidate_roster(reason="raise_operator_train")
+                        ledger.invalidate_fields(("lmd",), reason="raise_operator_train")
+                        if callable(getattr(ledger, "invalidate_depot", None)):
+                            ledger.invalidate_depot(reason="raise_operator_train")
+                    except Exception:
+                        pass
+
+            want_promotion = target_elite is not None and int(target_elite) > cur_elite
+            cap_table = {0: E0_LEVEL_CAPS, 1: E1_LEVEL_CAPS, 2: E2_LEVEL_CAPS}.get(cur_elite, E0_LEVEL_CAPS)
+            cur_elite_cap = int(cap_table.get(rarity, 40))
+
+            if want_promotion:
+                # Step A: Reach current elite level cap BEFORE attempting promotion.
+                if cur_lv < cur_elite_cap:
+                    with self._lock:
+                        shortage = self._active_resource_shortage_locked()
+                    if shortage is not None:
+                        return self._leveling_blocked(shortage, deferred=True), attempts
+                    if self.fast_skills is None:
+                        return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="fast_skills 未初始化"), attempts
+                    pre_res = self.fast_skills.fast_levelup_operator(operator_name=op_name, target_level=cur_elite_cap)
+                    attempts.append({"source": "fast_levelup_pre_elite", "ok": pre_res.ok, "code": pre_res.code.value, "error": pre_res.error})
+                    pre_cat = (pre_res.data or {}).get("failure_category") if isinstance(pre_res.data, dict) else ""
+                    if pre_res.ok:
+                        reached_lv = _sync_level_result(pre_res, elite_for_cost=cur_elite)
+                        if reached_lv is not None and reached_lv < cur_elite_cap:
+                            return (
+                                ToolResult(
+                                    ok=False,
+                                    code=ErrorCode.VERIFICATION_FAILED,
+                                    error=f"{op_name} 仅升至 LV {reached_lv}/{cur_elite_cap}（资源不足），暂无法精英化",
+                                    data={
+                                        "operator": op_name,
+                                        "after_lv": reached_lv,
+                                        "cap": cur_elite_cap,
+                                        "failure_category": FailureCategory.RESOURCE_EXHAUSTED.value,
+                                    },
+                                    hint="先刷已 3★ 的 LS/CE 资源本补齐经验或龙门币再晋升。",
+                                ),
+                                attempts,
+                            )
+                    elif pre_cat != FailureCategory.ELITE_CAP_REACHED.value:
+                        return pre_res, attempts
+
+                # Step B: Promote (and skill/mastery if also requested) via MAA OperProgress.
+                last_res = self.maa_toolkit.maa_train_operator(
+                    operator_name=op_name,
+                    target_elite=int(target_elite),
+                    target_skill_level=int(target_skill_level) if target_skill_level is not None else None,
+                    skill_mastery=skill_mastery if isinstance(skill_mastery, list) else None,
+                )
+                attempts.append({"source": "maa_train_operator", "ok": last_res.ok, "code": last_res.code.value, "error": last_res.error})
+                if last_res.ok:
+                    elite_done = True
+                    _invalidate_after_train()
+                    # Step C: Post-promotion levelup (e.g. E1 Lv.1 -> E1 Lv.20).
+                    if target_level is not None and int(target_level) > 1 and self.fast_skills is not None:
+                        post_res = self.fast_skills.fast_levelup_operator(
+                            operator_name=op_name, target_level=int(target_level)
+                        )
+                        attempts.append(
+                            {
+                                "source": "fast_levelup_operator_post_elite",
+                                "ok": post_res.ok,
+                                "code": post_res.code.value,
+                                "error": post_res.error,
+                            }
+                        )
+                        if post_res.ok:
+                            _sync_level_result(post_res, elite_for_cost=int(target_elite))
+                        last_res = post_res
+                if last_res.ok:
+                    self._try_passive_post_action_hud()
+                return last_res, attempts
 
             if target_level is not None:
                 with self._lock:
@@ -1138,28 +1380,17 @@ class FixedActionExecutor:
                     return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="fast_skills 未初始化"), attempts
                 last_res = self.fast_skills.fast_levelup_operator(operator_name=op_name, target_level=int(target_level))
                 attempts.append({"source": "fast_levelup_operator", "ok": last_res.ok, "code": last_res.code.value, "error": last_res.error})
-                if last_res.ok and isinstance(last_res.data, dict) and isinstance(last_res.data.get("after_lv"), int):
-                    after_lv = int(last_res.data["after_lv"])
-                    self._sync_operator_progress_to_box(op_name, new_level=after_lv)
-                    consume_fn = getattr(self.memory, "consume_depot_exp", None)
-                    before_lv = last_res.data.get("before_lv")
-                    if callable(consume_fn) and isinstance(before_lv, int) and after_lv > before_lv:
-                        try:
-                            used_exp, _ = estimate_levelup_cost(rarity, cur_elite, before_lv, after_lv)
-                            consume_fn(used_exp)
-                        except Exception:
-                            pass
+                _sync_level_result(last_res, elite_for_cost=cur_elite)
                 cat = (last_res.data or {}).get("failure_category") if isinstance(last_res.data, dict) else ""
                 if not last_res.ok and cat == FailureCategory.ELITE_CAP_REACHED.value and target_elite is not None:
                     last_res = self.maa_toolkit.maa_train_operator(operator_name=op_name, target_elite=int(target_elite))
                     attempts.append({"source": "maa_train_operator", "ok": last_res.ok, "code": last_res.code.value, "error": last_res.error})
                     if last_res.ok:
                         elite_done = True
-                        self._sync_operator_progress_to_box(op_name, new_level=1, new_elite=int(target_elite))
+                        _invalidate_after_train()
                         last_res = self.fast_skills.fast_levelup_operator(operator_name=op_name, target_level=int(target_level))
                         attempts.append({"source": "fast_levelup_operator_post_elite", "ok": last_res.ok, "code": last_res.code.value, "error": last_res.error})
-                        if last_res.ok and isinstance(last_res.data, dict) and isinstance(last_res.data.get("after_lv"), int):
-                            self._sync_operator_progress_to_box(op_name, new_level=int(last_res.data["after_lv"]))
+                        _sync_level_result(last_res, elite_for_cost=int(target_elite))
 
             rem_elite = None if elite_done else (int(target_elite) if target_elite is not None else None)
             if last_res.ok and (rem_elite is not None or target_skill_level is not None or skill_mastery is not None):
@@ -1170,12 +1401,8 @@ class FixedActionExecutor:
                     skill_mastery=skill_mastery if isinstance(skill_mastery, list) else None,
                 )
                 attempts.append({"source": "maa_train_operator", "ok": last_res.ok, "code": last_res.code.value, "error": last_res.error})
-                if last_res.ok and (rem_elite is not None or target_skill_level is not None):
-                    self._sync_operator_progress_to_box(
-                        op_name,
-                        new_elite=rem_elite,
-                        new_skill_level=int(target_skill_level) if target_skill_level is not None else None,
-                    )
+                if last_res.ok:
+                    _invalidate_after_train()
             if last_res.ok:
                 self._try_passive_post_action_hud()
             return last_res, attempts
@@ -1295,14 +1522,16 @@ class FixedActionExecutor:
                 if not nav_res.ok:
                     return nav_res, attempts
                 ctrl = getattr(self.ui_toolkit, "ctrl", None) or getattr(self.maa_toolkit, "ctrl", None)
-                ocr = getattr(getattr(self.ui_toolkit, "perception", None), "ocr", None) or getattr(self.maa_toolkit, "ocr", None)
+                ocr = (
+                    getattr(getattr(self.ui_toolkit, "perception", None), "ocr", None)
+                    or getattr(self.maa_toolkit, "_ocr", None)
+                    or getattr(self.maa_toolkit, "ocr", None)
+                )
                 ledger = getattr(self.memory, "ledger", None)
                 if ctrl is None or ocr is None or ledger is None:
                     res = ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="缺少控制器/OCR/账本，无法执行首页遥测校准")
                 else:
-                    from ..perception.account_hud import AccountHUDReader
-
-                    cal = AccountHUDReader(ocr).capture_consensus_telemetry(ctrl, ledger, scene="HOME")
+                    cal = self._get_hud_reader(ocr).capture_consensus_telemetry(ctrl, ledger, scene="HOME")
                     res = (
                         ToolResult(ok=True, code=ErrorCode.OK, data=cal)
                         if cal.get("ok")

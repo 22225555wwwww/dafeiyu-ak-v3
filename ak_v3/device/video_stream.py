@@ -295,6 +295,11 @@ class H264StreamHub:
             if gap:
                 self._drop_deltas(subscriber)
 
+    @staticmethod
+    def _pending_slots(pending: deque[tuple[bytes, bytes | None]]) -> int:
+        """Count actual asyncio.Queue slots consumed by ``pending`` (keyframes enqueue metadata + packet = 2)."""
+        return sum(2 if meta is not None else 1 for _, meta in pending)
+
     def _queue_delivery(self, subscriber: _Subscriber, packet: bytes, metadata: bytes | None) -> None:
         # Called under the hub lock. A stalled event loop gets one wake-up
         # and a bounded batch, even if the reader receives many more frames.
@@ -303,7 +308,8 @@ class H264StreamHub:
             subscriber.pending_gap = False
         if subscriber.pending_gap:
             return
-        if len(subscriber.pending) == self._QUEUE_SIZE:
+        needed_slots = 2 if metadata is not None else 1
+        if self._pending_slots(subscriber.pending) + needed_slots > self._QUEUE_SIZE:
             subscriber.pending = deque(item for item in subscriber.pending if item[1] is not None)
             subscriber.pending_gap = True
         else:

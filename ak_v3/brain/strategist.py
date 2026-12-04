@@ -336,15 +336,24 @@ def arknights_server_weekday(now_dt: datetime | None = None, *, server: str = "C
     return (dt - timedelta(hours=4)).weekday()
 
 
-def _is_infrast_unlocked(cleared_stages: Iterable[str]) -> bool:
+_INFRAST_CHAPTER_RE = re.compile(r"^(?:JT|END|R|M|H|S)?(\d+)-\d+$", re.IGNORECASE)
+
+
+def _is_infrast_unlocked(cleared_stages: Iterable[str], current_main_stage: str = "") -> bool:
     """Return True when Rhode Island Base (unlocked after 0-11) is available."""
-    for raw in cleared_stages:
+    candidates = list(cleared_stages)
+    if current_main_stage:
+        candidates.append(current_main_stage)
+    for raw in candidates:
         code = str(raw or "").strip().upper()
-        if code == "0-11":
+        if not code:
+            continue
+        if code == "0-11" and raw != current_main_stage:
             return True
-        if "-" in code and code.split("-", 1)[0].isdigit():
+        m = _INFRAST_CHAPTER_RE.fullmatch(code)
+        if m:
             try:
-                if int(code.split("-", 1)[0]) >= 1:
+                if int(m.group(1)) >= 1:
                     return True
             except ValueError:
                 continue
@@ -1001,7 +1010,7 @@ class ArknightsStrategist:
         orundum_cur = int(snapshot.orundum) if orundum_known else -1
         sanity_overflow = bool(sanity_known and sanity_max_known and sanity_cur > sanity_max)
 
-        infrast_unlocked = _is_infrast_unlocked(cleared_set)
+        infrast_unlocked = _is_infrast_unlocked(cleared_set, current_main_stage=snapshot.current_main_stage or "")
         safe_3star_farm = list_safe_3star_farm_stages(
             c3_set, now_dt=now_dt, all_resources_open=all_resources_open, server=server
         )

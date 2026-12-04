@@ -38,11 +38,21 @@ _HOME_ENTRY_FALLBACKS: dict[str, tuple[str, re.Pattern[str], tuple[int, int]]] =
 
 _QUICKSWITCH_FALLBACKS: dict[str, tuple[re.Pattern[str], tuple[int, int]]] = {
     "home": (re.compile(r"^首页$"), (93, 280)),
-    "terminal": (re.compile(r"^终端$"), (529, 74)),
+    "terminal": (re.compile(r"^(?:终|络|经|结)端$"), (530, 95)),
     "operators": (re.compile(r"^干员$"), (307, 281)),
     "infrast": (re.compile(r"^基建$"), (685, 73)),
-    "recruit": (re.compile(r"^公开招募$"), (955, 283)),
+    "recruit": (re.compile(r"公开招募"), (957, 264)),
 }
+_QUICKSWITCH_YOLO_CLASSES: dict[str, tuple[set[str], int, int]] = {
+    # (ui_classes, min_cy, max_cy)
+    "home": ({"btn_home"}, 160, 360),
+    "terminal": ({"btn_combat"}, 40, 220),
+    "operators": ({"btn_operator"}, 160, 360),
+    "infrast": ({"btn_base"}, 40, 220),
+    "recruit": ({"btn_recruit"}, 160, 360),
+}
+_QUICKSWITCH_DISMISS_XY = (640, 520)
+_TERMINAL_MAIN_TAB_XY = (92, 677)
 
 _TARGET_PAGE_MAP: dict[str, str] = {
     "home": "HOME",
@@ -350,14 +360,20 @@ class PythonUINavigator:
         return self._marks_in_roi(obs, roi)
 
     @staticmethod
-    def _find_mark(obs: Any, ui_classes: set[str], *, min_conf: float = 0.35) -> Any | None:
+    def _find_mark(
+        obs: Any,
+        ui_classes: set[str],
+        *,
+        min_conf: float = 0.35,
+        allow_dimmed: bool = False,
+    ) -> Any | None:
         if obs is None:
             return None
         matches = [
             m
             for m in (getattr(obs, "marks", []) or [])
             if str(getattr(m, "ui_class", "") or "") in ui_classes
-            and not bool(getattr(m, "dimmed", False))
+            and (allow_dimmed or not bool(getattr(m, "dimmed", False)))
             and float(getattr(m, "confidence", 0.0) or 0.0) >= min_conf
         ]
         if not matches:
@@ -581,21 +597,48 @@ class PythonUINavigator:
     def _resolve_quickswitch_xy(self, frame: np.ndarray, obs: Any, target: str) -> tuple[int, int] | None:
         if target not in _QUICKSWITCH_FALLBACKS:
             return None
+        # 1) Prefer OpenVINO YOLO button detections inside the QuickSwitch overlay band
+        #    (resilient against PPOCR misreading「终端」as「络端」or splitting「终」+「端」).
+        yolo_spec = _QUICKSWITCH_YOLO_CLASSES.get(target)
+        if yolo_spec is not None and obs is not None:
+            cls_set, min_cy, max_cy = yolo_spec
+            yolo_hits = [
+                m
+                for m in (getattr(obs, "marks", []) or [])
+                if str(getattr(m, "ui_class", "") or "") in cls_set
+                and min_cy <= int(getattr(m, "cy", -1) or -1) <= max_cy
+                and float(getattr(m, "confidence", 0.0) or 0.0) >= 0.35
+                and self._mark_safe(m)
+            ]
+            if yolo_hits:
+                best = max(yolo_hits, key=lambda m: float(getattr(m, "confidence", 0.0) or 0.0))
+                return int(best.cx), int(best.cy)
+
         pattern, fallback = _QUICKSWITCH_FALLBACKS[target]
-        for item in self._ocr_roi(frame, obs, (0, 0, SCREEN_WIDTH, 360)):
+        ocr_items = self._ocr_roi(frame, obs, (0, 0, SCREEN_WIDTH, 360))
+        for item in ocr_items:
             if pattern.search(item["text"].strip()):
                 return int(item["cx"]), int(item["cy"])
+
+        # Handle PPOCR splitting「终」+「端」into adjacent single-character boxes.
+        if target == "terminal":
+            first_hits = [it for it in ocr_items if it["text"].strip() in ("终", "络")]
+            second_hits = [it for it in ocr_items if it["text"].strip() == "端"]
+            for a in first_hits:
+                for b in second_hits:
+                    if abs(int(a["cy"]) - int(b["cy"])) <= 28 and 0 < (int(b["cx"]) - int(a["cx"])) <= 100:
+                        return (int(a["cx"]) + int(b["cx"])) // 2, (int(a["cy"]) + int(b["cy"])) // 2
         return fallback
 
     def _tap_top_home_or_back(self, obs: Any, page: str, steps: list[str], *, prefer_back: bool = False) -> None:
         if prefer_back:
-            bm = self._find_mark(obs, {"btn_back"}, min_conf=0.35)
+            bm = self._find_mark(obs, {"btn_back"}, min_conf=0.35, allow_dimmed=True)
             xy = (int(bm.cx), int(bm.cy)) if bm is not None else _BACK_XY
             steps.append(f"tap:back@{xy[0]},{xy[1]}")
             self._tap(*xy)
             self._sleep(0.75)
             return
-        hm = self._find_mark(obs, {"btn_home"}, min_conf=0.35)
+        hm = self._find_mark(obs, {"btn_home"}, min_conf=0.35, allow_dimmed=True)
         if hm is not None or page in {
             "TERMINAL_MAIN",
             "THEME_CHAPTER_SELECT",
@@ -615,7 +658,7 @@ class PythonUINavigator:
             self._tap(*xy)
             self._sleep(0.65)
             return
-        bm = self._find_mark(obs, {"btn_back"}, min_conf=0.35)
+        bm = self._find_mark(obs, {"btn_back"}, min_conf=0.35, allow_dimmed=True)
         xy = (int(bm.cx), int(bm.cy)) if bm is not None else _BACK_XY
         steps.append(f"tap:back@{xy[0]},{xy[1]}")
         self._tap(*xy)
@@ -646,12 +689,17 @@ class PythonUINavigator:
         last_sig: tuple[Any, ...] | None = None
         same_streak = 0
         last_page = "UNKNOWN"
+        recent_pages: list[str] = []
+        use_back_escape = False
 
         for _ in range(self.max_steps):
             frame, obs, page, err = self._observe_step(t0)
             if err is not None:
                 return err
             last_page = page
+            recent_pages.append(page)
+            if len(recent_pages) >= 4 and recent_pages[-1] == recent_pages[-3] and recent_pages[-2] == recent_pages[-4] and recent_pages[-1] != recent_pages[-2]:
+                use_back_escape = True
             if page == "HOME":
                 steps.append("arrived:HOME")
                 return _ok({"target": "home", "final_page": page, "steps": steps}, t0)
@@ -680,13 +728,19 @@ class PythonUINavigator:
                 last_sig = sig_key
 
             if page == "QUICK_SWITCH_OPEN":
+                if same_streak >= 1 or use_back_escape:
+                    steps.append(f"tap:dismiss_qs@{_QUICKSWITCH_DISMISS_XY[0]},{_QUICKSWITCH_DISMISS_XY[1]}")
+                    self._tap(*_QUICKSWITCH_DISMISS_XY)
+                    self._sleep(0.65)
+                    use_back_escape = True
+                    continue
                 qs_xy = self._resolve_quickswitch_xy(frame, obs, "home") or _QUICKSWITCH_FALLBACKS["home"][1]
                 steps.append(f"tap:qs_home@{qs_xy[0]},{qs_xy[1]}")
                 self._tap(*qs_xy)
                 self._sleep(0.85)
                 continue
 
-            prefer_back = page == "POPUP_MODAL" or same_streak >= 1
+            prefer_back = page == "POPUP_MODAL" or same_streak >= 1 or use_back_escape
             self._tap_top_home_or_back(obs, page, steps, prefer_back=prefer_back)
 
         return _err(
@@ -707,12 +761,17 @@ class PythonUINavigator:
         last_sig: tuple[Any, ...] | None = None
         same_streak = 0
         last_page = "UNKNOWN"
+        recent_pages: list[str] = []
+        use_back_escape = False
 
         for _ in range(self.max_steps):
             frame, obs, page, err = self._observe_step(t0)
             if err is not None:
                 return err
             last_page = page
+            recent_pages.append(page)
+            if len(recent_pages) >= 4 and recent_pages[-1] == recent_pages[-3] and recent_pages[-2] == recent_pages[-4] and recent_pages[-1] != recent_pages[-2]:
+                use_back_escape = True
             if page == desired_page:
                 steps.append(f"arrived:{desired_page}")
                 return _ok({"target": clean, "final_page": page, "steps": steps}, t0)
@@ -749,6 +808,7 @@ class PythonUINavigator:
                 continue
 
             if page == "HOME":
+                use_back_escape = False
                 xy = self._resolve_home_entry_xy(frame, obs, clean)
                 steps.append(f"tap:home_{clean}@{xy[0]},{xy[1]}")
                 self._tap(*xy)
@@ -756,6 +816,13 @@ class PythonUINavigator:
                 continue
 
             if page == "QUICK_SWITCH_OPEN":
+                if same_streak >= 1 or use_back_escape:
+                    # QuickSwitch stuck (e.g. already opened over target page, or tap missed): dismiss cleanly & route via back/HOME.
+                    steps.append(f"tap:dismiss_qs@{_QUICKSWITCH_DISMISS_XY[0]},{_QUICKSWITCH_DISMISS_XY[1]}")
+                    self._tap(*_QUICKSWITCH_DISMISS_XY)
+                    self._sleep(0.7)
+                    use_back_escape = True
+                    continue
                 qs_xy = self._resolve_quickswitch_xy(frame, obs, clean)
                 if qs_xy is not None:
                     steps.append(f"tap:qs_{clean}@{qs_xy[0]},{qs_xy[1]}")
@@ -767,7 +834,12 @@ class PythonUINavigator:
                 self._sleep(0.9)
                 continue
 
-            self._tap_top_home_or_back(obs, page, steps, prefer_back=(page == "POPUP_MODAL" or same_streak >= 1))
+            self._tap_top_home_or_back(
+                obs,
+                page,
+                steps,
+                prefer_back=(page == "POPUP_MODAL" or same_streak >= 1 or use_back_escape),
+            )
 
         return _err(
             ErrorCode.MAA_FAILED,
@@ -788,12 +860,35 @@ class PythonUINavigator:
             return err
         assert frame is not None
 
-        lb_items = self._ocr_roi(frame, obs, (900, 470, 1240, 620))
-        lb_xy = (1060, 540)
+        lb_items = self._ocr_roi(frame, obs, (880, 470, 1260, 620))
+        lb_xy: tuple[int, int] | None = None
         for item in lb_items:
             if re.search(r"上一次作战|前往上次|LAST", item["text"], re.IGNORECASE):
                 lb_xy = (int(item["cx"]), int(item["cy"]))
                 break
+
+        # On TERMINAL_MAIN sub-tabs (资源收集 / 主题曲), 「前往上一次作战」is hidden until the first「终端」tab is active.
+        if lb_xy is None:
+            term_tab_xy = _TERMINAL_MAIN_TAB_XY
+            for item in self._ocr_roi(frame, obs, (20, 610, 220, SCREEN_HEIGHT)):
+                if "终端" in item["text"]:
+                    term_tab_xy = (int(item["cx"]), int(item["cy"]))
+                    break
+            steps.append(f"tap:terminal_main_tab@{term_tab_xy[0]},{term_tab_xy[1]}")
+            self._tap(*term_tab_xy)
+            self._sleep(0.65)
+            frame_t, obs_t, _, err_t = self._observe_step(t0)
+            if err_t is not None:
+                return err_t
+            if frame_t is not None:
+                frame, obs = frame_t, obs_t
+                for item in self._ocr_roi(frame, obs, (880, 470, 1260, 620)):
+                    if re.search(r"上一次作战|前往上次|LAST", item["text"], re.IGNORECASE):
+                        lb_xy = (int(item["cx"]), int(item["cy"]))
+                        break
+
+        if lb_xy is None:
+            lb_xy = (1060, 540)
         steps.append(f"tap:last_battle@{lb_xy[0]},{lb_xy[1]}")
         self._tap(*lb_xy)
         self._sleep(1.0)
@@ -1010,7 +1105,14 @@ class PythonUINavigator:
                 if cur_page in {"STAGE_MAP", "STAGE_DETAIL"}:
                     return None
                 assert cur_frame is not None
-                _, _, goto_xy = self._parse_theme_chapter_select(cur_frame, cur_obs)
+                selected_ep, bottom_buttons, goto_xy = self._parse_theme_chapter_select(cur_frame, cur_obs)
+            elif selected_ep != episode and episode not in bottom_buttons:
+                return _err(
+                    ErrorCode.MAA_FAILED,
+                    f"主题曲底部章节栏未找到 Episode {episode}（当前选中 {selected_ep}，可能尚未解锁）",
+                    t0,
+                    data={"failure_category": "nav_failed", "episode": episode, "selected_episode": selected_ep, "steps": steps},
+                )
 
         steps.append(f"tap:goto_chapter@{goto_xy[0]},{goto_xy[1]}")
         self._tap(*goto_xy)
@@ -1128,15 +1230,37 @@ class PythonUINavigator:
                 return e_after
             if p_after in {"STAGE_MAP", "STAGE_DETAIL"} and f_after is not None:
                 cur_ep, ep_buttons = self._read_episode_switcher(f_after, o_after)
-                if cur_ep is not None and cur_ep != episode and episode in ep_buttons:
-                    bx, by = ep_buttons[episode]
-                    steps.append(f"tap:ep_switch_{episode}@{bx},{by}")
-                    self._tap(bx, by)
-                    self._sleep(0.9)
-                    _, _, p_after2, e_after2 = self._observe_step(t0)
-                    if e_after2 is not None:
-                        return e_after2
-                    p_after = p_after2
+                if cur_ep is not None and cur_ep != episode:
+                    if episode in ep_buttons:
+                        bx, by = ep_buttons[episode]
+                        steps.append(f"tap:ep_switch_{episode}@{bx},{by}")
+                        self._tap(bx, by)
+                        self._sleep(0.9)
+                        f_after2, o_after2, p_after2, e_after2 = self._observe_step(t0)
+                        if e_after2 is not None:
+                            return e_after2
+                        p_after = p_after2
+                        if f_after2 is not None:
+                            cur_ep2, _ = self._read_episode_switcher(f_after2, o_after2)
+                            if cur_ep2 is not None and cur_ep2 != episode:
+                                return _err(
+                                    ErrorCode.MAA_FAILED,
+                                    f"切换章节后仍停留在 Episode {cur_ep2} 而非目标 Episode {episode}",
+                                    t0,
+                                    data={"failure_category": "nav_failed", "episode": episode, "actual_episode": cur_ep2, "steps": steps},
+                                )
+                    else:
+                        return _err(
+                            ErrorCode.MAA_FAILED,
+                            f"当前停留在 Episode {cur_ep} 而非目标 Episode {episode}（可能尚未解锁）",
+                            t0,
+                            data={"failure_category": "nav_failed", "episode": episode, "actual_episode": cur_ep, "steps": steps},
+                        )
+                if p_after == "STAGE_DETAIL":
+                    steps.append("tap:dismiss_detail_drawer")
+                    self._tap(*_MAP_DISMISS_DETAIL_XY)
+                    self._sleep(0.5)
+                    p_after = "STAGE_MAP"
                 steps.append(f"arrived:episode_{episode}")
                 return _ok({"target": "episode", "episode": episode, "final_page": p_after, "steps": steps}, t0)
             if p_after == "THEME_CHAPTER_SELECT" and not theme_handled_post and f_after is not None:
@@ -1169,10 +1293,18 @@ class PythonUINavigator:
         if err is not None:
             return err
 
-        # Fast path: already inside this supply family map.
+        # Fast path: already inside this supply family map (dismiss any open STAGE_DETAIL drawer first!).
         if page in {"STAGE_MAP", "STAGE_DETAIL"} and obs is not None:
             stage_pat = re.compile(rf"(?<![A-Z0-9-]){re.escape(norm_family)}-[1-6](?![A-Z0-9])", re.IGNORECASE)
             if any(stage_pat.search(t) for t in self._obs_texts(obs)):
+                if page == "STAGE_DETAIL":
+                    steps.append("tap:dismiss_detail_drawer")
+                    self._tap(*_MAP_DISMISS_DETAIL_XY)
+                    self._sleep(0.5)
+                    _, _, page_after_dismiss, err_dismiss = self._observe_step(t0)
+                    if err_dismiss is not None:
+                        return err_dismiss
+                    page = page_after_dismiss or "STAGE_MAP"
                 steps.append(f"already:supply_{norm_family}")
                 return _ok({"target": f"supply:{norm_family}", "final_page": page, "steps": steps}, t0)
 

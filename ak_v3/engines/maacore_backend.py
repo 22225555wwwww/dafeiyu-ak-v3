@@ -747,6 +747,45 @@ class PersistentMaaCoreBackend(MaaRunnerProtocol):
             except OSError:
                 pass
 
+    def _sync_cli_touch_pacing(self) -> None:
+        """Align maa-cli profile ``adb_path`` & env with low-FPS MaaTouch pacing wrapper when needed."""
+        if self.touch_mode.casefold() != "maatouch":
+            return
+        profile_path = self.maa_config_dir / "profiles" / "default.toml"
+        if not profile_path.is_file():
+            return
+        wrapper = Path(__file__).resolve().with_name("maatouch_pacing_adb.py")
+        active = False
+        try:
+            active, reason = detect_touch_pacing_needed(self.adb_path, self.adb_address, mode=self.touch_pacing)
+            with self._state_lock:
+                self._touch_pacing_active, self._touch_pacing_reason = active, reason
+        except Exception:
+            return
+        try:
+            raw = profile_path.read_text(encoding="utf-8")
+        except OSError:
+            return
+        desired_adb = self.adb_path
+        if active and wrapper.is_file():
+            try:
+                os.chmod(wrapper, 0o755)
+            except OSError:
+                pass
+            if os.access(wrapper, os.X_OK):
+                desired_adb = str(wrapper)
+                if isinstance(self.fallback, MaaCliBackend):
+                    self.fallback.env_extra["MAA_REAL_ADB"] = self.adb_path
+        elif "maatouch_pacing_adb.py" not in raw:
+            return
+        escaped = desired_adb.replace("\\", "\\\\").replace('"', '\\"')
+        updated = re.sub(r'(?m)^(\s*adb_path\s*=\s*)"[^"]*"', rf'\g<1>"{escaped}"', raw)
+        if updated != raw:
+            try:
+                atomic_write_bytes(profile_path, updated.encode("utf-8"), save_backup=False)
+            except OSError:
+                pass
+
     def _fallback(self, args: list[str], timeout_s: int, reason: str) -> tuple[int, str, str]:
         # HARD INVARIANT: Always dispose persistent Asst BEFORE invoking maa-cli.
         self._dispose()
@@ -756,6 +795,7 @@ class PersistentMaaCoreBackend(MaaRunnerProtocol):
             self._mode, self._last_error = "cli_fallback", reason
         cli_args = [a for a in args if a != "--auto-nav"]
         self._sync_nav_resource_for_cli()
+        self._sync_cli_touch_pacing()
         self._sanitize_fallback_toml_stone(cli_args)
         if self._cancel.is_set():
             return -9, "", "MaaCore 作业已取消"

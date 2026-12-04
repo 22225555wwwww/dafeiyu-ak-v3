@@ -362,25 +362,33 @@ class TacticalBattleEngine:
         self._victory_recorded = True
 
         stars: int | None = None
-        if self._initial_hp is not None and self._min_hp is not None:
-            stars = 2 if self._min_hp < self._initial_hp else 3
-        else:
-            last_frame = self._last_frames_ring[-1] if self._last_frames_ring else None
-            detect_fn = getattr(self.hud_parser, "detect_settlement_stars", None)
-            if last_frame is not None and callable(detect_fn):
-                try:
-                    det = detect_fn(last_frame)
-                    if type(det) is int and 1 <= det <= 3:
-                        stars = det
-                except Exception:
-                    pass
-            if stars is None and hasattr(self.gamedata, "lookup_stage_routes"):
-                try:
-                    rdoc = self.gamedata.lookup_stage_routes(stage_code)
-                    if isinstance(rdoc, dict) and int(rdoc.get("max_life") or 0) == 1:
-                        stars = 3
-                except Exception:
-                    pass
+        stage_max_life = 0
+        if hasattr(self.gamedata, "lookup_stage_routes"):
+            try:
+                rdoc = self.gamedata.lookup_stage_routes(stage_code)
+                if isinstance(rdoc, dict):
+                    stage_max_life = int(rdoc.get("max_life") or 0)
+            except Exception:
+                stage_max_life = 0
+        last_frame = self._last_frames_ring[-1] if self._last_frames_ring else None
+        detect_fn = getattr(self.hud_parser, "detect_settlement_stars", None)
+        if last_frame is not None and callable(detect_fn):
+            try:
+                det = detect_fn(last_frame)
+                if type(det) is int and 1 <= det <= 3:
+                    stars = det
+            except Exception:
+                pass
+        if stars is None and self._initial_hp is not None and self._min_hp is not None:
+            if stage_max_life > 0:
+                if self._min_hp < stage_max_life:
+                    stars = 2
+                elif self._initial_hp >= stage_max_life:
+                    stars = 3
+            else:
+                stars = 2 if self._min_hp < self._initial_hp else 3
+        if stars is None and stage_max_life == 1:
+            stars = 3
 
         try:
             ledger = getattr(self.memory, "ledger", None)
@@ -405,7 +413,17 @@ class TacticalBattleEngine:
             try:
                 nxt = (adj_fn(stage_code) or {}).get("next")
                 if isinstance(nxt, dict) and nxt.get("code"):
-                    self.memory.update_snapshot(current_main_stage=str(nxt["code"]))
+                    nxt_code = str(nxt["code"])
+                    nxt_order = int(nxt.get("main_order") or 0)
+                    cur_stage = str(self.memory.get_snapshot().current_main_stage or "").strip()
+                    cur_row = (
+                        self.gamedata.lookup_stage(cur_stage)
+                        if cur_stage and hasattr(self.gamedata, "lookup_stage")
+                        else None
+                    )
+                    cur_order = int(cur_row.get("main_order") or 0) if isinstance(cur_row, dict) else 0
+                    if not cur_stage or cur_order <= 0 or nxt_order >= cur_order:
+                        self.memory.update_snapshot(current_main_stage=nxt_code)
             except Exception:
                 pass
 
@@ -664,6 +682,11 @@ class TacticalBattleEngine:
                         else _MODAL_HINT
                     )
                     return self._build_overlay_response(frame, geom, hud, t0, ok=True, code=ErrorCode.OK, hint=modal_hint)
+                if hud.sub_state == BattleSubState.NON_BATTLE:
+                    return self._build_overlay_response(
+                        frame, geom, hud, t0, ok=True, code=ErrorCode.OK,
+                        hint="当前画面未检测到战斗 HUD，请根据标注使用 ui_act 处理当前界面。",
+                    )
 
         hand = self.hud_parser.scan_hand_slots(frame, hud.dp)
         ready_skills = self._detect_ready_skill_tiles(frame, geom)
@@ -1153,8 +1176,24 @@ class TacticalBattleEngine:
                     if p_frame is not None and p_hud is not None:
                         frame, hud = p_frame, p_hud
                         self._last_frames_ring.append(frame)
+                        self._track_hp(hud)
+                        if hud.sub_state == BattleSubState.VICTORY:
+                            self._record_victory_once(geom.stage_code)
+                            stop_reason = "victory"
+                        elif hud.sub_state == BattleSubState.DEFEAT:
+                            self._outcome = BattleSubState.DEFEAT
+                            stop_reason = "defeat"
+                        elif hud.sub_state == BattleSubState.MODAL_OBSTRUCTED:
+                            stop_reason = "modal_obstructed"
+                        elif hud.sub_state == BattleSubState.NON_BATTLE:
+                            stop_reason = "non_battle"
         except DeviceLockedError as exc:
             return _err(ErrorCode.DEVICE_BUSY, str(exc), t0)
+
+        if hud.sub_state == BattleSubState.VICTORY:
+            self._record_victory_once(geom.stage_code)
+        elif hud.sub_state == BattleSubState.DEFEAT:
+            self._outcome = BattleSubState.DEFEAT
 
         hand = self.hud_parser.scan_hand_slots(frame, hud.dp) if hud.sub_state == BattleSubState.FREE_COMBAT else []
         ready_after = self._detect_ready_skill_tiles(frame, geom) if hud.sub_state == BattleSubState.FREE_COMBAT else []
@@ -1165,7 +1204,10 @@ class TacticalBattleEngine:
         self._set_latest_jpeg(jpeg)
 
         if hud.sub_state in (BattleSubState.MODAL_OBSTRUCTED, BattleSubState.VICTORY, BattleSubState.DEFEAT):
-            hint = _MODAL_HINT
+            hint = (
+                "战斗盯盘检测到弹窗、剧情对话或战斗结算画面（ROI 轻量检测未刷新 SoM 标注）："
+                "若看到右上角「跳过」可直接 ui_act(tap [1184, 53])，或先调用 ui_observe 获取最新按钮编号再操作，切勿复用战前旧 mark_id。"
+            )
         elif stop_reason == "skill_ready":
             hint = f"检测到格位 {ready_after} 技能已就绪，请立即调用 battle_skill 释放技能！"
         elif stop_reason in ("hp_dropped", "operator_down_or_retreated"):
