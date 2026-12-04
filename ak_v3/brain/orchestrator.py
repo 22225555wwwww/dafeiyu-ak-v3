@@ -384,14 +384,23 @@ class FixedActionExecutor:
         *,
         new_level: int | None = None,
         new_elite: int | None = None,
+        new_skill_level: int | None = None,
     ) -> None:
-        if new_level is None and new_elite is None:
+        if new_level is None and new_elite is None and new_skill_level is None:
             return
         ledger = getattr(self.memory, "ledger", None)
         if ledger is not None:
             try:
-                res = ledger.commit_operator_delta(op_name, new_elite=new_elite, new_level=new_level, source="fixed_executor_raise")
+                res = ledger.commit_operator_delta(
+                    op_name,
+                    new_elite=new_elite,
+                    new_level=new_level,
+                    new_skill_level=new_skill_level,
+                    source="fixed_executor_raise",
+                )
                 ledger.invalidate_fields(("lmd",), reason="operator_raise")
+                if (new_elite is not None or new_skill_level is not None) and callable(getattr(ledger, "invalidate_depot", None)):
+                    ledger.invalidate_depot(reason="operator_train")
                 if res.get("ok"):
                     return
             except Exception:
@@ -407,13 +416,47 @@ class FixedActionExecutor:
                     copy_row = dict(row)
                     if new_elite is not None and int(copy_row.get("elite", 0) or 0) < int(new_elite):
                         copy_row["elite"] = int(new_elite)
+                        if new_level is None:
+                            copy_row["level"] = 1
                     if new_level is not None:
                         copy_row["level"] = int(new_level)
+                    if new_skill_level is not None:
+                        copy_row["skill_level"] = int(new_skill_level)
                     rows[idx] = copy_row
                     save_box(rows)
                     return
         except Exception:
             pass
+
+    def _try_passive_post_action_hud(self) -> dict[str, Any] | None:
+        """Opportunistically harvest live HUD telemetry if the current screen is already a resource page."""
+        ledger = getattr(self.memory, "ledger", None)
+        ctrl = getattr(self.ui_toolkit, "ctrl", None) or getattr(self.maa_toolkit, "ctrl", None)
+        perception = getattr(self.ui_toolkit, "perception", None) or getattr(self.maa_toolkit, "_perception", None)
+        ocr = getattr(perception, "ocr", None) or getattr(self.maa_toolkit, "ocr", None)
+        if ledger is None or ctrl is None or perception is None:
+            return None
+        cap_fn = getattr(ctrl, "screencap_bgr", None)
+        obs_fn = getattr(perception, "observe", None)
+        if not callable(cap_fn) or not callable(obs_fn):
+            return None
+        try:
+            frame = cap_fn(max_age=0.5, allow_stale=True)
+            if frame is None:
+                return None
+            obs = obs_fn(frame, mode="fast", draw_grid=False)
+            scene = str(getattr(obs, "scene", "") or "").strip().upper()
+            if scene in ("HOME", "TERMINAL_MAIN", "DEPOT", "SHOP") and ocr is not None:
+                from ..perception.account_hud import AccountHUDReader
+
+                return AccountHUDReader(ocr).passive_harvest(frame, scene=scene, ledger=ledger, min_interval_s=0.0)
+            if scene == "STAGE_DETAIL" and self.gamedata is not None:
+                from ..perception.account_hud import harvest_stage_detail_auto_deploy
+
+                return harvest_stage_detail_auto_deploy(obs, gamedata=self.gamedata, ledger=ledger)
+        except Exception:
+            return None
+        return None
 
     def _should_try_friend_support(self, stage: str, support_mode: str) -> bool:
         mode = str(support_mode or "auto").strip().lower()
@@ -744,6 +787,18 @@ class FixedActionExecutor:
 
         def _run() -> tuple[ToolResult, list[dict[str, Any]]]:
             res = self.maa_toolkit.maa_daily(modules=modules, fight_stage="", drones=drones or "_NotUse")
+            if res.ok:
+                ledger = getattr(self.memory, "ledger", None)
+                if ledger is not None:
+                    try:
+                        ledger.invalidate_fields(("sanity_cur", "lmd", "orundum"), reason="collect_rewards")
+                        if callable(getattr(ledger, "invalidate_depot", None)):
+                            ledger.invalidate_depot(reason="collect_rewards")
+                        if "recruit" in modules and callable(getattr(ledger, "invalidate_roster", None)):
+                            ledger.invalidate_roster(reason="collect_rewards_recruit")
+                    except Exception:
+                        pass
+                self._try_passive_post_action_hud()
             if skipped_infrast:
                 d = dict(res.data) if isinstance(res.data, dict) else {}
                 d["infrast_skipped_reason"] = "未通关 0-11，罗德岛基建尚未解锁，已自动跳过 infrast/mall"
@@ -842,6 +897,16 @@ class FixedActionExecutor:
                 if not last_res.ok:
                     break
                 done_runs += 1
+            if done_runs > 0:
+                ledger = getattr(self.memory, "ledger", None)
+                if ledger is not None:
+                    try:
+                        ledger.invalidate_fields(("sanity_cur", "lmd"), reason=f"farm_stage:{canonical}")
+                        if callable(getattr(ledger, "invalidate_depot", None)):
+                            ledger.invalidate_depot(reason=f"farm_stage:{canonical}")
+                    except Exception:
+                        pass
+                self._try_passive_post_action_hud()
             if last_res.ok:
                 d = dict(last_res.data) if isinstance(last_res.data, dict) else {}
                 d["stage"] = canonical
@@ -937,6 +1002,8 @@ class FixedActionExecutor:
                     attempts.append({"source": "reflex_retry", "ok": res.ok, "code": res.code.value, "error": res.error})
                     if res.ok or res.code != ErrorCode.MODAL_OBSTRUCTED:
                         break
+            if res.ok:
+                self._try_passive_post_action_hud()
             return res, attempts
 
         return self._run_single_action(
@@ -988,14 +1055,25 @@ class FixedActionExecutor:
             )
             return res, rep
 
-        # P0 #5b: Exact official EXP / LMD pre-check before touching UI (checks EXP and LMD independently).
+        # P0 #5b: Exact official EXP / LMD pre-check before touching UI (respects freshness so
+        # stale depot/LMD right after farming or collecting rewards never causes false shortage blocks).
+        read_ledger_fn = getattr(self.memory, "read_ledger_snapshot", None)
+        ledger_snap = read_ledger_fn() if callable(read_ledger_fn) else None
         get_depot = getattr(self.memory, "get_depot", None)
         depot = get_depot() if callable(get_depot) else None
         get_snap = getattr(self.memory, "get_snapshot", None)
         snap = get_snap() if callable(get_snap) else None
-        depot_scanned = bool(depot is not None and getattr(depot, "updated_at", ""))
-        lmd_known = bool(snap is not None and snap.lmd >= 0)
-        if depot_scanned or lmd_known:
+        depot_fresh = bool(
+            depot is not None
+            and getattr(depot, "updated_at", "")
+            and (ledger_snap is None or ledger_snap.depot_status in ("verified", "estimated"))
+        )
+        lmd_fresh = bool(
+            snap is not None
+            and snap.lmd >= 0
+            and (ledger_snap is None or "lmd" not in ledger_snap.stale_fields)
+        )
+        if depot_fresh or lmd_fresh:
             exp_need = 0
             lmd_need = 0
             if target_elite is not None and int(target_elite) > cur_elite:
@@ -1008,10 +1086,10 @@ class FixedActionExecutor:
                 e1, l1 = estimate_levelup_cost(rarity, cur_elite, cur_lv, int(target_level))
                 exp_need += e1
                 lmd_need += l1
-            exp_have = int(getattr(depot, "total_exp", 0) or 0) if depot_scanned else -1
-            lmd_have = int(snap.lmd) if lmd_known and snap is not None else -1
-            exp_short = max(0, exp_need - exp_have) if depot_scanned else 0
-            lmd_short = max(0, lmd_need - lmd_have) if lmd_known else 0
+            exp_have = int(getattr(depot, "total_exp", 0) or 0) if depot_fresh else -1
+            lmd_have = int(snap.lmd) if lmd_fresh and snap is not None else -1
+            exp_short = max(0, exp_need - exp_have) if depot_fresh else 0
+            lmd_short = max(0, lmd_need - lmd_have) if lmd_fresh else 0
             if exp_short > 0 or lmd_short > 0:
                 err = (
                     f"养成预检资源不足（{op_name}）：经验缺口 {exp_short}（现有 {exp_have}/需 {exp_need}），"
@@ -1092,8 +1170,14 @@ class FixedActionExecutor:
                     skill_mastery=skill_mastery if isinstance(skill_mastery, list) else None,
                 )
                 attempts.append({"source": "maa_train_operator", "ok": last_res.ok, "code": last_res.code.value, "error": last_res.error})
-                if last_res.ok and rem_elite is not None:
-                    self._sync_operator_progress_to_box(op_name, new_elite=rem_elite)
+                if last_res.ok and (rem_elite is not None or target_skill_level is not None):
+                    self._sync_operator_progress_to_box(
+                        op_name,
+                        new_elite=rem_elite,
+                        new_skill_level=int(target_skill_level) if target_skill_level is not None else None,
+                    )
+            if last_res.ok:
+                self._try_passive_post_action_hud()
             return last_res, attempts
 
         return self._run_single_action(
@@ -1142,19 +1226,35 @@ class FixedActionExecutor:
             res = self.maa_toolkit.maa_utility(action=action)
             if res.ok:
                 ledger = getattr(self.memory, "ledger", None)
-                rec_fn = getattr(ledger, "record_gacha_pull", None) if ledger is not None else None
-                if callable(rec_fn):
+                d = dict(res.data) if isinstance(res.data, dict) else {}
+                if ledger is not None:
                     try:
-                        pity_summary = rec_fn(
-                            pulls=10 if action == "gacha_ten" else 1,
-                            banner_type=banner_type or "standard",
-                            cost_type="orundum_or_permit",
-                        )
-                        d = dict(res.data) if isinstance(res.data, dict) else {}
-                        d["gacha_summary"] = pity_summary
-                        res = res.model_copy(update={"data": d})
+                        ledger.invalidate_fields(("orundum",), reason=f"gacha:{action}")
+                        if callable(getattr(ledger, "invalidate_depot", None)):
+                            ledger.invalidate_depot(reason=f"gacha:{action}")
+                        if callable(getattr(ledger, "invalidate_roster", None)):
+                            ledger.invalidate_roster(reason=f"gacha:{action}")
                     except Exception:
                         pass
+                    rec_fn = getattr(ledger, "record_gacha_pull", None)
+                    if callable(rec_fn):
+                        try:
+                            pity_summary = rec_fn(
+                                pulls=10 if action == "gacha_ten" else 1,
+                                banner_type=banner_type or "standard",
+                                cost_type="orundum_or_permit",
+                            )
+                            d["gacha_summary"] = pity_summary
+                        except Exception:
+                            pass
+                self._try_passive_post_action_hud()
+                d["box_sync_recommended"] = True
+                res = res.model_copy(
+                    update={
+                        "data": d,
+                        "hint": res.hint or "寻访完成（合成玉、仓库寻访凭证与干员 Box 已标脏），请尽快调用 sync_state(scope='box') 同步新干员。",
+                    }
+                )
             return res, [{"source": action, "ok": res.ok, "code": res.code.value, "error": res.error}]
 
         return self._run_single_action(

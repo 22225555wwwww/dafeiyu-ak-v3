@@ -857,7 +857,7 @@
       stBadgeText = '旧档迁移';
     } else if (stSrc === 'web_console_manual') {
       stBadgeText = '手动修正';
-    } else if (stSrc.startsWith('hud_roi')) {
+    } else if (stSrc.startsWith('hud_roi') || stSrc.startsWith('passive_hud')) {
       stBadgeText = '首页实测';
     }
     applyFreshTag(kpiStageTag, kpiStageCard, stBadgeText, qFields, 'current_main_stage');
@@ -873,7 +873,9 @@
       kpiDepotExpMeta.textContent = `经验 ${formatNumber(dep.total_exp ?? 0)}`;
     }
     if (kpiDepotStatusMeta) {
-      const stTxt = dep.status === 'verified' ? '仓库实测' : (dep.status === 'estimated' ? '仓库推算' : '仓库待扫');
+      const stTxt = dep.status === 'verified'
+        ? '仓库实测'
+        : (dep.status === 'estimated' ? '仓库推算' : (dep.status === 'stale' ? '仓库陈旧' : '仓库待扫'));
       kpiDepotStatusMeta.textContent = dep.updated_at ? `${stTxt} ${formatShortTime(dep.updated_at)}` : stTxt;
     }
 
@@ -884,9 +886,10 @@
         const selectors = Array.isArray(dep.selector_tickets) && dep.selector_tickets.length
           ? ` · 自选券: ${dep.selector_tickets.join(', ')}`
           : '';
+        const rosStatus = (data.roster && data.roster.status) || b.roster_status || 'unknown';
         strip.textContent =
           `SQLite WAL rev=${data.revision ?? 0} · epoch=${data.account_epoch ?? 1} · `
-          + `server=${data.server || 'CN_Official'} · depot=${dep.status || 'unknown'}${selectors}`;
+          + `server=${data.server || 'CN_Official'} · depot=${dep.status || 'unknown'} · roster=${rosStatus}${selectors}`;
         tabLedger.appendChild(strip);
       }
 

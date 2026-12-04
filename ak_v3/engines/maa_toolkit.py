@@ -2738,6 +2738,21 @@ class MaaToolkit:
             _, err = self._run_task_toml(toml, timeout_s=420, t0=t0)
             if err is not None:
                 return err
+            ledger = getattr(self.memory, "ledger", None)
+            if ledger is not None:
+                try:
+                    if target_elite is not None or target_skill_level is not None:
+                        ledger.commit_operator_delta(
+                            canonical_name,
+                            new_elite=target_elite,
+                            new_skill_level=target_skill_level,
+                            source="maa_train_operator",
+                        )
+                    ledger.invalidate_fields(("lmd",), reason="maa_train_operator")
+                    if callable(getattr(ledger, "invalidate_depot", None)):
+                        ledger.invalidate_depot(reason="maa_train_operator")
+                except Exception:
+                    pass
             return ToolResult(
                 ok=True,
                 code=ErrorCode.OK,
@@ -2862,8 +2877,17 @@ class MaaToolkit:
                 if err is not None:
                     return err
                 ledger = getattr(self.memory, "ledger", None)
-                if ledger is not None and ({"fight", "award", "mall", "annihilation"} & set(dedup)):
-                    ledger.invalidate_fields(("sanity_cur", "lmd", "orundum"), reason="maa_daily")
+                mod_set = set(dedup)
+                if ledger is not None:
+                    if {"fight", "award", "mall", "infrast", "annihilation"} & mod_set:
+                        ledger.invalidate_fields(("sanity_cur", "lmd", "orundum"), reason="maa_daily")
+                        if callable(getattr(ledger, "invalidate_depot", None)):
+                            ledger.invalidate_depot(reason="maa_daily")
+                    if "recruit" in mod_set:
+                        if callable(getattr(ledger, "invalidate_roster", None)):
+                            ledger.invalidate_roster(reason="maa_daily_recruit")
+                        if callable(getattr(ledger, "invalidate_depot", None)):
+                            ledger.invalidate_depot(reason="maa_daily_recruit")
                 return ToolResult(
                     ok=True, code=ErrorCode.OK,
                     data={"modules": dedup, "fight_stage": stage, "fight_times": fight_times, "drones": drones, "stone": 0},
@@ -2901,8 +2925,13 @@ class MaaToolkit:
                 if err is not None:
                     return err
             ledger = getattr(self.memory, "ledger", None)
+            mod_set = set(dedup)
             if ledger is not None:
                 ledger.invalidate_fields(("sanity_cur", "lmd", "orundum"), reason="maa_daily")
+                if callable(getattr(ledger, "invalidate_depot", None)):
+                    ledger.invalidate_depot(reason="maa_daily")
+                if "recruit" in mod_set and callable(getattr(ledger, "invalidate_roster", None)):
+                    ledger.invalidate_roster(reason="maa_daily_recruit")
             return ToolResult(
                 ok=True, code=ErrorCode.OK,
                 data={"modules": dedup, "fight_stage": stage, "fight_times": fight_times, "drones": drones, "stone": 0},
@@ -3398,8 +3427,8 @@ class MaaToolkit:
                         stars = detected_stars
                         if stars < 3:
                             parse_hud_fn = getattr(self._hud_parser, "parse_hud", None)
-                            for _ in range(2):
-                                self._sleep(0.7)
+                            for _ in range(4):
+                                self._sleep(0.55)
                                 poll_frame = self._screencap_fresh(allow_stale=False)
                                 if poll_frame is None:
                                     break
@@ -3430,6 +3459,8 @@ class MaaToolkit:
                         source="maa_copilot",
                     )
                     ledger.invalidate_fields(("sanity_cur", "lmd"), reason="maa_copilot_victory")
+                    if callable(getattr(ledger, "invalidate_depot", None)):
+                        ledger.invalidate_depot(reason="maa_copilot_victory")
                 else:
                     self.memory.record_cleared_stage(final_code, stars=stars if stars is not None else 0)
                 adj_fn = getattr(self.gamedata, "adjacent_main_stages", None)
@@ -3824,6 +3855,34 @@ class MaaToolkit:
             snap_data, img_b64, safety_err = self._post_nav_snapshot(t0)
             if safety_err is not None:
                 return safety_err
+            ledger = getattr(self.memory, "ledger", None)
+            if ledger is not None:
+                try:
+                    if norm_action in _GACHA_UTILITY_ACTIONS or norm_action == "free_recruit_event":
+                        ledger.invalidate_fields(("orundum",), reason=f"maa_utility:{norm_action}")
+                        if callable(getattr(ledger, "invalidate_depot", None)):
+                            ledger.invalidate_depot(reason=f"maa_utility:{norm_action}")
+                        if callable(getattr(ledger, "invalidate_roster", None)):
+                            ledger.invalidate_roster(reason=f"maa_utility:{norm_action}")
+                    elif norm_action in (
+                        "collect_mail",
+                        "synthesize_materials",
+                        "green_ticket_store",
+                        "yellow_ticket_store",
+                        "red_ticket_store",
+                        "sign_in_event",
+                        "mining_event",
+                        "orundum_event",
+                        "special_access_event",
+                    ):
+                        ledger.invalidate_fields(("lmd", "orundum", "originite"), reason=f"maa_utility:{norm_action}")
+                        if callable(getattr(ledger, "invalidate_depot", None)):
+                            ledger.invalidate_depot(reason=f"maa_utility:{norm_action}")
+                    elif norm_action == "raise_potential":
+                        if callable(getattr(ledger, "invalidate_roster", None)):
+                            ledger.invalidate_roster(reason="maa_utility:raise_potential")
+                except Exception:
+                    pass
             hint = "潜能提升完成，建议调用 maa_scan_box 更新干员档案。" if norm_action == "raise_potential" else ""
             return ToolResult(
                 ok=True,

@@ -787,6 +787,31 @@ class GameDataIndex:
             tiles=tiles,
         )
 
+    @staticmethod
+    def _is_optional_sub_stage(stage: dict[str, Any]) -> bool:
+        """Return True ONLY for optional side sub-stages (e.g. S3-1), never mandatory MAIN gates (e.g. S2-1..S2-12)."""
+        stage_id = _key(stage.get("stage_id", ""))
+        if not stage_id.startswith("sub_"):
+            return False
+        if "is_mandatory_sub" in stage:
+            return not bool(stage["is_mandatory_sub"])
+        return str(stage.get("stage_type") or "").upper() != "MAIN"
+
+    def stage_unlock_prereqs(self, stage_query: str) -> list[str]:
+        """Return canonical prerequisite stage codes from official ``unlock_stages`` metadata."""
+        stage = self.lookup_stage(stage_query)
+        if not isinstance(stage, dict):
+            return []
+        raw = stage.get("unlock_stages")
+        if not isinstance(raw, list):
+            return []
+        out: list[str] = []
+        for item in raw:
+            code = self.resolve_stage_code(str(item)) or str(item).strip()
+            if code and code not in out:
+                out.append(code)
+        return out
+
     def next_main_stage(
         self,
         cleared_codes: Iterable[str],
@@ -810,7 +835,7 @@ class GameDataIndex:
                 continue
             if not include_tutorials and stage.get("is_tutorial", False):
                 continue
-            if not include_sub and stage_id.startswith("sub_"):
+            if not include_sub and self._is_optional_sub_stage(stage):
                 continue
             return deepcopy(stage)
         return None
@@ -824,12 +849,11 @@ class GameDataIndex:
     ) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
         for stage in self._main_stages:
-            stage_id = _key(stage.get("stage_id", ""))
             if not include_story and stage.get("is_story_only", False):
                 continue
             if not include_tutorials and stage.get("is_tutorial", False):
                 continue
-            if not include_sub and stage_id.startswith("sub_"):
+            if not include_sub and self._is_optional_sub_stage(stage):
                 continue
             result.append(stage)
         return result

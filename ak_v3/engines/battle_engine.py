@@ -394,6 +394,8 @@ class TacticalBattleEngine:
                     source="battle_engine",
                 )
                 ledger.invalidate_fields(("sanity_cur", "lmd"), reason="battle_victory")
+                if callable(getattr(ledger, "invalidate_depot", None)):
+                    ledger.invalidate_depot(reason="battle_victory")
             else:
                 self.memory.record_cleared_stage(stage_code, stars=stars if stars is not None else 0)
         except Exception:

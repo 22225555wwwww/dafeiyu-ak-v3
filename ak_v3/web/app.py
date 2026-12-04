@@ -295,6 +295,11 @@ def _get_ledger_payload(app: FastAPI) -> dict[str, Any]:
                 "permits_ten": int(getattr(depot, "permits_ten", 0) or 0) if depot else 0,
                 "selector_tickets": list(getattr(depot, "selector_tickets", []) or []) if depot else [],
             },
+            "roster": {
+                "status": lsnap.roster_status,
+                "updated_at": lsnap.roster_updated_at,
+                "count": len(lsnap.roster),
+            },
             "audit": list(reversed(audits)),
         }
     except Exception:
@@ -528,6 +533,8 @@ def _build_default_stack(app: FastAPI) -> None:
             guard=app.state.guard,
             device_lock=app.state.device_lock,
             dataset_recorder=app.state.dataset_recorder,
+            memory=app.state.memory,
+            gamedata=gamedata,
         )
         battle_engine = TacticalBattleEngine(
             ctrl=app.state.ctrl,

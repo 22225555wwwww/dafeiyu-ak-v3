@@ -164,6 +164,8 @@ class UIToolkit:
         *,
         sleep_fn: Callable[[float], None] = time.sleep,
         dataset_recorder: Any = None,
+        memory: Any = None,
+        gamedata: Any = None,
     ) -> None:
         self.ctrl = ctrl
         self.perception = perception
@@ -172,11 +174,43 @@ class UIToolkit:
         self._sleep = sleep_fn
         self._sleep_fn = sleep_fn
         self._dataset_recorder = dataset_recorder
+        self.memory = memory
+        self.gamedata = gamedata
+        self._hud_reader: Any = None
 
         self._last_obs: PerceptionObservation | None = None
         self._last_frame: np.ndarray | None = None
         self._exhausted_keys: set[str] = set()
         self._no_effect_counts: dict[str, int] = {}
+
+    def _passive_sync_observation(self, frame: np.ndarray | None, obs: PerceptionObservation | None) -> None:
+        """Passively harvest HUD telemetry on HOME/TERMINAL/DEPOT/SHOP and auto-deploy on STAGE_DETAIL."""
+        if frame is None or obs is None or self.memory is None:
+            return
+        ledger = getattr(self.memory, "ledger", None)
+        if ledger is None:
+            return
+        scene = str(getattr(obs, "scene", "") or "").strip().upper()
+        if not scene:
+            return
+        if getattr(obs.signature, "is_dark_modal", False) or getattr(obs, "has_spotlight", False):
+            return
+        try:
+            if scene in ("HOME", "TERMINAL_MAIN", "DEPOT", "SHOP"):
+                if self._hud_reader is None:
+                    ocr = getattr(self.perception, "ocr", None)
+                    if ocr is None:
+                        return
+                    from ak_v3.perception.account_hud import AccountHUDReader
+
+                    self._hud_reader = AccountHUDReader(ocr)
+                self._hud_reader.passive_harvest(frame, scene=scene, ledger=ledger, min_interval_s=3.0)
+            elif scene == "STAGE_DETAIL" and self.gamedata is not None:
+                from ak_v3.perception.account_hud import harvest_stage_detail_auto_deploy
+
+                harvest_stage_detail_auto_deploy(obs, gamedata=self.gamedata, ledger=ledger)
+        except Exception:
+            pass
 
     def reset_cycle_state(self) -> None:
         """Clear soft anti-loop tracking at the start of a new agent cycle."""
@@ -187,6 +221,7 @@ class UIToolkit:
         """Sync marks from a battle overlay observation so immediate ``click_mark`` calls succeed."""
         self._last_obs = obs
         self._last_frame = frame
+        self._passive_sync_observation(frame, obs)
 
     def _lock_ctx(self, owner: str) -> AbstractContextManager[Any]:
         return nullcontext() if self.device_lock is None else self.device_lock.acquire(timeout_s=2.0, owner=owner)
@@ -251,6 +286,7 @@ class UIToolkit:
 
         self._last_obs = obs
         self._last_frame = frame
+        self._passive_sync_observation(frame, obs)
         return ToolResult(
             ok=True, code=ErrorCode.OK, data=_obs_to_data(obs),
             latency_ms=_elapsed_ms(t0), image_b64=_encode_b64(obs.annotated_jpeg),
@@ -550,6 +586,7 @@ class UIToolkit:
 
         self._last_obs = after_obs
         self._last_frame = after_frame
+        self._passive_sync_observation(after_frame, after_obs)
 
         data = _obs_to_data(after_obs)
         changed_flag = bool(g_delta >= 2.2 or (before_sig is not None and sig_sim < 0.82))

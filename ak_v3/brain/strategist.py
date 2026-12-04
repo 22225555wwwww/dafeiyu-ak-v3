@@ -948,6 +948,10 @@ class ArknightsStrategist:
         gacha_summary: dict[str, Any] | None = None,
         current_scene: str = "",
         recent_actions: Sequence[dict[str, Any]] = (),
+        depot_status: str = "",
+        depot_age: str = "",
+        roster_status: str = "",
+        roster_age: str = "",
     ) -> dict[str, Any]:
         """Build pure, decision-free Account Fact Card JSON for the Operational Brain."""
         depot = depot or DepotSnapshot()
@@ -1071,6 +1075,8 @@ class ArknightsStrategist:
             "unlocked_not_3star_resource_stages": unlocked_not_3star,
             "squad": {
                 "box_count": len(box),
+                "roster_status": roster_status or ("verified" if box else "unknown"),
+                "roster_age": roster_age,
                 "avg_eff_lv": squad.avg_effective_level,
                 "has_6star": squad.has_six_star,
                 "max_elite": squad.max_elite,
@@ -1079,6 +1085,9 @@ class ArknightsStrategist:
             },
             "depot": {
                 "scanned": bool(depot.updated_at),
+                "status": depot_status or ("verified" if depot.updated_at else "unknown"),
+                "age": depot_age,
+                "updated_at": depot.updated_at,
                 "total_exp": int(depot.total_exp or 0),
                 "permits_single": int(depot.permits_single or 0),
                 "permits_ten": int(depot.permits_ten or 0),
@@ -1127,6 +1136,10 @@ class ArknightsStrategist:
         gacha_reserve_orundum: int = 18000,
         gacha_max_pulls_per_banner: int = 10,
         gacha_summary: dict[str, Any] | None = None,
+        depot_status: str = "",
+        depot_age: str = "",
+        roster_status: str = "",
+        roster_age: str = "",
     ) -> StrategicPlan:
         """Compute pure-fact StrategicPlan & persist CampaignState for WebUI (no hardcoded actions)."""
         card = self.build_fact_card(
@@ -1148,6 +1161,10 @@ class ArknightsStrategist:
             gacha_reserve_orundum=gacha_reserve_orundum,
             gacha_max_pulls_per_banner=gacha_max_pulls_per_banner,
             gacha_summary=gacha_summary,
+            depot_status=depot_status,
+            depot_age=depot_age,
+            roster_status=roster_status,
+            roster_age=roster_age,
         )
         frontier = card.get("frontier") or []
         next_stage = str(frontier[0]["code"]) if frontier else (snapshot.current_main_stage or "0-1")

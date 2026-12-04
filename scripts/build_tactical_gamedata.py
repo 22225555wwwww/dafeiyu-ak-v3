@@ -774,19 +774,67 @@ def main() -> int:
         f"{len(mechanics_compact['devices'])} devices, {mech_path.stat().st_size / 1024:.1f} KB)"
     )
 
+    raw_stages = raw_stage_table.get("stages") or {}
+    raw_id_to_code = {
+        str(sid): str(sdata.get("code") or sid)
+        for sid, sdata in raw_stages.items()
+        if isinstance(sdata, dict)
+    }
+    rev_deps = {
+        str(sid): [
+            str(u.get("stageId") or "")
+            for u in (sdata.get("unlockCondition") or [])
+            if isinstance(u, dict) and u.get("stageId")
+        ]
+        for sid, sdata in raw_stages.items()
+        if isinstance(sdata, dict)
+    }
+    req_for_main: set[str] = set()
+    stack = [
+        str(sid)
+        for sid, sdata in raw_stages.items()
+        if isinstance(sdata, dict) and str(sid).startswith("main_") and not str(sid).endswith("#f#")
+    ]
+    while stack:
+        cur_sid = stack.pop()
+        for dep in rev_deps.get(cur_sid, ()):
+            if dep and dep not in req_for_main:
+                req_for_main.add(dep)
+                stack.append(dep)
+
     desc_updated = 0
+    unlock_updated = 0
     for code, meta in stages_compact.items():
         sid = str(meta.get("stage_id") or "")
         desc = stage_descs.get(sid, "")
         if desc and meta.get("description") != desc:
             meta["description"] = desc
             desc_updated += 1
-    if desc_updated:
+        sdata = raw_stages.get(sid)
+        if isinstance(sdata, dict):
+            ucs = [
+                raw_id_to_code.get(str(u.get("stageId") or ""), str(u.get("stageId") or ""))
+                for u in (sdata.get("unlockCondition") or [])
+                if isinstance(u, dict) and u.get("stageId")
+            ]
+            ucs = [c for c in ucs if c]
+            if ucs and meta.get("unlock_stages") != ucs:
+                meta["unlock_stages"] = ucs
+                unlock_updated += 1
+            if sid.startswith("sub_"):
+                is_mand = (sid in req_for_main) or (sdata.get("stageType") == "MAIN")
+                if meta.get("is_mandatory_sub") != bool(is_mand):
+                    meta["is_mandatory_sub"] = bool(is_mand)
+                    unlock_updated += 1
+    if desc_updated or unlock_updated:
         (data_dir / "stages_compact.json").write_text(
             json.dumps(stages_compact, ensure_ascii=False, separators=(",", ":")),
             encoding="utf-8",
         )
-        print(f"    Enriched {data_dir / 'stages_compact.json'} with {desc_updated} stage descriptions")
+        print(
+            f"    Enriched {data_dir / 'stages_compact.json'} "
+            f"(descriptions={desc_updated}, unlock_meta={unlock_updated})"
+        )
 
     print("3/4 Fetching enemy_database.json ...")
     raw_enemy_db = _fetch_json(f"{GAMEDATA_BASE}/levels/enemydata/enemy_database.json")

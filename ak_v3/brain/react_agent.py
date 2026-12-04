@@ -81,7 +81,7 @@ _MUTATING_TOOL_NAMES = frozenset(
 _RESCUE_SAFE_SCENES = frozenset({"HOME", "TERMINAL_MAIN", "STAGE_MAP", "STAGE_DETAIL"})
 _HOME_OCR_MARKERS = ("干员", "编队", "基建", "采购中心", "任务")
 _VICTORY_RESULT_SCENES = frozenset({"BATTLE_RESULT", "VICTORY_3STAR", "VICTORY_SUB3"})
-_VICTORY_OCR_MARKERS = ("行动结束", "行动完成", "作战成功", "任务完成", "MISSION ACCOMPLISHED")
+_VICTORY_OCR_MARKERS = ("行动结束", "行动完成", "作战成功", "MISSION ACCOMPLISHED")
 _DEFEAT_OCR_MARKERS = ("行动失败", "任务失败", "作战失败", "演习失败", "理智返还", "DEFEAT")
 _STAGE_CODE_CANDIDATE_RE = re.compile(r"\b(?:TR-\d+|LS-\d+|CE-\d+|AP-\d+|CA-\d+|SK-\d+|OF-\d+|[SH]?\d+-\d+)\b", re.IGNORECASE)
 
@@ -118,24 +118,22 @@ def _extract_rescue_victory_info(
 
     resolved_stage = ""
     lookup_fn = getattr(gamedata, "lookup_stage", None)
-    for source_text in [*ocr_lines, str(data.get("stage_code") or ""), fallback_stage]:
+    # Anti-fabrication guard: require direct on-screen OCR or explicit battle stage_code evidence;
+    # NEVER credit a speculative frontier fallback_stage when the settlement frame lacks a stage code!
+    for source_text in [*ocr_lines, str(data.get("stage_code") or "")]:
         if not source_text:
             continue
         for match in _STAGE_CODE_CANDIDATE_RE.finditer(source_text):
             tok = match.group(0).upper()
             if callable(lookup_fn):
                 row = lookup_fn(tok)
-                if isinstance(row, dict) and row.get("code"):
+                if isinstance(row, dict) and row.get("code") and not row.get("is_story_only"):
                     resolved_stage = str(row["code"])
                     break
             elif not resolved_stage:
                 resolved_stage = tok
         if resolved_stage:
             break
-    if not resolved_stage and fallback_stage and callable(lookup_fn):
-        row = lookup_fn(fallback_stage)
-        if isinstance(row, dict) and row.get("code"):
-            resolved_stage = str(row["code"])
 
     stars: int | None = None
     explicit_stars = data.get("stars")
@@ -602,14 +600,23 @@ class DafeiyuReActAgent:
         """Build (100% STATIC Prefix-Cache system prompt, dynamic Fact Card + auto-KB user message)."""
         read_ledger_fn = getattr(self.memory, "read_ledger_snapshot", None)
         ledger_snap = read_ledger_fn() if callable(read_ledger_fn) else None
+        depot_status = ""
+        depot_age = ""
+        roster_status = ""
+        roster_age = ""
         if ledger_snap is not None:
             snap = ledger_snap.to_account_snapshot()
+            brief = ledger_snap.to_brief_dict()
             box = [dict(r) for r in ledger_snap.roster]
             cleared_stages = ledger_snap.cleared_stage_codes()
             cleared_3star = ledger_snap.auto_deploy_codes()
             quarantined_fields = set(ledger_snap.quarantined_fields)
             stale_fields = set(ledger_snap.stale_fields)
             server = ledger_snap.server
+            depot_status = str(ledger_snap.depot_status or "")
+            depot_age = str(brief.get("depot_age") or "")
+            roster_status = str(ledger_snap.roster_status or "")
+            roster_age = str(brief.get("roster_age") or "")
         else:
             snap = self.memory.get_snapshot()
             box = self.memory.get_box()
@@ -730,6 +737,10 @@ class DafeiyuReActAgent:
                     gacha_reserve_orundum=gacha_reserve_orundum,
                     gacha_max_pulls_per_banner=gacha_max_pulls_per_banner,
                     gacha_summary=gacha_summary,
+                    depot_status=depot_status,
+                    depot_age=depot_age,
+                    roster_status=roster_status,
+                    roster_age=roster_age,
                 )
                 fact_card = dict(plan.fact_card) if isinstance(plan.fact_card, dict) else {}
                 fact_card["scene"] = current_scene or fact_card.get("scene") or "UNKNOWN"
@@ -784,6 +795,37 @@ class DafeiyuReActAgent:
             lessons=lessons,
         )
         return static_sys, user_msg
+
+    def _build_live_ledger_delta(self) -> dict[str, Any] | None:
+        """Build compact live ledger summary injected after mutating tools within a strategic cycle."""
+        read_fn = getattr(self.memory, "read_ledger_snapshot", None)
+        if not callable(read_fn):
+            return None
+        try:
+            lsnap = read_fn()
+            brief = lsnap.to_brief_dict()
+            get_depot = getattr(self.memory, "get_depot", None)
+            depot = get_depot() if callable(get_depot) else None
+            return {
+                "revision": lsnap.revision,
+                "stage": brief["current_main_stage"],
+                "stage_tag": brief["stage_tag"],
+                "doctor_lv": brief["doctor_level"],
+                "sanity": brief["sanity"],
+                "lmd": brief["lmd"],
+                "orundum": brief["orundum"],
+                "box_count": brief["box_count"],
+                "has_6star": any(int(r.get("rarity", 0) or 0) >= 6 for r in lsnap.roster),
+                "roster_status": brief.get("roster_status", lsnap.roster_status),
+                "depot_status": brief.get("depot_status", lsnap.depot_status),
+                "depot_exp": int(getattr(depot, "total_exp", 0) or 0) if depot else 0,
+                "permits_single": int(getattr(depot, "permits_single", 0) or 0) if depot else 0,
+                "permits_ten": int(getattr(depot, "permits_ten", 0) or 0) if depot else 0,
+                "stale_fields": list(brief.get("stale_fields") or []),
+                "auto_deploy_count": brief.get("auto_deploy_count", 0),
+            }
+        except Exception:
+            return None
 
     def _build_strategic_prompt(
         self,
@@ -1208,10 +1250,6 @@ class DafeiyuReActAgent:
                 st_res = getattr(st, "result", None)
                 if st_res is not None:
                     _track_rescue_victory_data(getattr(st_res, "data", None))
-                dec = getattr(st, "decision", None)
-                dec_scene = str(getattr(dec, "scene", "") or "").strip()
-                if dec_scene in _VICTORY_RESULT_SCENES:
-                    _track_rescue_victory_data({"scene": dec_scene})
             last_res = getattr(rep, "last_result", None)
             if last_res is not None:
                 _track_rescue_victory_data(getattr(last_res, "data", None))
@@ -1231,6 +1269,8 @@ class DafeiyuReActAgent:
                     source="rescue_settlement",
                 )
                 ledger.invalidate_fields(("sanity_cur", "lmd"), reason="rescue_victory")
+                if callable(getattr(ledger, "invalidate_depot", None)):
+                    ledger.invalidate_depot(reason="rescue_victory")
             else:
                 self.memory.record_cleared_stage(
                     victory_stage_code,
@@ -1796,11 +1836,18 @@ class DafeiyuReActAgent:
                     if tool_name == "update_account_state" and str((result.data or {}).get("cleared_stage") or "").strip():
                         recorded_clear_in_cycle = True
                     _track_rescue_victory_data(result.data)
+                serialized_result = result
+                if mode == "strategic" and tool_name in _MUTATING_TOOL_NAMES:
+                    live_delta = self._build_live_ledger_delta()
+                    if live_delta is not None:
+                        merged_data = dict(result.data) if isinstance(result.data, dict) else {}
+                        merged_data["live_ledger"] = live_delta
+                        serialized_result = result.model_copy(update={"data": merged_data})
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc["id"],
-                        "content": _serialize_tool_result(result),
+                        "content": _serialize_tool_result(serialized_result),
                     }
                 )
                 if mode != "strategic" and result.image_b64:

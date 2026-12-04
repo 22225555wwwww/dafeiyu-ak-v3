@@ -13,7 +13,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import logging
 import re
+import threading
 import time
 from typing import Any
 import unicodedata
@@ -23,6 +25,17 @@ import numpy as np
 
 from ak_v3.contracts import SCREEN_HEIGHT, SCREEN_WIDTH
 from ak_v3.perception.spotlight import analyze_frame_lighting
+
+logger = logging.getLogger(__name__)
+
+# Tighter inner digit sub-ROI inside HOME circular Doctor Level badge (excludes tiny "LV" & EXP ring).
+_HOME_DOCTOR_LV_INNER_ROI: tuple[int, int, int, int] = (68, 292, 156, 358)
+_STAGE_DETAIL_HEADER_X_MIN = 720
+_STAGE_DETAIL_HEADER_Y_MAX = 260
+_STAGE_CODE_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(PR-[A-D]-[12]|(?:TR|LS|CE|AP|CA|SK|OF)-\d+|(?:EX|MO|JT|R|M|H|S)?\d+-\d+)(?![A-Za-z0-9-])",
+    re.IGNORECASE,
+)
 
 # Standard 1280x720 Arknights UI resource bar ROIs (x1, y1, x2, y2).
 _TOP_RESOURCE_ROIS: dict[str, dict[str, tuple[int, int, int, int]]] = {
@@ -159,6 +172,13 @@ def parse_doctor_level(text: str) -> int | None:
     if clean.isdigit():
         lv = int(clean)
         return lv if 1 <= lv <= 120 else None
+    # Tolerate OCR ring noise around a single unambiguous level integer (e.g. "L V 6" or "6 ."),
+    # while rejecting ratios ("6/166"), timestamps ("14:06"), or multi-number strings ("6 12").
+    if not any(sep in clean for sep in ("/", "／", ":", "：", "-", ".")):
+        nums = re.findall(r"\d+", clean)
+        if len(nums) == 1:
+            lv = int(nums[0])
+            return lv if 1 <= lv <= 120 else None
     return None
 
 
@@ -171,6 +191,7 @@ class AccountTelemetryReading:
     rejected_reason: str = ""
     account_fingerprint: str = ""
     current_main_stage: str = ""
+    missing_fields: tuple[str, ...] = ()
 
 
 class AccountHUDReader:
@@ -179,44 +200,103 @@ class AccountHUDReader:
     def __init__(self, ocr_engine: Any = None, *, sleep_fn: Callable[[float], None] = time.sleep) -> None:
         self.ocr = ocr_engine
         self._sleep = sleep_fn
+        self._passive_lock = threading.Lock()
+        self._last_passive_at: dict[str, float] = {}
+        self._last_passive_stage: str = ""
 
-    def _ocr_roi_text(self, frame_720: np.ndarray, roi: tuple[int, int, int, int]) -> tuple[str, float]:
+    def _recognize_patch_direct(
+        self,
+        frame_720: np.ndarray,
+        roi: tuple[int, int, int, int],
+        *,
+        is_number: bool = False,
+    ) -> tuple[str, float]:
         if self.ocr is None:
             return "", 0.0
-        det_fn = getattr(self.ocr, "detect_and_recognize", None)
-        if callable(det_fn) and getattr(self.ocr, "ready", True) is not False:
-            items = det_fn(frame_720, max_boxes=8, min_score=0.45, roi=roi)
-            if isinstance(items, list):
-                valid = [
-                    it
-                    for it in items
-                    if isinstance(it, dict) and str(it.get("text") or "").strip()
-                ]
-                if not valid:
-                    return "", 0.0
-                joined = " ".join(str(it["text"]).strip() for it in valid)
-                min_conf = min(float(it.get("confidence", 0.0) or 0.0) for it in valid)
-                return joined, min_conf
         x1, y1, x2, y2 = roi
         patch = frame_720[y1:y2, x1:x2]
         if patch.size == 0:
             return "", 0.0
         rec_fn = getattr(self.ocr, "recognize_crop", None) or getattr(self.ocr, "ocr_patch", None)
-        if callable(rec_fn):
+        if not callable(rec_fn):
+            return "", 0.0
+        try:
+            res = rec_fn(patch, is_number=is_number) if is_number else rec_fn(patch)
+        except TypeError:
             res = rec_fn(patch)
-            if isinstance(res, tuple) and len(res) >= 2:
-                return str(res[0] or ""), float(res[1] or 0.0)
-            if isinstance(res, dict):
-                return str(res.get("text") or ""), float(res.get("confidence") or 0.0)
-            return str(res or ""), 0.85
-        read_fn = getattr(self.ocr, "read_rois", None)
-        if callable(read_fn):
-            res_map = read_fn(frame_720, {"target": roi})
-            if isinstance(res_map, dict) and "target" in res_map:
-                entry = res_map["target"]
-                if isinstance(entry, tuple):
-                    return str(entry[0] or ""), float(entry[1] or 0.0)
-                return str(entry or ""), 0.85
+        if isinstance(res, tuple) and len(res) >= 2:
+            return str(res[0] or ""), float(res[1] or 0.0)
+        if isinstance(res, dict):
+            return str(res.get("text") or ""), float(res.get("confidence") or 0.0)
+        return str(res or ""), 0.85
+
+    def _iter_roi_candidates(
+        self,
+        frame_720: np.ndarray,
+        roi: tuple[int, int, int, int],
+        *,
+        key: str = "",
+    ):
+        """Lazily yield ordered ``(text, confidence)`` candidates; stops calling fallback OCR once parsed."""
+        if self.ocr is None:
+            return
+        yielded_any = False
+        det_fn = getattr(self.ocr, "detect_and_recognize", None)
+        if callable(det_fn) and getattr(self.ocr, "ready", True) is not False:
+            items = det_fn(frame_720, max_boxes=8, min_score=0.45, roi=roi)
+            if isinstance(items, list):
+                valid = [
+                    (str(it["text"]).strip(), float(it.get("confidence", 0.0) or 0.0))
+                    for it in items
+                    if isinstance(it, dict) and str(it.get("text") or "").strip()
+                ]
+                strong = [(t, c) for t, c in valid if c >= 0.55]
+                if strong:
+                    joined = " ".join(t for t, _ in strong)
+                    min_c = min(c for _, c in strong)
+                    yielded_any = True
+                    yield (joined, min_c)
+                    if len(strong) > 1:
+                        for t, c in sorted(strong, key=lambda pair: pair[1], reverse=True):
+                            yield (t, c)
+                elif valid:
+                    yielded_any = True
+                    yield (" ".join(t for t, _ in valid), min(c for _, c in valid))
+
+        # Lazy direct-crop fallback: only runs if DBNet returned nothing parseable.
+        if key == "doctor_level":
+            for sub_roi, num_flag in (
+                (roi, False),
+                (_HOME_DOCTOR_LV_INNER_ROI, True),
+                (roi, True),
+            ):
+                t, c = self._recognize_patch_direct(frame_720, sub_roi, is_number=num_flag)
+                if t:
+                    yielded_any = True
+                    yield (t, c)
+        else:
+            is_num_key = key == "sanity_cur"
+            t, c = self._recognize_patch_direct(frame_720, roi, is_number=is_num_key)
+            if t:
+                yielded_any = True
+                yield (t, c)
+
+        if not yielded_any:
+            read_fn = getattr(self.ocr, "read_rois", None)
+            if callable(read_fn):
+                res_map = read_fn(frame_720, {"target": roi})
+                if isinstance(res_map, dict) and "target" in res_map:
+                    entry = res_map["target"]
+                    if isinstance(entry, tuple):
+                        t, c = str(entry[0] or ""), float(entry[1] or 0.0)
+                    else:
+                        t, c = str(entry or ""), 0.85
+                    if t:
+                        yield (t, c)
+
+    def _ocr_roi_text(self, frame_720: np.ndarray, roi: tuple[int, int, int, int]) -> tuple[str, float]:
+        for cand in self._iter_roi_candidates(frame_720, roi):
+            return cand
         return "", 0.0
 
     def read_frame(
@@ -257,51 +337,77 @@ class AccountHUDReader:
         min_conf = _SCENE_CONFIDENCE.get(norm_scene, 0.8)
         fingerprint = ""
         home_stage = ""
+        missing_fields: list[str] = []
 
         for key, roi in rois.items():
-            text, ocr_conf = self._ocr_roi_text(frame_720, roi)
-            if not text or ocr_conf < 0.55:
-                continue
-            if key == "uid":
-                uid = parse_doctor_uid(text)
-                if uid:
-                    fingerprint = uid
-                continue
-            if key == "current_main_stage":
-                stg = parse_home_main_stage(text)
-                if stg:
-                    home_stage = stg
-                    min_conf = min(min_conf, ocr_conf)
-                continue
-            min_conf = min(min_conf, ocr_conf)
-            if key == "sanity":
-                pair = parse_sanity_ratio(text)
-                if pair is not None:
-                    parsed["sanity_cur"], parsed["sanity_max"] = pair
-            elif key == "sanity_cur":
-                cur_val = parse_sanity_cur(text)
-                if cur_val is not None:
-                    parsed["sanity_cur"] = cur_val
-                else:
+            matched = False
+            for text, ocr_conf in self._iter_roi_candidates(frame_720, roi, key=key):
+                if not text or ocr_conf < 0.55:
+                    continue
+                if key == "uid":
+                    uid = parse_doctor_uid(text)
+                    if uid:
+                        fingerprint = uid
+                        matched = True
+                        break
+                    continue
+                if key == "current_main_stage":
+                    stg = parse_home_main_stage(text)
+                    if stg:
+                        home_stage = stg
+                        min_conf = min(min_conf, ocr_conf)
+                        matched = True
+                        break
+                    continue
+                if key == "sanity":
                     pair = parse_sanity_ratio(text)
                     if pair is not None:
                         parsed["sanity_cur"], parsed["sanity_max"] = pair
-            elif key == "sanity_max":
-                max_val = parse_sanity_max_pill(text)
-                if max_val is not None:
-                    parsed["sanity_max"] = max_val
-                else:
+                        min_conf = min(min_conf, ocr_conf)
+                        matched = True
+                        break
+                elif key == "sanity_cur":
+                    cur_val = parse_sanity_cur(text)
+                    if cur_val is not None:
+                        parsed["sanity_cur"] = cur_val
+                        min_conf = min(min_conf, ocr_conf)
+                        matched = True
+                        break
                     pair = parse_sanity_ratio(text)
                     if pair is not None:
                         parsed["sanity_cur"], parsed["sanity_max"] = pair
-            elif key == "doctor_level":
-                lv = parse_doctor_level(text)
-                if lv is not None:
-                    parsed["doctor_level"] = lv
-            elif key in ("lmd", "orundum", "originite"):
-                amt = parse_currency_amount(text)
-                if amt is not None:
-                    parsed[key] = amt
+                        min_conf = min(min_conf, ocr_conf)
+                        matched = True
+                        break
+                elif key == "sanity_max":
+                    max_val = parse_sanity_max_pill(text)
+                    if max_val is not None:
+                        parsed["sanity_max"] = max_val
+                        min_conf = min(min_conf, ocr_conf)
+                        matched = True
+                        break
+                    pair = parse_sanity_ratio(text)
+                    if pair is not None:
+                        parsed["sanity_cur"], parsed["sanity_max"] = pair
+                        min_conf = min(min_conf, ocr_conf)
+                        matched = True
+                        break
+                elif key == "doctor_level":
+                    lv = parse_doctor_level(text)
+                    if lv is not None:
+                        parsed["doctor_level"] = lv
+                        min_conf = min(min_conf, ocr_conf)
+                        matched = True
+                        break
+                elif key in ("lmd", "orundum", "originite"):
+                    amt = parse_currency_amount(text)
+                    if amt is not None:
+                        parsed[key] = amt
+                        min_conf = min(min_conf, ocr_conf)
+                        matched = True
+                        break
+            if not matched and key != "uid":
+                missing_fields.append(key)
 
         if not parsed and not home_stage:
             return AccountTelemetryReading(
@@ -310,6 +416,7 @@ class AccountHUDReader:
                 frame_seq=frame_seq,
                 rejected_reason="no_valid_fields_parsed",
                 account_fingerprint=fingerprint,
+                missing_fields=tuple(missing_fields),
             )
         return AccountTelemetryReading(
             scene=norm_scene,
@@ -318,7 +425,78 @@ class AccountHUDReader:
             fields=parsed,
             account_fingerprint=fingerprint,
             current_main_stage=home_stage,
+            missing_fields=tuple(missing_fields),
         )
+
+    def passive_harvest(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        scene: str,
+        ledger: Any,
+        frame_seq: int = 0,
+        min_interval_s: float = 3.0,
+    ) -> dict[str, Any] | None:
+        """Zero-cost throttled telemetry harvest whenever perception sees HOME/TERMINAL/DEPOT/SHOP."""
+        norm_scene = str(scene or "").strip().upper()
+        if ledger is None or norm_scene not in _TOP_RESOURCE_ROIS:
+            return None
+        now_m = time.monotonic()
+        with self._passive_lock:
+            last_t = self._last_passive_at.get(norm_scene, 0.0)
+            if min_interval_s > 0 and (now_m - last_t) < min_interval_s:
+                return None
+            self._last_passive_at[norm_scene] = now_m
+
+        reading = self.read_frame(frame_bgr, scene=norm_scene, frame_seq=frame_seq)
+        if reading.rejected_reason or (not reading.fields and not reading.current_main_stage):
+            return None
+
+        src = f"passive_hud:{norm_scene.lower()}"
+        conf = min(0.85, float(reading.confidence or 0.75))
+        out: dict[str, Any] = {"ok": True, "scene": norm_scene, "source": src}
+        if reading.fields:
+            res = ledger.commit_telemetry(
+                doctor_level=reading.fields.get("doctor_level"),
+                sanity_cur=reading.fields.get("sanity_cur"),
+                sanity_max=reading.fields.get("sanity_max"),
+                lmd=reading.fields.get("lmd"),
+                orundum=reading.fields.get("orundum"),
+                originite=reading.fields.get("originite"),
+                source=src,
+                confidence=conf,
+                frame_seq=frame_seq,
+            )
+            out.update(res)
+
+        if reading.current_main_stage and norm_scene == "HOME":
+            reconcile_stage = ""
+            with self._passive_lock:
+                if self._last_passive_stage == reading.current_main_stage:
+                    reconcile_stage = reading.current_main_stage
+                else:
+                    self._last_passive_stage = reading.current_main_stage
+            if reconcile_stage:
+                reconcile_fn = getattr(ledger, "reconcile_main_stage", None)
+                if callable(reconcile_fn):
+                    rec_res = reconcile_fn(
+                        reconcile_stage,
+                        source=src,
+                        confidence=conf,
+                        frame_seq=frame_seq,
+                        reason="passive_home_two_frame_consensus",
+                    )
+                    if rec_res.get("ok"):
+                        out["reconciled_stage"] = rec_res.get("current_main_stage", reconcile_stage)
+                    else:
+                        out["reconcile_error"] = str(rec_res.get("error") or "")
+
+        if reading.account_fingerprint and callable(getattr(ledger, "ensure_account_fingerprint", None)):
+            try:
+                ledger.ensure_account_fingerprint(reading.account_fingerprint, source=src)
+            except Exception:
+                pass
+        return out
 
     def capture_consensus_telemetry(
         self,
@@ -360,6 +538,11 @@ class AccountHUDReader:
             for k, v in r2.fields.items()
             if k in r1.fields and r1.fields[k] == v
         }
+        disagreed = sorted(
+            k for k in (set(r1.fields) | set(r2.fields))
+            if k not in agreed
+        )
+        missing = sorted(set(r1.missing_fields) & set(r2.missing_fields))
         agreed_stage = (
             r2.current_main_stage
             if (r1.current_main_stage and r1.current_main_stage == r2.current_main_stage)
@@ -386,6 +569,15 @@ class AccountHUDReader:
                 device_op_seq=op_seq,
             )
 
+        res = dict(res)
+        if disagreed:
+            res["disagreed_fields"] = disagreed
+            logger.warning("AccountHUDReader(%s) two-frame disagreement on fields: %s", r2.scene, disagreed)
+        if missing:
+            res["missing_fields"] = missing
+            if "doctor_level" in missing and r2.scene == "HOME":
+                logger.warning("AccountHUDReader(HOME) failed to parse doctor_level on both frames")
+
         if agreed_stage:
             reconcile_fn = getattr(ledger, "reconcile_main_stage", None)
             if callable(reconcile_fn):
@@ -398,13 +590,16 @@ class AccountHUDReader:
                     device_op_seq=op_seq,
                     reason="home_hud_consensus",
                 )
-                res = dict(res)
                 if rec_res.get("ok"):
                     res["ok"] = True
                     res["reconciled_stage"] = rec_res.get("current_main_stage", agreed_stage)
                     res["retracted_stages"] = list(rec_res.get("retracted_stages") or [])
                     if "revision" in rec_res:
                         res["revision"] = rec_res["revision"]
+                else:
+                    rec_err = str(rec_res.get("error") or "reconcile_main_stage rejected")
+                    res["reconcile_error"] = rec_err
+                    logger.warning("AccountHUDReader(%s) reconcile_main_stage(%r) failed: %s", r2.scene, agreed_stage, rec_err)
             else:
                 res = ledger.commit_telemetry(
                     current_main_stage=agreed_stage,
@@ -429,3 +624,69 @@ class AccountHUDReader:
             res["account_fingerprint"] = r2.account_fingerprint
             res["fingerprint_status"] = fp_res.get("status", "")
         return res
+
+
+def harvest_stage_detail_auto_deploy(
+    obs: Any,
+    *,
+    gamedata: Any,
+    ledger: Any,
+) -> dict[str, Any] | None:
+    """Passively upgrade ``stage_facts`` to 3★/auto-deploy when ``STAGE_DETAIL`` shows enabled PRTS proxy."""
+    if obs is None or gamedata is None or ledger is None:
+        return None
+    if str(getattr(obs, "scene", "") or "").strip().upper() != "STAGE_DETAIL":
+        return None
+    sig = getattr(obs, "signature", None)
+    if getattr(sig, "is_dark_modal", False) or getattr(obs, "has_spotlight", False):
+        return None
+
+    ocr_lines = [str(ln or "").strip() for ln in (getattr(obs, "ocr_lines", ()) or ()) if str(ln or "").strip()]
+    ocr_blob = " ".join(ocr_lines)
+    if any(tok in ocr_blob for tok in ("未解锁", "锁定", "无法使用代理")):
+        return None
+
+    marks = list(getattr(obs, "marks", ()) or ())
+    has_proxy_on = any(
+        str(getattr(m, "ui_class", "") or "") == "proxy_checkbox_on"
+        and float(getattr(m, "confidence", 0.0) or 0.0) >= 0.72
+        and not bool(getattr(m, "dimmed", False))
+        for m in marks
+    )
+    if not has_proxy_on:
+        return None
+
+    lookup_fn = getattr(gamedata, "lookup_stage", None)
+    if not callable(lookup_fn):
+        return None
+
+    stage_code = ""
+    for m in marks:
+        cx = int(getattr(m, "cx", 0) or 0)
+        cy = int(getattr(m, "cy", 999) or 999)
+        txt = str(getattr(m, "text", "") or "").strip()
+        if not txt or cx < _STAGE_DETAIL_HEADER_X_MIN or cy > _STAGE_DETAIL_HEADER_Y_MAX:
+            continue
+        match = _STAGE_CODE_TOKEN_RE.search(txt)
+        if match:
+            row = lookup_fn(match.group(1).upper())
+            if isinstance(row, dict) and row.get("code") and not row.get("is_story_only"):
+                stage_code = str(row["code"])
+                break
+    if not stage_code:
+        return None
+
+    try:
+        snap = ledger.read_snapshot()
+        if stage_code.upper() in {c.upper() for c in snap.auto_deploy_codes()}:
+            return None
+        return ledger.commit_stage_result(
+            stage_code=stage_code,
+            victory=True,
+            stars=3,
+            used_support=False,
+            is_drill=False,
+            source="stage_detail_auto_deploy",
+        )
+    except Exception:
+        return None

@@ -66,6 +66,18 @@ _SCALAR_INT_FIELDS: frozenset[str] = frozenset(
     }
 )
 _ALL_SCALAR_FIELDS: frozenset[str] = _SCALAR_INT_FIELDS | frozenset({"current_main_stage"})
+_FIELD_TTL_SECONDS: dict[str, int] = {
+    "sanity_cur": 1800,
+    "lmd": 1800,
+    "orundum": 3600,
+    "current_main_stage": 3600,
+    "doctor_level": 21600,
+    "sanity_max": 21600,
+    "originite": 21600,
+}
+_DEPOT_TTL_SECONDS: int = 21600
+_ROSTER_TTL_SECONDS: int = 21600
+_PRECISE_LMD_PROTECT_WINDOW_S: int = 900
 _DEFAULT_AP_OFFSETS: tuple[int, ...] = (0, 45, 75)
 _DEFAULT_BASE_AP_TUPLE: tuple[int, ...] = (82, 84, 86, 88, 90, *range(91, 136))
 _DEFAULT_MAX_AP_SET: frozenset[int] = frozenset(
@@ -189,6 +201,8 @@ class LedgerSnapshot:
     depot_items: tuple[dict[str, Any], ...] = ()
     depot_status: str = "unknown"
     depot_updated_at: str = ""
+    roster_status: str = "unknown"
+    roster_updated_at: str = ""
     estimated_sanity_cur: int = -1
     quarantined_fields: frozenset[str] = frozenset()
     stale_fields: frozenset[str] = frozenset()
@@ -214,7 +228,7 @@ class LedgerSnapshot:
         timestamps = [
             rec.verified_at
             for rec in self.fields.values()
-            if rec.verified_at and rec.status in ("verified", "estimated")
+            if rec.verified_at and rec.status in ("verified", "estimated", "stale")
         ]
         updated_at = max(timestamps) if timestamps else ""
         return AccountSnapshot(
@@ -290,6 +304,10 @@ class LedgerSnapshot:
             "quarantined_fields": sorted(self.quarantined_fields),
             "stale_fields": sorted(self.stale_fields),
             "box_count": len(self.roster),
+            "roster_status": self.roster_status,
+            "roster_age": _age_label(self.roster_updated_at, dt_now),
+            "depot_status": self.depot_status,
+            "depot_age": _age_label(self.depot_updated_at, dt_now),
             "verified_3star_count": len(self.verified_3star_codes()),
             "auto_deploy_count": len(self.auto_deploy_codes()),
         }
@@ -858,6 +876,10 @@ class AccountLedgerService:
                         ),
                     )
 
+                if raw_box:
+                    self._set_meta(self._conn, "roster_status", "verified")
+                    self._set_meta(self._conn, "roster_updated_at", now_s)
+
         # 4. depot_inventory.json -> depot_facts
         depot_path = self.base_dir / "depot_inventory.json"
         if depot_path.is_file():
@@ -1165,6 +1187,47 @@ class AccountLedgerService:
                 )
             return rev
 
+    def invalidate_depot(self, *, reason: str = "state_mutation") -> int:
+        """Mark depot inventory stale immediately after rewards, farming, gacha, or training."""
+        with self._tx(write=True) as conn:
+            cur_status = self._meta_str(conn, "depot_status", "unknown")
+            rev = self._meta_int(conn, "revision", 0)
+            if cur_status in ("verified", "estimated"):
+                epoch = self._meta_int(conn, "account_epoch", 1)
+                rev = self._bump_revision(conn)
+                self._set_meta(conn, "depot_status", "stale")
+                self._audit(
+                    conn,
+                    revision=rev,
+                    epoch=epoch,
+                    action="invalidate_depot",
+                    decision="stale_marked",
+                    reason=reason,
+                    payload={"previous_status": cur_status},
+                )
+            return rev
+
+    def invalidate_roster(self, *, reason: str = "state_mutation") -> int:
+        """Mark operator box stale immediately after gacha, recruit, or external training."""
+        with self._tx(write=True) as conn:
+            cur_status = self._meta_str(conn, "roster_status", "unknown")
+            has_rows = conn.execute("SELECT 1 FROM roster_facts LIMIT 1").fetchone() is not None
+            rev = self._meta_int(conn, "revision", 0)
+            if cur_status in ("verified", "estimated") or (cur_status == "unknown" and has_rows):
+                epoch = self._meta_int(conn, "account_epoch", 1)
+                rev = self._bump_revision(conn)
+                self._set_meta(conn, "roster_status", "stale")
+                self._audit(
+                    conn,
+                    revision=rev,
+                    epoch=epoch,
+                    action="invalidate_roster",
+                    decision="stale_marked",
+                    reason=reason,
+                    payload={"previous_status": cur_status},
+                )
+            return rev
+
     def commit_box_scan(
         self,
         operators: Sequence[dict[str, Any]],
@@ -1314,6 +1377,8 @@ class AccountLedgerService:
                         rev,
                     ),
                 )
+            self._set_meta(conn, "roster_status", "verified")
+            self._set_meta(conn, "roster_updated_at", now_s)
             if idempotency_key:
                 conn.execute(
                     "INSERT OR IGNORE INTO idempotency_keys(idempotency_key, account_epoch, committed_revision, created_at) "
@@ -1339,6 +1404,7 @@ class AccountLedgerService:
         *,
         new_elite: int | None = None,
         new_level: int | None = None,
+        new_skill_level: int | None = None,
         source: str = "local_raise",
     ) -> dict[str, Any]:
         """Update single operator progression incrementally without clobbering others."""
@@ -1351,16 +1417,27 @@ class AccountLedgerService:
             if row is None:
                 return {"ok": False, "error": f"operator {clean_name!r} not in roster"}
             cur_e, cur_lv = int(row["elite"]), int(row["level"])
+            cur_sk = int(row["skill_level"]) if row["skill_level"] is not None else None
             tgt_e = cur_e if new_elite is None else int(new_elite)
-            tgt_lv = cur_lv if new_level is None else int(new_level)
+            # Promoting in Arknights always resets operator level to 1 unless caller specifies post-promo level.
+            if new_level is not None:
+                tgt_lv = int(new_level)
+            elif tgt_e > cur_e:
+                tgt_lv = 1
+            else:
+                tgt_lv = cur_lv
+            tgt_sk = cur_sk if new_skill_level is None else max(int(cur_sk or 1), int(new_skill_level))
             if (tgt_e, tgt_lv) < (cur_e, cur_lv):
                 return {"ok": False, "error": f"operator regression denied: {(cur_e, cur_lv)} -> {(tgt_e, tgt_lv)}"}
             rev = self._bump_revision(conn)
             epoch = self._meta_int(conn, "account_epoch", 1)
             conn.execute(
-                "UPDATE roster_facts SET elite=?, level=?, status='estimated', source=?, verified_at=?, updated_revision=? WHERE char_id=?",
-                (tgt_e, tgt_lv, source, now_s, rev, row["char_id"]),
+                "UPDATE roster_facts SET elite=?, level=?, skill_level=?, status='estimated', source=?, verified_at=?, updated_revision=? WHERE char_id=?",
+                (tgt_e, tgt_lv, tgt_sk, source, now_s, rev, row["char_id"]),
             )
+            if self._meta_str(conn, "roster_status", "unknown") != "stale":
+                self._set_meta(conn, "roster_status", "estimated")
+            self._set_meta(conn, "roster_updated_at", now_s)
             self._audit(
                 conn,
                 revision=rev,
@@ -1368,7 +1445,11 @@ class AccountLedgerService:
                 action="commit_operator_delta",
                 decision="committed",
                 source=source,
-                payload={"operator": clean_name, "from": [cur_e, cur_lv], "to": [tgt_e, tgt_lv]},
+                payload={
+                    "operator": clean_name,
+                    "from": [cur_e, cur_lv, cur_sk],
+                    "to": [tgt_e, tgt_lv, tgt_sk],
+                },
             )
         self._mirror_legacy_box()
         return {"ok": True, "revision": rev}
@@ -1461,7 +1542,25 @@ class AccountLedgerService:
                     """,
                     (row["id"], row["name"], row["classify_type"], row["count"], source, now_s, rev),
                 )
+            now_dt_parsed = _parse_iso_dt(now_s) or now_local()
+            synced_currencies: dict[str, int] = {}
             for ckey, cval in currency_updates.items():
+                # Guard: MAA Depot OCR truncates >=10,000 LMD ("1.1万" -> 11000).
+                # Do NOT overwrite a fresh, verified exact LMD reading in the same 0.1万 bucket!
+                if ckey == "lmd" and cval >= 10000 and cval % 1000 == 0:
+                    existing_lmd = self._get_field_row(conn, "lmd")
+                    if (
+                        existing_lmd is not None
+                        and existing_lmd.status == "verified"
+                        and isinstance(existing_lmd.value, int)
+                        and existing_lmd.value % 1000 != 0
+                        and abs(int(existing_lmd.value) - int(cval)) < 1000
+                    ):
+                        old_dt = _parse_iso_dt(existing_lmd.verified_at)
+                        if old_dt is not None:
+                            age_s = abs((now_dt_parsed - old_dt.astimezone(now_dt_parsed.tzinfo or local_tz())).total_seconds())
+                            if age_s <= _PRECISE_LMD_PROTECT_WINDOW_S:
+                                continue
                 self._upsert_field(
                     conn,
                     field=ckey,
@@ -1475,6 +1574,7 @@ class AccountLedgerService:
                     epoch=epoch,
                     revision=rev,
                 )
+                synced_currencies[ckey] = cval
             self._set_meta(conn, "depot_status", "verified")
             self._set_meta(conn, "depot_updated_at", now_s)
             if idempotency_key:
@@ -1490,12 +1590,12 @@ class AccountLedgerService:
                 action="commit_depot_scan",
                 decision="committed",
                 source=source,
-                payload={"item_count": len(parsed_rows), "currencies": currency_updates},
+                payload={"item_count": len(parsed_rows), "currencies": synced_currencies},
             )
 
         snap = self._mirror_legacy_depot()
         self._mirror_legacy_snapshot()
-        return {"ok": True, "snapshot": snap, "currencies_synced": currency_updates, "revision": rev}
+        return {"ok": True, "snapshot": snap, "currencies_synced": synced_currencies, "revision": rev}
 
     def commit_stage_result(
         self,
@@ -1803,6 +1903,8 @@ class AccountLedgerService:
             self._set_meta(conn, "account_fingerprint", clean_fp)
             self._set_meta(conn, "depot_status", "unknown")
             self._set_meta(conn, "depot_updated_at", "")
+            self._set_meta(conn, "roster_status", "unknown")
+            self._set_meta(conn, "roster_updated_at", "")
             self._audit(
                 conn,
                 revision=rev,
@@ -1949,6 +2051,8 @@ class AccountLedgerService:
             fp = self._meta_str(conn, "account_fingerprint", "")
             depot_status = self._meta_str(conn, "depot_status", "unknown")
             depot_updated_at = self._meta_str(conn, "depot_updated_at", "")
+            roster_status = self._meta_str(conn, "roster_status", "unknown")
+            roster_updated_at = self._meta_str(conn, "roster_updated_at", "")
 
             fields: dict[str, FieldRecord] = {}
             quarantined: set[str] = set()
@@ -1958,13 +2062,23 @@ class AccountLedgerService:
                     val = json.loads(r["value_json"])
                 except Exception:
                     val = None
+                eff_status = str(r["status"])
+                field_name = str(r["field"])
+                ver_at = str(r["verified_at"])
+                ttl_s = _FIELD_TTL_SECONDS.get(field_name, 0)
+                if ttl_s > 0 and eff_status in ("verified", "estimated"):
+                    vdt = _parse_iso_dt(ver_at)
+                    if vdt is not None:
+                        age_s = (dt_now - vdt.astimezone(dt_now.tzinfo or local_tz())).total_seconds()
+                        if age_s > ttl_s:
+                            eff_status = "stale"
                 rec = FieldRecord(
-                    field=str(r["field"]),
+                    field=field_name,
                     value=val,
-                    status=str(r["status"]),
+                    status=eff_status,
                     source=str(r["source"]),
                     confidence=float(r["confidence"]),
-                    verified_at=str(r["verified_at"]),
+                    verified_at=ver_at,
                     evidence_seq=int(r["evidence_seq"]),
                     frame_seq=int(r["frame_seq"]),
                     account_epoch=int(r["account_epoch"]),
@@ -1977,7 +2091,14 @@ class AccountLedgerService:
                     stale.add(rec.field)
 
             roster_list: list[dict[str, Any]] = []
+            roster_latest_ts = ""
+            roster_has_est = False
             for r in conn.execute("SELECT * FROM roster_facts ORDER BY rarity DESC, elite DESC, level DESC, name ASC").fetchall():
+                r_ts = str(r["verified_at"] or "")
+                if r_ts and r_ts > roster_latest_ts:
+                    roster_latest_ts = r_ts
+                if str(r["status"] or "") == "estimated":
+                    roster_has_est = True
                 roster_list.append(
                     {
                         "id": str(r["char_id"]),
@@ -1993,6 +2114,23 @@ class AccountLedgerService:
                         "trust": r["trust"],
                     }
                 )
+            if not roster_updated_at and roster_latest_ts:
+                roster_updated_at = roster_latest_ts
+            if roster_status == "unknown" and roster_list:
+                roster_status = "estimated" if roster_has_est else "verified"
+
+            if depot_status in ("verified", "estimated") and depot_updated_at:
+                d_dt = _parse_iso_dt(depot_updated_at)
+                if d_dt is not None:
+                    d_age = (dt_now - d_dt.astimezone(dt_now.tzinfo or local_tz())).total_seconds()
+                    if d_age > _DEPOT_TTL_SECONDS:
+                        depot_status = "stale"
+            if roster_status in ("verified", "estimated") and roster_updated_at:
+                r_dt = _parse_iso_dt(roster_updated_at)
+                if r_dt is not None:
+                    r_age = (dt_now - r_dt.astimezone(dt_now.tzinfo or local_tz())).total_seconds()
+                    if r_age > _ROSTER_TTL_SECONDS:
+                        roster_status = "stale"
 
             stages_dict: dict[tuple[str, str, str], StageFact] = {}
             for r in conn.execute("SELECT * FROM stage_facts").fetchall():
@@ -2059,6 +2197,8 @@ class AccountLedgerService:
             depot_items=tuple(depot_list),
             depot_status=depot_status,
             depot_updated_at=depot_updated_at,
+            roster_status=roster_status,
+            roster_updated_at=roster_updated_at,
             estimated_sanity_cur=est_sanity,
             quarantined_fields=frozenset(quarantined),
             stale_fields=frozenset(stale),
