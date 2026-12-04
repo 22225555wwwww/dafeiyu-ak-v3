@@ -372,7 +372,7 @@ def test_predefined_tutorial_failure_never_advises_leveling(tmp_path: Path) -> N
         stage_failures={"TR-9": {"fail_count": 2, "tripped": True}},
         last_mission_report={"target": "TR-9", "status": "failed", "failure_category": "combat_mid_defeat"},
     )
-    assert plan.milestone_id == "rescue_tutorial_TR-9"
-    assert all(a["tool"] != "enqueue_raise_operators" for a in plan.recommended_actions)
-    assert plan.recommended_actions[0]["tool"] == "enter_rescue_mode"
-    assert "震撼装置" in plan.rationale
+    assert plan.recommended_actions == []
+    assert plan.fact_card["frontier"][0]["code"] == "TR-9"
+    assert plan.fact_card["frontier"][0]["is_tutorial"] is True
+    assert "震撼装置" in plan.fact_card.get("next_stage_mechanics", "")

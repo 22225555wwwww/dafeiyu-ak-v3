@@ -1013,10 +1013,9 @@ class AutonomousRuntime:
             cont_mode = self._state.continuous if was_running else False
 
         objective = (
-            f'定时日常任务（{chosen_slot}）：请优先使用 enqueue_daily_routine(modules=["startup","award","mall","recruit","infrast"]) '
-            "完成每日签到、基建收菜换班、公开招募、信用商店采购与任务领奖，并检查邮箱红点；"
-            "若基建(infrast)未解锁、卡教学或超时失败，请跳过 infrast 仅完成 award/mall/recruit 后立刻调用 "
-            'finish_cycle(outcome="completed") 恢复原主线运营。'
+            f"定时日常任务（{chosen_slot}）：请优先使用 collect_rewards(include_startup=True, include_infrast=True, include_recruit=True, include_mall=True) "
+            "完成每日签到、基建收菜换班、公开招募、信用商店采购与任务领奖（未解锁基建前底层会自动跳过 infrast）；"
+            '完成后立刻调用 sleep_until_next(minutes=0, outcome="progress", summary="定时日常已完成") 恢复原主线运营。'
         )
         res = self.start(objective=objective, continuous=cont_mode, preempt=False, persist_continuous=False)
         if not res.get("ok"):
@@ -1200,184 +1199,8 @@ class AutonomousRuntime:
                     )
                     self.memory.save_runtime_state(self._state)
 
-                # Branch 1: L3 Local 0-Token Mission Queue
-                if (
-                    strategic_mode
-                    and not pending_rescue_reason
-                    and not force_strategic_replan
-                    and self.orchestrator.has_pending_missions()
-                ):
-                    try:
-                        report = self.orchestrator.run_next_mission(
-                            stop_event=stop_event,
-                            emit_event=self._emit_event,
-                            set_job=self._set_current_job,
-                        )
-                    except Exception as exc:
-                        safe_err = self._redact(str(exc))
-                        self._emit_runtime_event("error", f"本地编排器异常：{safe_err}", {"objective": objective})
-                        report = None
-                        force_strategic_replan = True
-                    with self._lock:
-                        if token != self._run_token:
-                            return
-                        self._busy = False
-                        self._current_job = ""
-                        if report is not None:
-                            self._state = self._state.model_copy(
-                                update={
-                                    "last_diary": report.summary,
-                                    "last_report": report.summary,
-                                    "last_mission_report": report.model_dump(mode="json"),
-                                }
-                            )
-                            self.memory.save_runtime_state(self._state)
-
-                        # Queued / preempted objective or manual cancel-to-autonomous arrived during orchestrator execution
-                        if self._config.enabled and (
-                            self._state.queued_objectives or self._state.pending_objective or self._replan_interrupt
-                        ):
-                            self._replan_interrupt = False
-                            stop_event.clear()
-                            pending_rescue_reason = ""
-                            battle_continue_streak = 0
-                            force_strategic_replan = False
-                            continue
-
-                        if report is not None:
-                            if report.status == "paused_auth":
-                                ev_id = f"PAUSED_LOGIN|{report.summary[:80]}"
-                                self._state = self._state.model_copy(
-                                    update={"phase": AutonomyPhase.PAUSED_LOGIN, "latest_event_id": ev_id, "next_wake_at": ""}
-                                )
-                                self._config = self._config.model_copy(update={"enabled": False})
-                                self.memory.save_runtime_state(self._state)
-                                self.memory.save_runtime_config(self._config)
-                                break
-
-                            if report.status == "paused_guard" or self.guard.is_halted():
-                                self._state = self._state.model_copy(
-                                    update={"phase": AutonomyPhase.PAUSED_GUARD, "next_wake_at": ""}
-                                )
-                                self._config = self._config.model_copy(update={"enabled": False})
-                                self.memory.save_runtime_state(self._state)
-                                self.memory.save_runtime_config(self._config)
-                                break
-
-                            if report.status == "need_rescue" and not stop_event.is_set():
-                                pending_rescue_reason = report.summary or "本地编排器遇到未知界面阻断"
-                                pending_rescue_auto_exit = True
-                                continue
-
-                            if report.status == "completed":
-                                last_failure_sig = ""
-                                same_failure_streak = 0
-                            elif report.status in ("failed", "out_of_sanity"):
-                                fail_sig = f"{report.kind}:{report.target}:{report.failure_category}"
-                                if fail_sig == last_failure_sig:
-                                    same_failure_streak += 1
-                                else:
-                                    last_failure_sig = fail_sig
-                                    same_failure_streak = 1
-
-                            # Continue draining remaining queue items at 0 LLM tokens!
-                            if (
-                                report.status == "completed"
-                                and self.orchestrator.has_pending_missions()
-                                and not stop_event.is_set()
-                            ):
-                                continue
-
-                            # Bounded scheduled-daily failure guard: never stay trapped on failed/stalled infrast forever.
-                            is_scheduled_daily = str(self._state.active_objective or "").strip().startswith(
-                                _SCHEDULED_DAILY_PREFIX
-                            )
-                            summary_low = (report.summary or "").lower()
-                            is_infrast_or_stall = any(
-                                tok in summary_low for tok in ("timeout", "超时", "stall", "无进度", "基建", "infrast")
-                            )
-                            if (
-                                is_scheduled_daily
-                                and report.status in ("failed", "out_of_sanity")
-                                and (
-                                    same_failure_streak >= 2
-                                    or (report.kind == "daily_routine" and is_infrast_or_stall)
-                                )
-                                and self._state.continuous
-                                and self._config.enabled
-                                and not stop_event.is_set()
-                            ):
-                                self._release_scheduled_daily_locked(
-                                    f"定时日常遇到阻塞（{report.summary or report.failure_category}），自动跳过并恢复原自主运营目标"
-                                )
-                                pending_rescue_reason = ""
-                                force_strategic_replan = False
-                                same_failure_streak = 0
-                                last_failure_sig = ""
-                                continue
-
-                            # Bounded user directive finished its local mission queue -> release back to autonomous!
-                            if (
-                                report.status == "completed"
-                                and not self.orchestrator.has_pending_missions()
-                                and self._state.continuous
-                                and self._config.enabled
-                                and not stop_event.is_set()
-                                and _is_bounded_user_directive(self._state.active_objective)
-                            ):
-                                old_dir = self._state.active_objective
-                                restored = self._state.resume_objective or ""
-                                self._state = self._state.model_copy(
-                                    update={
-                                        "active_objective": restored,
-                                        "resume_objective": "",
-                                        "last_mission_report": None,
-                                    }
-                                )
-                                self.memory.save_runtime_state(self._state)
-                                self._emit_runtime_event(
-                                    "system",
-                                    f"定向指令「{old_dir}」任务队列已全部完成，自动回归全权自主托管",
-                                    {"released_objective": old_dir},
-                                )
-                                continue
-
-                            # Guard non-continuous (one-shot) runs against endless strategic ping-pong loops.
-                            one_shot_exhausted = (
-                                not self._state.continuous
-                                and report.status in ("failed", "out_of_sanity")
-                                and (one_shot_strategic_cycles >= 4 or same_failure_streak >= 2)
-                            )
-                            if one_shot_exhausted:
-                                self._emit_runtime_event(
-                                    "system",
-                                    f"单次任务连续遇阻（{report.kind} {report.target}: {report.failure_category or report.status}），停止重复重排",
-                                    {
-                                        "one_shot_strategic_cycles": one_shot_strategic_cycles,
-                                        "same_failure_streak": same_failure_streak,
-                                        "summary": report.summary,
-                                    },
-                                )
-                            # Queue finished or hit failure/out_of_sanity: wake Strategic L4 to report/replan.
-                            elif strategic_mode and not stop_event.is_set():
-                                if report.status in ("failed", "out_of_sanity"):
-                                    force_strategic_replan = True
-                                continue
-                        elif force_strategic_replan and strategic_mode and not stop_event.is_set():
-                            continue
-
-                        if not self._state.continuous or not self._config.enabled or stop_event.is_set():
-                            self._state = self._state.model_copy(
-                                update={"phase": AutonomyPhase.IDLE, "next_wake_at": ""}
-                            )
-                            if not self._state.continuous:
-                                self._config = self._config.model_copy(update={"enabled": False})
-                                self.memory.save_runtime_config(self._config)
-                            self.memory.save_runtime_state(self._state)
-                            break
-                        continue
-
-                # Branches 2/3/4: L4 ReAct (Rescue / Strategic / Legacy Full)
+                # Operational Brain runs single-step atomic tools directly through FixedActionExecutor
+                # (legacy multi-step blind mission queue loop removed).
                 ran_strategic = False
                 try:
                     run_kwargs: dict[str, Any] = {
@@ -1489,21 +1312,11 @@ class AutonomousRuntime:
                     if outcome.outcome != "battle_continue":
                         battle_continue_streak = 0
 
-                    # Strategic brain enqueued local missions -> execute them right away with 0 sleep!
-                    if (
-                        strategic_mode
-                        and self._config.enabled
-                        and not stop_event.is_set()
-                        and self.orchestrator.has_pending_missions()
-                    ):
-                        continue
-
                     if (
                         self._config.enabled
                         and not stop_event.is_set()
                         and str(self._state.active_objective or "").strip().startswith(_SCHEDULED_DAILY_PREFIX)
                         and outcome.phase == AutonomyPhase.IDLE
-                        and not self.orchestrator.has_pending_missions()
                         and (
                             outcome.outcome in ("completed", "progress", "blocked", "error", "out_of_sanity")
                             or scheduled_daily_cycles >= 2

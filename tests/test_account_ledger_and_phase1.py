@@ -490,14 +490,12 @@ def test_orchestrator_repeat1_and_explicit_times_limit_plus_activity_parser(tmp_
         lock=threading.RLock(),
     )
 
-    # repeat=1 MUST queue both daily_routine (without 'fight') AND dedicated farm_stage!
-    orch.enqueue_daily_routine(modules=["award", "infrast"], fight_stage="LS-2", repeat=1)
-    q = state_box[0].mission_queue
-    assert [it.kind for it in q] == ["daily_routine", "farm_stage"]
-    assert q[0].params["modules"] == ["award", "infrast"] and q[0].params["fight_stage"] == ""
-    assert q[1].params["stage"] == "LS-2" and q[1].params["repeat"] == 1
-    orch.run_next_mission()
-    orch.run_next_mission()
+    # FixedActionExecutor single-step daily + verified-3★ farm_stage executes with explicit fight_times=1!
+    mem.ledger.commit_stage_result(stage_code="0-11", victory=True, stars=3, used_support=False, source="test")
+    res_daily, rep_daily = orch.execute_collect_rewards(include_infrast=True, include_recruit=False, include_mall=False)
+    assert res_daily.ok and rep_daily.status == "completed"
+    res_farm, rep_farm = orch.execute_farm_stage(stage="LS-2", times=1)
+    assert res_farm.ok and rep_farm.status == "completed"
     fight_call = next(c for c in maa.maa_daily.call_args_list if c.kwargs.get("modules") == ["fight"])
     assert fight_call.kwargs["fight_times"] == 1
 
@@ -547,7 +545,7 @@ def test_orchestrator_repeat1_and_explicit_times_limit_plus_activity_parser(tmp_
     assert tk._check_supply_open_today("CE-5", 0.0, now_dt=datetime(2026, 12, 2, 12, 0, tzinfo=TZ_BJT)) is None
     assert tk.maa_activity().data["all_resources_open"] is True
 
-    # Quarantined telemetry causes Strategist to demand deterministic calibrate_telemetry instead of guessing!
+    # Quarantined telemetry is explicitly surfaced in the Fact Card instead of silently guessing!
     strat = ArknightsStrategist(gd, mem)
     plan = strat.recommend(
         snapshot=AccountSnapshot(current_main_stage="1-6", doctor_level=3, sanity_cur=245, sanity_max=-1, lmd=16219),
@@ -556,8 +554,8 @@ def test_orchestrator_repeat1_and_explicit_times_limit_plus_activity_parser(tmp_
         cleared_stages={"TR-8"},
         quarantined_fields={"sanity_max"},
     )
-    assert plan.milestone_id == "calibrate_telemetry"
-    assert plan.recommended_actions[0] == {"tool": "enqueue_account_action", "args": {"action": "calibrate_telemetry"}}
+    assert "sanity_max" in plan.fact_card["snapshot"]["quarantined_fields"]
+    assert plan.fact_card["snapshot"]["sanity_max"] == -1
 
     # Orchestrator calibrate_telemetry navigates home & commits two-frame consensus telemetry into ledger!
     bright_frame = np.full((720, 1280, 3), 180, dtype=np.uint8)
@@ -594,16 +592,15 @@ def test_orchestrator_repeat1_and_explicit_times_limit_plus_activity_parser(tmp_
         state_saver=lambda st: cal_state.__setitem__(0, st),
         lock=threading.RLock(),
     )
-    enq_cal = cal_orch.enqueue_account_action("calibrate_telemetry")
-    assert enq_cal.ok is True
-    rep = cal_orch.run_next_mission()
+    cal_res, rep = cal_orch.execute_sync_state(scope="home")
+    assert cal_res.ok is True
     assert rep is not None and rep.status == "completed"
     cal_maa.maa_navigate.assert_called_once_with(target="home")
     cal_snap = cal_mem.get_snapshot()
     assert cal_snap.doctor_level == 3 and cal_snap.sanity_cur == 245 and cal_snap.sanity_max == 161
     assert cal_snap.lmd == 17719 and cal_snap.orundum == 3160 and cal_snap.current_main_stage == "TR-10"
 
-    # Orchestrator push_stage NAV_FAILED marks current_main_stage stale -> Strategist triggers calibrate_telemetry!
+    # Executor push_stage NAV_FAILED marks current_main_stage stale -> Fact Card surfaces stale_fields!
     cal_maa.prts_search.return_value = ToolResult(ok=False, code=ErrorCode.MAA_FAILED, error="no_copilot")
     cal_maa.get_stage_failure_status.return_value = {}
     cal_maa.maa_auto_battle.return_value = ToolResult(
@@ -612,8 +609,7 @@ def test_orchestrator_repeat1_and_explicit_times_limit_plus_activity_parser(tmp_
         error="已在第 1 章地图搜寻关卡 1-9 但未找到节点",
         data={"failure_category": "nav_failed"},
     )
-    cal_orch.enqueue_push_stages(["1-9"])
-    nav_rep = cal_orch.run_next_mission()
+    _, nav_rep = cal_orch.execute_push_stage(stage="1-9")
     assert nav_rep is not None and nav_rep.failure_category == "nav_failed"
     stale_snap = cal_mem.read_ledger_snapshot()
     assert "current_main_stage" in stale_snap.stale_fields
@@ -624,5 +620,4 @@ def test_orchestrator_repeat1_and_explicit_times_limit_plus_activity_parser(tmp_
         cleared_stages=stale_snap.cleared_stage_codes(),
         stale_fields=stale_snap.stale_fields,
     )
-    assert recal_plan.milestone_id == "calibrate_telemetry"
-    assert recal_plan.recommended_actions[0] == {"tool": "enqueue_account_action", "args": {"action": "calibrate_telemetry"}}
+    assert "current_main_stage" in recal_plan.fact_card["snapshot"]["stale_fields"]

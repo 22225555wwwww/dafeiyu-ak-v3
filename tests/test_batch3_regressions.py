@@ -333,7 +333,7 @@ def test_live_fixes_orchestrator_resource_hint_and_oneshot_runtime_cap(tmp_path:
         kind="raise_operator",
     )
     assert cat == FailureCategory.RESOURCE_EXHAUSTED.value
-    assert "严禁" in hint and "enqueue_raise_operators" in hint
+    assert "严禁" in hint and "raise_operator" in hint
 
     # One-shot continuous=False run stops cleanly after repeated identical failure instead of ping-ponging forever.
     mem = CoalaMemory(tmp_path / "rt_mem")
@@ -557,31 +557,23 @@ def test_orchestrator_farm_stage_first_clears_uncleared_stage(tmp_path: Path) ->
         lock=lock,
     )
 
+    # P0 #4 HARD GATE: execute_farm_stage MUST refuse un-3★ LS-1 (NEVER silently run push_stage!).
     assert mem.is_stage_3star_cleared("LS-1") is False
     maa.maa_daily.return_value = ToolResult(ok=True, code=ErrorCode.OK, data={"stage": "LS-1"})
-    push_mock = MagicMock(
-        return_value=(ToolResult(ok=True, code=ErrorCode.OK, data={"stage": "LS-1"}), [{"source": "push", "ok": True}])
-    )
-    orch._execute_push_stage = push_mock  # type: ignore[method-assign]
 
-    item = MissionItem(id="m1", kind="farm_stage", params={"stage": "LS-1", "repeat": 3, "drones": "_NotUse"})
-    res, attempts = orch._execute_daily_or_farm(item)
-    assert res.ok is True
-    push_mock.assert_called_once()
-    assert push_mock.call_args.args[0].params["stage"] == "LS-1"
-    assert maa.maa_daily.call_count == 2
-    assert len(attempts) == 3
-
-    # If first-clear fails, farm_stage halts immediately and does NOT run maa_daily Fight.
-    maa.maa_daily.reset_mock()
-    push_fail = MagicMock(
-        return_value=(ToolResult(ok=False, code=ErrorCode.MAA_FAILED, error="defeat"), [{"source": "push", "ok": False}])
-    )
-    orch._execute_push_stage = push_fail  # type: ignore[method-assign]
-    res2, attempts2 = orch._execute_daily_or_farm(item)
-    assert res2.ok is False
+    res_blocked, rep_blocked = orch.execute_farm_stage(stage="LS-1", times=3)
+    assert res_blocked.ok is False
+    assert res_blocked.data["not_3star_blocked"] is True
+    assert rep_blocked.status == "failed"
     assert maa.maa_daily.call_count == 0
-    assert len(attempts2) == 1
+
+    # Once LS-1 is verified 3★ cleared in the ledger, execute_farm_stage sweeps 3 times cleanly.
+    mem.ledger.commit_stage_result(stage_code="LS-1", victory=True, stars=3, used_support=False, source="test")
+    res_ok, rep_ok = orch.execute_farm_stage(stage="LS-1", times=3)
+    assert res_ok.ok is True
+    assert rep_ok.status == "completed"
+    assert maa.maa_daily.call_count == 3
+    assert res_ok.data["completed_runs"] == 3
 
 
 def test_hud_parser_cyan_settlement_stars_and_doctor_levelup_victory() -> None:

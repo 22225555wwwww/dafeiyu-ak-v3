@@ -83,7 +83,10 @@ class TestDualModeToolIsolationAndRescue:
     def test_strategic_tools_hide_low_level_pixel_ops_and_omit_images(self, tmp_path: Path) -> None:
         mem, guard, gamedata, _, _, ui_toolkit, battle_engine, maa_toolkit, fast_skills, _ = _make_runtime_deps(tmp_path)
         enqueuer = MagicMock()
-        enqueuer.enqueue_push_stages.return_value = ToolResult(ok=True, code=ErrorCode.OK, data={"pending_total": 2})
+        enqueuer.execute_push_stage.return_value = (
+            ToolResult(ok=True, code=ErrorCode.OK, data={"stage": "1-4", "mission_status": "completed"}),
+            MagicMock(status="completed"),
+        )
 
         registry = ToolRegistry(
             ui_toolkit=ui_toolkit,
@@ -98,9 +101,18 @@ class TestDualModeToolIsolationAndRescue:
         )
 
         strategic_names = {item["function"]["name"] for item in registry.openai_tools(mode="strategic")}
-        assert {"enqueue_push_stages", "enqueue_raise_operators", "enqueue_daily_routine", "enter_rescue_mode"}.issubset(
-            strategic_names
-        )
+        assert strategic_names == {
+            "collect_rewards",
+            "farm_stage",
+            "push_stage",
+            "raise_operator",
+            "gacha",
+            "sync_state",
+            "query_knowledge",
+            "visual_rescue",
+            "save_lesson",
+            "sleep_until_next",
+        }
         for hidden in (
             "ui_observe",
             "ui_act",
@@ -111,13 +123,17 @@ class TestDualModeToolIsolationAndRescue:
             "maa_navigate",
             "fast_squad_fill",
             "fast_levelup_operator",
+            "enqueue_push_stages",
+            "enqueue_raise_operators",
+            "enqueue_daily_routine",
+            "enqueue_account_action",
         ):
             assert hidden not in strategic_names
 
         full_names = {item["function"]["name"] for item in registry.openai_tools(mode="full")}
         assert "ui_act" in full_names and "fast_levelup_operator" in full_names
 
-        # Verify strategic run_cycle NEVER sends image_url blocks even if a tool happened to carry image_b64.
+        # Verify strategic run_cycle NEVER sends image_url blocks and executes atomic tools directly.
         captured_messages: list[list[dict[str, Any]]] = []
         llm = MagicMock()
         llm.secrets_for_redaction.return_value = ()
@@ -125,8 +141,8 @@ class TestDualModeToolIsolationAndRescue:
         def fake_complete(messages, **kwargs):
             captured_messages.append(messages)
             if len(captured_messages) == 1:
-                return _tool_resp([("enqueue_push_stages", {"stages": ["1-4", "1-5"]})], "批量入队推图")
-            return _tool_resp([("finish_cycle", {"summary": "已派发 1-4 与 1-5 队列。", "outcome": "progress"})])
+                return _tool_resp([("push_stage", {"stage": "1-4"})], "单步推图 1-4")
+            return _tool_resp([("sleep_until_next", {"summary": "已完成 1-4 推进。", "minutes": 5, "outcome": "progress"})])
 
         llm.complete.side_effect = fake_complete
         agent = DafeiyuReActAgent(
@@ -137,7 +153,7 @@ class TestDualModeToolIsolationAndRescue:
             gamedata=gamedata,
             ui_toolkit=ui_toolkit,
         )
-        res = agent.run_cycle(objective="推图 1-4 1-5", mode="strategic", current_scene="HOME (0.94)")
+        res = agent.run_cycle(objective="推图 1-4", mode="strategic", current_scene="HOME (0.94)")
         assert res.outcome == "progress"
         for msg_batch in captured_messages:
             for msg in msg_batch:
@@ -200,7 +216,7 @@ class TestFailureAttributionBus:
 
 
 class TestLocalOrchestratorAndLLMCallReduction:
-    def test_crash_resume_continues_remaining_queue_across_runtime_restart(self, tmp_path: Path) -> None:
+    def test_single_step_executor_persists_last_report_with_zero_stale_backlog(self, tmp_path: Path) -> None:
         mem, guard, gamedata, ctrl, perception, ui_toolkit, battle_engine, maa_toolkit, fast_skills, maa_runner = _make_runtime_deps(tmp_path)
         llm = MagicMock()
         llm.secrets_for_redaction.return_value = ()
@@ -219,16 +235,11 @@ class TestLocalOrchestratorAndLLMCallReduction:
             skills_dir=SKILLS_DIR,
             fast_skills=fast_skills,
         )
-        enq = rt1.orchestrator.enqueue_push_stages(["1-4", "1-5", "1-6"])
-        assert enq.ok is True and enq.data["enqueued_count"] == 3
+        res1, r1 = rt1.orchestrator.execute_push_stage(stage="1-4")
+        assert res1.ok and r1.status == "completed" and r1.target == "1-4"
+        assert rt1.orchestrator.has_pending_missions() is False
 
-        # Execute first 2 items locally
-        r1 = rt1.orchestrator.run_next_mission()
-        r2 = rt1.orchestrator.run_next_mission()
-        assert r1 is not None and r1.status == "completed" and r1.target == "1-4"
-        assert r2 is not None and r2.status == "completed" and r2.target == "1-5"
-
-        # Simulate process restart with a brand-new AutonomousRuntime reading same CoalaMemory
+        # Process restart sees persisted last_mission_report with zero stale pending backlog.
         mem2 = CoalaMemory(tmp_path / "mem")
         rt2 = AutonomousRuntime(
             ctrl=ctrl,
@@ -244,30 +255,20 @@ class TestLocalOrchestratorAndLLMCallReduction:
             skills_dir=SKILLS_DIR,
             fast_skills=fast_skills,
         )
-        assert rt2.orchestrator.has_pending_missions() is True
-        r3 = rt2.orchestrator.run_next_mission()
-        assert r3 is not None and r3.status == "completed" and r3.target == "1-6"
         assert rt2.orchestrator.has_pending_missions() is False
+        assert mem2.load_runtime_state().last_mission_report["target"] == "1-4"
         assert llm.complete.call_count == 0
 
-    def test_four_missions_execute_with_only_two_cloud_llm_calls(self, tmp_path: Path) -> None:
+    def test_atomic_actions_execute_step_by_step_with_immediate_feedback(self, tmp_path: Path) -> None:
         mem, guard, gamedata, ctrl, perception, ui_toolkit, battle_engine, maa_toolkit, fast_skills, maa_runner = _make_runtime_deps(tmp_path)
         llm = MagicMock()
         llm.secrets_for_redaction.return_value = ()
 
         llm.complete.side_effect = [
-            _tool_resp(
-                [
-                    ("enqueue_daily_routine", {"modules": ["award"]}),
-                    ("enqueue_raise_operators", {"targets": [{"operator_name": "阿米娅", "target_level": 20}]}),
-                    ("enqueue_push_stages", {"stages": ["1-4", "1-5"]}),
-                ],
-                "一次性下发日常、练级和推图任务包",
-            ),
-            _tool_resp(
-                [("finish_cycle", {"summary": "日常收尾、阿米娅升到20级，并已连续打完1-4与1-5。", "outcome": "completed"})],
-                "汇报完工",
-            ),
+            _tool_resp([("collect_rewards", {"include_infrast": False, "include_recruit": False, "include_mall": False})], "先领日常"),
+            _tool_resp([("raise_operator", {"operator_name": "阿米娅", "target_level": 20})], "拉阿米娅到20级"),
+            _tool_resp([("push_stage", {"stage": "1-4"})], "推主线1-4"),
+            _tool_resp([("sleep_until_next", {"summary": "日常收尾、阿米娅升到20级，并已打完1-4。", "minutes": 0, "outcome": "progress"})]),
         ]
 
         rt = AutonomousRuntime(
@@ -285,7 +286,7 @@ class TestLocalOrchestratorAndLLMCallReduction:
             fast_skills=fast_skills,
         )
         rt.update_config({"strategic_mode": True, "inter_cycle_seconds": 0})
-        rt.start(objective="清日常、阿米娅升20级并连推1-4和1-5", continuous=False)
+        rt.start(objective="清日常、阿米娅升20级并推1-4", continuous=False)
 
         deadline = time.monotonic() + 5.0
         while rt.get_status().running and time.monotonic() < deadline:
@@ -293,11 +294,11 @@ class TestLocalOrchestratorAndLLMCallReduction:
 
         st = rt.get_status()
         assert st.running is False
-        assert llm.complete.call_count == 2
+        assert llm.complete.call_count == 4
         maa_toolkit.maa_daily.assert_called_once()
         fast_skills.fast_levelup_operator.assert_called_once_with(operator_name="阿米娅", target_level=20)
-        assert maa_toolkit.maa_auto_battle.call_count == 2
-        assert "1-5" in st.last_diary
+        maa_toolkit.maa_auto_battle.assert_called_once()
+        assert "1-4" in st.last_diary
 
     def test_strategic_enter_rescue_disables_safe_scene_auto_exit_until_finish_cycle(self, tmp_path: Path) -> None:
         mem, guard, gamedata, ctrl, perception, ui_toolkit, battle_engine, maa_toolkit, fast_skills, maa_runner = _make_runtime_deps(tmp_path)
@@ -353,18 +354,18 @@ class TestBatch1CoreBugRegressions:
         cat, _ = classify_failure(defeat_res, kind="push_stage")
         assert cat == FailureCategory.COMBAT_MID_DEFEAT.value
 
-    def test_enqueue_daily_routine_repeat_gt1_strips_fight_from_initial_daily(self, tmp_path: Path) -> None:
+    def test_farm_stage_rejects_un3star_and_sweeps_verified_3star(self, tmp_path: Path) -> None:
         mem, guard, gamedata, ctrl, perception, ui_toolkit, battle_engine, maa_toolkit, fast_skills, maa_runner = _make_runtime_deps(tmp_path)
         rt = AutonomousRuntime(
             ctrl=ctrl, perception=perception, ui_toolkit=ui_toolkit, battle_engine=battle_engine,
             maa_toolkit=maa_toolkit, maa_runner=maa_runner, gamedata=gamedata, memory=mem,
             guard=guard, llm_client=MagicMock(), skills_dir=SKILLS_DIR, fast_skills=fast_skills,
         )
-        res = rt.orchestrator.enqueue_daily_routine(modules=["fight"], fight_stage="LS-1", repeat=3)
-        assert res.ok is True
-        q = mem.load_runtime_state().mission_queue
-        assert len(q) == 1
-        assert q[0].kind == "farm_stage" and q[0].params["stage"] == "LS-1" and q[0].params["repeat"] == 3
+        res_blocked, _ = rt.orchestrator.execute_farm_stage(stage="LS-1", times=3)
+        assert res_blocked.ok is False and res_blocked.data["not_3star_blocked"] is True
+        mem.ledger.commit_stage_result(stage_code="LS-1", victory=True, stars=3, used_support=False, source="test")
+        res_ok, rep_ok = rt.orchestrator.execute_farm_stage(stage="LS-1", times=3)
+        assert res_ok.ok is True and rep_ok.status == "completed" and maa_toolkit.maa_daily.call_count == 3
 
     def test_orchestrator_preempt_runs_new_objective_and_reset_guard_clears_paused_login(self, tmp_path: Path) -> None:
         mem, guard, gamedata, ctrl, perception, ui_toolkit, battle_engine, maa_toolkit, fast_skills, maa_runner = _make_runtime_deps(tmp_path)
@@ -380,8 +381,8 @@ class TestBatch1CoreBugRegressions:
         llm = MagicMock()
         llm.secrets_for_redaction.return_value = ()
         llm.complete.side_effect = [
-            _tool_resp([("enqueue_push_stages", {"stages": ["1-5"]})]),
-            _tool_resp([("finish_cycle", {"outcome": "completed", "summary": "抢占指令执行完毕"})]),
+            _tool_resp([("push_stage", {"stage": "1-5"})]),
+            _tool_resp([("sleep_until_next", {"outcome": "progress", "minutes": 0, "summary": "抢占指令执行完毕"})]),
         ]
         rt = AutonomousRuntime(
             ctrl=ctrl, perception=perception, ui_toolkit=ui_toolkit, battle_engine=battle_engine,
@@ -500,12 +501,11 @@ def test_resource_shortage_survives_intervening_stage_report_and_reloads(tmp_pat
         guard=guard, llm_client=llm, skills_dir=SKILLS_DIR, fast_skills=fast,
     )
     runtime = AutonomousRuntime(**deps)
-    targets = [{"operator_name": "玫兰莎", "target_level": 20}]
     try:
-        assert runtime.orchestrator.enqueue_raise_operators(targets).ok
-        assert runtime.orchestrator.run_next_mission().failure_category == "resource_exhausted"
-        assert runtime.orchestrator.enqueue_push_stages(["1-5"]).ok
-        assert runtime.orchestrator.run_next_mission().failure_category == "combat_mid_defeat"
+        _, rep_raise = runtime.orchestrator.execute_raise_operator(operator_name="玫兰莎", target_level=20)
+        assert rep_raise.failure_category == "resource_exhausted"
+        _, rep_push = runtime.orchestrator.execute_push_stage(stage="1-5")
+        assert rep_push.failure_category == "combat_mid_defeat"
         assert mem.load_runtime_state().last_mission_report["kind"] == "push_stage"
     finally:
         runtime.close()
@@ -515,11 +515,14 @@ def test_resource_shortage_survives_intervening_stage_report_and_reloads(tmp_pat
         queue_status = restored.orchestrator.queue_status()
         assert queue_status["operator_resource_shortage"]["reason"] == "作战记录不足"
         prompt = restored.agent._build_strategic_prompt(queue_status=queue_status)
-        assert '"reason": "作战记录不足"' in prompt
-        assert not restored.orchestrator.enqueue_raise_operators(targets).ok
+        assert '"reason":"作战记录不足"' in prompt
+        res_blocked, _ = restored.orchestrator.execute_raise_operator(operator_name="玫兰莎", target_level=20)
+        assert res_blocked.ok is False
         fast.fast_levelup_operator.assert_called_once()
-        assert restored.orchestrator.enqueue_daily_routine(["award"]).ok
-        assert restored.orchestrator.run_next_mission().status == "completed"
-        assert restored.orchestrator.enqueue_raise_operators(targets).ok
+        res_award, rep_award = restored.orchestrator.execute_collect_rewards(include_infrast=False, include_recruit=False, include_mall=False)
+        assert res_award.ok and rep_award.status == "completed"
+        fast.fast_levelup_operator.return_value = ToolResult(ok=True, code=ErrorCode.OK, data={"after_lv": 20})
+        res_after, _ = restored.orchestrator.execute_raise_operator(operator_name="玫兰莎", target_level=20)
+        assert res_after.ok is True
     finally:
         restored.close()

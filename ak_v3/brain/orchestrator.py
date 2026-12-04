@@ -1,8 +1,19 @@
-"""Stage C Pillars C2 & C3: Local 0-Token Mission Orchestrator and Unified Failure Attribution Bus."""
+"""Single-Step Fixed Action Executor & Unified Failure Attribution Bus.
+
+Replaces legacy multi-step blind mission queues with deterministic single-step atomic
+execution backed by hard P0 safety guardrails:
+- P0 #1: Hard SafetyGuard check (0 originite / 0 recharge) + WAL gacha pity logging.
+- P0 #2: Immediate ``paused_auth`` / ``paused_guard`` classification on auth/guard triggers.
+- P0 #3: Hard ``0-11`` Rhode Island Base unlock gate (auto-strips ``infrast`` before unlock).
+- P0 #4: Hard 3★ auto-deploy gate on ``farm_stage`` (refuses un-3★ stages; returns safe list).
+- P0 #5: Exact official EXP/LMD arithmetic pre-check & 1★/2★ EXP ban on ``raise_operator``.
+- P0 #7: Consecutive identical failure circuit breaker (blocks >= 2 blind retries).
+"""
 
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import inspect
 import re
 import threading
 from typing import Any, Callable
@@ -18,6 +29,13 @@ from ..contracts import (
     RuntimeState,
     ToolResult,
 )
+from .strategist import (
+    _is_infrast_unlocked,
+    estimate_levelup_cost,
+    estimate_promotion_cost,
+    list_safe_3star_farm_stages,
+    parse_danger_level,
+)
 
 _AUTH_ERROR_RE = re.compile(r"(验证码|人机验证|滑动验证|安全验证|登录失效|账号登录|扫码登录|实名认证)")
 _KILLS_RATIO_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
@@ -27,14 +45,11 @@ _RESOURCE_SHORTAGE_RE = re.compile(
 )
 _NAV_FAILED_RE = re.compile(r"(未找到节点|未解锁|章节.*未|导航.*失败|无法直达)")
 _COPILOT_MISSING_RE = re.compile(r"(无适配.*作业|未找到.*作业|copilot_missing|没有可用作业)")
+_SANITY_EXHAUSTED_RE = re.compile(r"(理智不足|理智耗尽|out_of_sanity)")
 _OPERATOR_RESOURCE_RETRY_DELAY = timedelta(hours=2)
 _VALID_CATEGORIES = {cat.value for cat in FailureCategory}
-
-
-_SUPPORTED_ACCOUNT_ACTIONS = frozenset(
-    {"calibrate_telemetry", "scan_depot", "scan_box", "gacha_ten", "gacha_once", "raise_potential", "collect_mail"}
-)
 _VALID_SUPPORT_MODES = frozenset({"auto", "prefer", "off"})
+_SUPPORTED_SYNC_SCOPES = frozenset({"home", "box", "depot", "raise_potential", "collect_mail"})
 
 
 def _now_iso() -> str:
@@ -42,7 +57,7 @@ def _now_iso() -> str:
 
 
 def _new_mission_id() -> str:
-    return f"mis-{uuid.uuid4().hex[:10]}"
+    return f"act-{uuid.uuid4().hex[:10]}"
 
 
 def _new_event(kind: str, summary: str, detail: dict[str, Any] | None = None) -> RuntimeEvent:
@@ -53,9 +68,6 @@ def _new_event(kind: str, summary: str, detail: dict[str, Any] | None = None) ->
         summary=summary,
         detail=detail or {},
     )
-
-
-_SANITY_EXHAUSTED_RE = re.compile(r"(理智不足|理智耗尽|out_of_sanity)")
 
 
 def _extract_kill_ratio(result: ToolResult) -> tuple[float | None, tuple[int, int] | None]:
@@ -107,7 +119,7 @@ def classify_failure(
     error_text = str(result.error or "").strip()
     combined_text = f"{error_text} {result.hint or ''}".strip()
 
-    if result.code == ErrorCode.GUARD_HALTED or result.code == ErrorCode.SAFETY_BLOCKED or _AUTH_ERROR_RE.search(combined_text):
+    if result.code in (ErrorCode.GUARD_HALTED, ErrorCode.SAFETY_BLOCKED) or _AUTH_ERROR_RE.search(combined_text):
         return (
             FailureCategory.AUTH_OR_GUARD_HALTED.value,
             "安全保护或登录验证触发停机，请保持停机并通知博士处理",
@@ -117,7 +129,7 @@ def classify_failure(
     if result.code == ErrorCode.TIMEOUT:
         return (
             FailureCategory.NAV_FAILED.value if kind in {"push_stage", "farm_stage"} else FailureCategory.UNKNOWN_UI_STUCK.value,
-            "执行超时，请核查当前界面、结算过渡与导航状态后再继续",
+            "执行超时，请核查当前界面、结算过渡与导航状态或切入 visual_rescue",
         )
     if (
         result.code in (ErrorCode.MODAL_OBSTRUCTED, ErrorCode.DEVICE_BUSY, ErrorCode.DEVICE_DISCONNECTED)
@@ -126,31 +138,32 @@ def classify_failure(
     ):
         return (
             FailureCategory.UNKNOWN_UI_STUCK.value,
-            "本地执行遇到界面阻塞，建议切入 Rescue Mode 视觉接管",
+            "本地执行遇到界面阻塞，建议调用 visual_rescue 视觉接管脱困",
         )
+
     explicit = str(data.get("failure_category") or "").strip()
     if explicit in _VALID_CATEGORIES:
         hint_map = {
-            FailureCategory.ELITE_CAP_REACHED.value: "已达当前精英等级上限，请改调 maa_train_operator 精英化或换练其他干员",
+            FailureCategory.ELITE_CAP_REACHED.value: "已达当前精英等级上限，请对干员执行精英化（target_elite）或换练其他核心",
             FailureCategory.RESOURCE_EXHAUSTED.value: (
-                "作战记录或龙门币已耗尽，严禁再次调用 enqueue_raise_operators！若需继续提练度请先刷 LS/CE 资源关，否则直接换方案或 finish_cycle 汇报"
+                "作战记录或龙门币不足，严禁重复调用 raise_operator！请先扫荡已 3★ 的 LS/CE 资源关或领取奖励"
                 if kind == "raise_operator"
-                else "作战记录、龙门币或理智不足，建议改刷 LS/CE 资源关或等待理智恢复"
+                else "作战记录、龙门币或理智不足，建议扫荡已 3★ 资源关或休眠等待理智恢复"
             ),
-            FailureCategory.AUTH_OR_GUARD_HALTED.value: "安全保护或登录验证触发停机，请通知博士人工介入处理",
-            FailureCategory.NAV_FAILED.value: "关卡未解锁或导航未找到节点，请核查前置主线/TR教学关状态",
-            FailureCategory.COPILOT_MISSING.value: "无适配低练 PRTS 作业，请交由阶段 B 本地排阵器生成剧本",
-            FailureCategory.COMBAT_EARLY_LEAK.value: "开局漏怪（击杀比<25%），建议切换双先锋快攻变体 B 或检查先锋/狙击练度",
-            FailureCategory.COMBAT_MID_DEFEAT.value: "中段倒T/缺伤（击杀比25%~85%），停止送理智，优先提升前排与医疗等级",
-            FailureCategory.COMBAT_LATE_DEFEAT.value: "尾波惜败（击杀比>85%），微调提升核心输出等级 2~3 级后复打",
-            FailureCategory.UNKNOWN_UI_STUCK.value: "遇到未知界面/遮罩阻塞，建议切换 Rescue Mode 视觉接管脱困",
+            FailureCategory.AUTH_OR_GUARD_HALTED.value: "安全保护或登录验证触发停机，请通知博士人工介入",
+            FailureCategory.NAV_FAILED.value: "关卡未解锁或未找到节点，请核查前置主线/教学关或已 3★ 清单",
+            FailureCategory.COPILOT_MISSING.value: "无适配低练作业，建议开启好友助战或提升练度",
+            FailureCategory.COMBAT_EARLY_LEAK.value: "开局漏怪（击杀比<25%），检查先锋费用/阻挡与对空配置",
+            FailureCategory.COMBAT_MID_DEFEAT.value: "中段倒T/缺伤（击杀比25%~85%），停止硬凹，优先拉练度或借满配助战",
+            FailureCategory.COMBAT_LATE_DEFEAT.value: "尾波惜败（击杀比>85%），微调提升核心输出等级或借好友助战",
+            FailureCategory.UNKNOWN_UI_STUCK.value: "遇到未知界面/遮罩阻塞，建议调用 visual_rescue 视觉接管",
         }
-        return explicit, hint_map.get(explicit, result.hint or "请根据战报决策下一步")
+        return explicit, hint_map.get(explicit, result.hint or "请结合知识库与战报调整策略")
 
     if _ELITE_CAP_RE.search(error_text or combined_text):
         return (
             FailureCategory.ELITE_CAP_REACHED.value,
-            "已达当前精英等级上限，改调 maa_train_operator(target_elite=1) 或换练其他干员",
+            "已达当前精英等级上限，请对干员执行精英化或换练其他核心",
         )
 
     if _NAV_FAILED_RE.search(error_text) or (
@@ -160,10 +173,9 @@ def classify_failure(
     ):
         return (
             FailureCategory.NAV_FAILED.value,
-            "章节未解锁或地图搜索不到节点，请核查前置主线与 TR 教学关并修正账号快照",
+            "章节未解锁或地图搜索不到节点，请核查前置主线/教学关并校准首页状态",
         )
 
-    # Check combat defeat telemetry BEFORE generic resource hints (e.g. _LEVELING_BREAKER_HINT mentions EXP/LMD).
     ratio, pair = _extract_kill_ratio(result)
     if is_predefined and (ratio is not None or outcome == "defeat" or bool(data.get("stage_breaker_tripped"))):
         pair_txt = f" ({pair[0]}/{pair[1]})" if pair is not None else ""
@@ -171,83 +183,46 @@ def classify_failure(
         mech_part = f" 关卡机制提示：{mechanics_hint}" if mechanics_hint else ""
         return (
             cat,
-            f"预设编队教学关翻车{pair_txt}，与自身 Box 练度无关（严禁为此升级干员），请检查地形站位、部署顺序或可激活场景装置后重试/切 Rescue 接管。{mech_part}".strip(),
+            f"预设编队教学关翻车{pair_txt}，与自身 Box 练度无关（严禁为此升级干员），请调用 visual_rescue 按机制与聚光灯引导通关。{mech_part}".strip(),
         )
     if ratio is not None:
         pair_txt = f" ({pair[0]}/{pair[1]})" if pair is not None else ""
         if ratio < 0.25:
-            return (
-                FailureCategory.COMBAT_EARLY_LEAK.value,
-                f"开局漏怪{pair_txt}，击杀比<25%，建议切双低费先锋快攻变体 B 或检查开局部署/练度",
-            )
+            return FailureCategory.COMBAT_EARLY_LEAK.value, f"开局漏怪{pair_txt}，击杀比<25%，检查开局先锋/对空配置"
         if ratio <= 0.85:
-            return (
-                FailureCategory.COMBAT_MID_DEFEAT.value,
-                f"中段倒T/缺伤{pair_txt}，击杀比25%~85%，停止送理智并优先提升指定前排/医疗等级",
-            )
-        return (
-            FailureCategory.COMBAT_LATE_DEFEAT.value,
-            f"尾波高压惜败{pair_txt}，击杀比>85%，建议将核心输出升 2~3 级后再试",
-        )
+            return FailureCategory.COMBAT_MID_DEFEAT.value, f"中段倒T/缺伤{pair_txt}，击杀比25%~85%，停止硬凹并转去拉练度或借满配助战"
+        return FailureCategory.COMBAT_LATE_DEFEAT.value, f"尾波高压惜败{pair_txt}，击杀比>85%，建议略微提升核心输出或借好友助战"
 
     attribution = str(data.get("attribution") or "").strip().lower()
     if attribution == "early_leak":
-        return (
-            FailureCategory.COMBAT_EARLY_LEAK.value,
-            "开局漏怪，建议切换双先锋快攻变体 B 或检查先锋/狙击练度",
-        )
+        return FailureCategory.COMBAT_EARLY_LEAK.value, "开局漏怪，检查低费先锋/阻挡与对空配置"
     if attribution == "late_defeat":
-        return (
-            FailureCategory.COMBAT_LATE_DEFEAT.value,
-            "尾波高压惜败，建议将核心输出升 2~3 级后再试",
-        )
-    if (
-        attribution == "mid_defeat"
-        or str(data.get("battle_outcome") or "").strip().lower() == "defeat"
-        or bool(data.get("stage_breaker_tripped"))
-    ):
-        return (
-            FailureCategory.COMBAT_MID_DEFEAT.value,
-            "作战战败或已触发防死磕熔断，停止送理智并优先提升主力编队练度",
-        )
+        return FailureCategory.COMBAT_LATE_DEFEAT.value, "尾波高压惜败，建议略微提升核心输出或借好友助战"
+    if attribution == "mid_defeat" or outcome == "defeat" or bool(data.get("stage_breaker_tripped")):
+        return FailureCategory.COMBAT_MID_DEFEAT.value, "作战战败或已触发防死磕熔断，停止硬凹并优先提升核心练度/借好友助战"
 
     if _RESOURCE_SHORTAGE_RE.search(error_text):
         if kind == "raise_operator" and not _SANITY_EXHAUSTED_RE.search(error_text):
             return (
                 FailureCategory.RESOURCE_EXHAUSTED.value,
-                "作战记录或龙门币已耗尽，严禁再次调用 enqueue_raise_operators！若需继续提练度请先刷 LS/CE 资源关，否则直接换方案或 finish_cycle 汇报",
+                "作战记录或龙门币不足，严禁重复调用 raise_operator！请先扫荡已 3★ 的 LS/CE 资源关或领取奖励",
             )
-        return (
-            FailureCategory.RESOURCE_EXHAUSTED.value,
-            "作战记录、龙门币或理智不足，请停手并按需安排刷 LS/CE 资源关",
-        )
+        return FailureCategory.RESOURCE_EXHAUSTED.value, "作战记录、龙门币或理智不足，请改刷已 3★ 资源关或休眠等待恢复"
 
     if _COPILOT_MISSING_RE.search(combined_text):
-        return (
-            FailureCategory.COPILOT_MISSING.value,
-            "PRTS 暂无低练适配作业，自动交由阶段 B 本地排阵器生成剧本",
-        )
+        return FailureCategory.COPILOT_MISSING.value, "PRTS 暂无低练适配作业，建议开启好友助战或由排阵器尝试"
 
     if _NAV_FAILED_RE.search(combined_text):
-        return (
-            FailureCategory.NAV_FAILED.value,
-            "章节未解锁或地图搜索不到节点，请核查前置主线与 TR 教学关并修正账号快照",
-        )
+        return FailureCategory.NAV_FAILED.value, "章节未解锁或地图搜索不到节点，请核查前置主线与教学关"
 
     if kind in {"push_stage", "farm_stage"} and result.code == ErrorCode.MAA_FAILED:
-        return (
-            FailureCategory.NAV_FAILED.value,
-            "MAA 未能成功进入关卡或执行导航，请核查当前页面与关卡解锁进度",
-        )
+        return FailureCategory.NAV_FAILED.value, "MAA 未能成功进入关卡，请核查当前页面与关卡解锁进度"
 
-    return (
-        FailureCategory.UNKNOWN_UI_STUCK.value,
-        result.hint or "连续本地执行受阻，建议切入 Rescue Mode 检查现场画面",
-    )
+    return FailureCategory.UNKNOWN_UI_STUCK.value, result.hint or "本地执行受阻，建议调用 visual_rescue 检查现场画面"
 
 
-class LocalMissionOrchestrator:
-    """Crash-safe local host mission queue & 0-token execution hub (Pillars C2 & C3)."""
+class FixedActionExecutor:
+    """Single-step deterministic executor for atomic Brain actions with hard P0 guardrails."""
 
     def __init__(
         self,
@@ -273,11 +248,25 @@ class LocalMissionOrchestrator:
         self._get_state = state_getter
         self._save_state = state_saver
         self._lock = lock
+        self._consecutive_fails: dict[str, int] = {}
+        self._recent_actions: list[dict[str, Any]] = []
+
+    # ------------------------------------------------------------------
+    # Lightweight WebUI / RuntimeState compatibility surface
+    # ------------------------------------------------------------------
 
     def has_pending_missions(self) -> bool:
         with self._lock:
             queue = getattr(self._get_state(), "mission_queue", []) or []
             return any(item.status in ("pending", "running") for item in queue)
+
+    def recent_actions(self, limit: int = 5) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._recent_actions[-max(1, limit) :])
+
+    def reset_failure_breakers(self) -> None:
+        with self._lock:
+            self._consecutive_fails.clear()
 
     def _active_resource_shortage_locked(self) -> OperatorResourceShortage | None:
         shortage = self._get_state().operator_resource_shortage
@@ -296,18 +285,32 @@ class LocalMissionOrchestrator:
                 "resource_shortage": shortage.model_dump(mode="json"),
                 "deferred": deferred,
             },
-            hint="先刷 LS/CE 或领取资源，然后再安排升级。",
+            hint="先扫荡已 3★ 的 LS/CE 资源本或领取奖励，然后再尝试升级。",
         )
+
+    def _mission_target(self, item: MissionItem) -> str:
+        params = item.params or {}
+        if item.kind in ("push_stage", "farm_stage"):
+            return str(params.get("stage") or params.get("fight_stage") or "")
+        if item.kind == "raise_operator":
+            return str(params.get("operator_name") or "")
+        if item.kind == "account_action":
+            return str(params.get("action") or "")
+        if item.kind == "daily_routine":
+            mods = params.get("modules") or []
+            return ",".join(str(m) for m in mods)
+        return item.id
 
     def queue_status(self) -> dict[str, Any]:
         with self._lock:
             queue = list(getattr(self._get_state(), "mission_queue", []) or [])
             shortage = self._active_resource_shortage_locked()
+            breakers = {k: v for k, v in self._consecutive_fails.items() if v >= 2}
         counts = {"pending": 0, "running": 0, "completed": 0, "failed": 0, "skipped": 0}
         upcoming: list[dict[str, Any]] = []
         for item in queue:
             counts[item.status] = counts.get(item.status, 0) + 1
-            if item.status in ("running", "pending") and len(upcoming) < 5:
+            if item.status in ("running", "pending") and len(upcoming) < 2:
                 upcoming.append(
                     {
                         "id": item.id,
@@ -323,243 +326,98 @@ class LocalMissionOrchestrator:
             "counts": counts,
             "upcoming": upcoming,
             "operator_resource_shortage": shortage.model_dump(mode="json") if shortage else None,
+            "consecutive_failure_breakers": breakers,
         }
 
-    def _mission_target(self, item: MissionItem) -> str:
-        params = item.params or {}
-        if item.kind in ("push_stage", "farm_stage"):
-            return str(params.get("stage") or params.get("fight_stage") or "")
-        if item.kind == "raise_operator":
-            return str(params.get("operator_name") or "")
-        if item.kind == "account_action":
-            return str(params.get("action") or "")
-        if item.kind == "daily_routine":
-            mods = params.get("modules") or []
-            return ",".join(str(m) for m in mods)
-        return item.id
+    # ------------------------------------------------------------------
+    # Internal state helpers
+    # ------------------------------------------------------------------
 
-    def _append_items(self, new_items: list[MissionItem]) -> dict[str, Any]:
-        with self._lock:
-            state = self._get_state()
-            retained = list(getattr(state, "mission_queue", []) or [])
-            # Trim older finished items so persisted runtime_state.json remains compact.
-            finished = [it for it in retained if it.status in ("completed", "failed", "skipped")]
-            active = [it for it in retained if it.status in ("pending", "running")]
-            merged = finished[-15:] + active + new_items
-            updated = state.model_copy(update={"mission_queue": merged})
-            self._save_state(updated)
-            return {
-                "enqueued_count": len(new_items),
-                "enqueued_ids": [it.id for it in new_items],
-                "pending_total": len(active) + len(new_items),
-            }
-
-    def enqueue_push_stages(
-        self,
-        stages: list[str],
-        stop_on_failure: bool = True,
-        allow_auto_planner: bool = True,
-        support_mode: str = "auto",
-    ) -> ToolResult:
-        if not isinstance(stages, list) or not stages:
-            return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="enqueue_push_stages 需要非空 stages 关卡列表")
-        norm_support = str(support_mode or "auto").strip().lower() or "auto"
-        if norm_support not in _VALID_SUPPORT_MODES:
-            return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error=f"无效 support_mode：{support_mode!r}")
-        items: list[MissionItem] = []
-        created_at = _now_iso()
-        for raw in stages:
-            code = str(raw or "").strip().upper()
-            if not code:
-                return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="stages 中包含空关卡代号")
-            items.append(
-                MissionItem(
-                    id=_new_mission_id(),
-                    kind="push_stage",
-                    params={
-                        "stage": code,
-                        "allow_auto_planner": bool(allow_auto_planner),
-                        "support_mode": norm_support,
-                    },
-                    stop_on_failure=bool(stop_on_failure),
-                    created_at=created_at,
-                )
+    def _cleared_stages(self) -> tuple[set[str], set[str]]:
+        read_ledger_fn = getattr(self.memory, "read_ledger_snapshot", None)
+        if callable(read_ledger_fn):
+            snap = read_ledger_fn()
+            return (
+                {str(c).strip().upper() for c in snap.cleared_stage_codes() if str(c).strip()},
+                {str(c).strip().upper() for c in snap.auto_deploy_codes() if str(c).strip()},
             )
-        summary = self._append_items(items)
-        summary["stages"] = [it.params["stage"] for it in items]
-        summary["support_mode"] = norm_support
-        return ToolResult(ok=True, code=ErrorCode.OK, data=summary)
-
-    def enqueue_account_action(self, action: str) -> ToolResult:
-        clean_action = str(action or "").strip().lower()
-        if clean_action not in _SUPPORTED_ACCOUNT_ACTIONS:
-            return ToolResult(
-                ok=False,
-                code=ErrorCode.BAD_ARGS,
-                error=f"不支持的账号动作：{action!r}（支持：{', '.join(sorted(_SUPPORTED_ACCOUNT_ACTIONS))}）",
-            )
-        item = MissionItem(
-            id=_new_mission_id(),
-            kind="account_action",
-            params={"action": clean_action},
-            stop_on_failure=True,
-            created_at=_now_iso(),
-        )
-        summary = self._append_items([item])
-        summary["action"] = clean_action
-        return ToolResult(ok=True, code=ErrorCode.OK, data=summary)
-
-    def enqueue_raise_operators(self, targets: list[dict[str, Any]]) -> ToolResult:
-        if not isinstance(targets, list) or not targets:
-            return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="enqueue_raise_operators 需要非空 targets 列表")
-        items: list[MissionItem] = []
-        created_at = _now_iso()
-        for row in targets:
-            if not isinstance(row, dict):
-                return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="targets 每项必须是对象")
-            op_name = str(row.get("operator_name") or row.get("name") or "").strip()
-            if not op_name:
-                return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="raise_operator 缺少 operator_name")
-            has_goal = any(
-                row.get(k) is not None for k in ("target_level", "target_elite", "target_skill_level", "skill_mastery")
-            )
-            if not has_goal:
-                return ToolResult(
-                    ok=False,
-                    code=ErrorCode.BAD_ARGS,
-                    error=f"干员 {op_name} 至少需要提供 target_level / target_elite / target_skill_level 之一",
-                )
-            params = {
-                "operator_name": op_name,
-                "target_level": row.get("target_level"),
-                "target_elite": row.get("target_elite"),
-                "target_skill_level": row.get("target_skill_level"),
-                "skill_mastery": row.get("skill_mastery"),
-            }
-            items.append(
-                MissionItem(
-                    id=_new_mission_id(),
-                    kind="raise_operator",
-                    params=params,
-                    stop_on_failure=bool(row.get("stop_on_failure", True)),
-                    created_at=created_at,
-                )
-            )
-        with self._lock:
-            shortage = self._active_resource_shortage_locked()
-            if shortage is not None and any(it.params["target_level"] is not None for it in items):
-                return self._leveling_blocked(shortage)
-            summary = self._append_items(items)
-        summary["operators"] = [it.params["operator_name"] for it in items]
-        return ToolResult(ok=True, code=ErrorCode.OK, data=summary)
-
-    def enqueue_daily_routine(
-        self,
-        modules: list[str],
-        fight_stage: str = "",
-        repeat: int = 1,
-        drones: str = "_NotUse",
-    ) -> ToolResult:
-        clean_mods = [str(m).strip().lower() for m in (modules or []) if str(m).strip()]
-        clean_stage = str(fight_stage or "").strip().upper()
-        if not clean_mods and not clean_stage:
-            return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="enqueue_daily_routine 需要非空 modules 或 fight_stage")
-
-        rep = max(1, int(repeat or 1))
-        created_at = _now_iso()
-        items: list[MissionItem] = []
-        daily_mods = [m for m in clean_mods if m != "fight"] if clean_stage else list(clean_mods)
-        if daily_mods:
-            items.append(
-                MissionItem(
-                    id=_new_mission_id(),
-                    kind="daily_routine",
-                    params={
-                        "modules": daily_mods,
-                        "fight_stage": "",
-                        "drones": str(drones or "_NotUse").strip() or "_NotUse",
-                    },
-                    stop_on_failure=False,
-                    created_at=created_at,
-                )
-            )
-        if clean_stage:
-            items.append(
-                MissionItem(
-                    id=_new_mission_id(),
-                    kind="farm_stage",
-                    params={"stage": clean_stage, "repeat": rep, "drones": str(drones or "_NotUse").strip() or "_NotUse"},
-                    stop_on_failure=True,
-                    created_at=created_at,
-                )
-            )
-        summary = self._append_items(items)
-        return ToolResult(ok=True, code=ErrorCode.OK, data=summary)
-
-    def _select_next_item_locked(self) -> tuple[int, MissionItem] | None:
-        queue = list(getattr(self._get_state(), "mission_queue", []) or [])
-        for status in ("running", "pending"):
-            for idx, item in enumerate(queue):
-                if item.status == status:
-                    return idx, item
-        return None
+        cleared_fn = getattr(self.memory, "get_cleared_stages", None)
+        cleared = {str(c).strip().upper() for c in (cleared_fn() if callable(cleared_fn) else ()) if str(c).strip()}
+        c3_fn = getattr(self.memory, "get_verified_3star_stages", None)
+        c3 = {str(c).strip().upper() for c in (c3_fn() if callable(c3_fn) else cleared) if str(c).strip()}
+        return cleared, c3
 
     def _compute_box_avg_level(self) -> float:
         get_box = getattr(self.memory, "get_box", None)
         if not callable(get_box):
             return 0.0
-        rows = get_box() or []
-        levels = [float(r["level"]) for r in rows if isinstance(r, dict) and isinstance(r.get("level"), (int, float))]
-        if not levels:
+        rows = [r for r in (get_box() or ()) if isinstance(r, dict) and r.get("own", True)]
+        if not rows:
             return 0.0
-        return round(sum(levels) / len(levels), 1)
+        effs = sorted(
+            (int(r.get("level", 1) or 1) + int(r.get("elite", 0) or 0) * 40 for r in rows),
+            reverse=True,
+        )[:8]
+        return round(sum(effs) / len(effs), 1) if effs else 0.0
 
     def _stage_danger_level(self, stage: str) -> str:
-        lookup = getattr(self.gamedata, "lookup_stage", None)
-        if not callable(lookup) or not stage:
+        if not stage or not hasattr(self.gamedata, "lookup_stage"):
             return ""
-        row = lookup(stage)
-        if isinstance(row, dict):
-            return str(row.get("danger_level") or "")
-        return ""
+        meta = self.gamedata.lookup_stage(stage)
+        return str(meta.get("danger_level") or "") if isinstance(meta, dict) else ""
 
-    def _resolve_copilot_target(self, stage: str) -> str | None:
-        raw = str(stage or "").strip()
-        if not raw:
+    def _current_operator_row(self, op_name: str) -> dict[str, Any] | None:
+        get_box = getattr(self.memory, "get_box", None)
+        if not callable(get_box):
             return None
-        if raw.startswith(("prts://", "maa://")) or raw.lower().endswith(".json"):
-            return raw
-        list_fn = getattr(self.memory, "list_copilots", None)
-        if callable(list_fn):
-            try:
-                local = list_fn(raw) or []
-                if local:
-                    first = local[0]
-                    path = first.get("path") if isinstance(first, dict) else str(first)
-                    if path:
-                        return str(path)
-            except Exception:
-                pass
-        search_fn = getattr(self.maa_toolkit, "prts_search", None)
-        if callable(search_fn):
-            try:
-                sres = search_fn(stage=raw)
-                if getattr(sres, "ok", False) and isinstance(sres.data, dict):
-                    rec = sres.data.get("recommended")
-                    if isinstance(rec, dict) and rec.get("target"):
-                        return str(rec["target"])
-                    items = sres.data.get("results") or sres.data.get("copilots") or []
-                    if items and isinstance(items[0], dict) and items[0].get("target"):
-                        return str(items[0]["target"])
-            except Exception:
-                pass
+        try:
+            for row in get_box() or ():
+                if isinstance(row, dict) and str(row.get("name") or "").strip() == op_name:
+                    return dict(row)
+        except Exception:
+            pass
         return None
+
+    def _sync_operator_progress_to_box(
+        self,
+        op_name: str,
+        *,
+        new_level: int | None = None,
+        new_elite: int | None = None,
+    ) -> None:
+        if new_level is None and new_elite is None:
+            return
+        ledger = getattr(self.memory, "ledger", None)
+        if ledger is not None:
+            try:
+                res = ledger.commit_operator_delta(op_name, new_elite=new_elite, new_level=new_level, source="fixed_executor_raise")
+                ledger.invalidate_fields(("lmd",), reason="operator_raise")
+                if res.get("ok"):
+                    return
+            except Exception:
+                pass
+        get_box = getattr(self.memory, "get_box", None)
+        save_box = getattr(self.memory, "save_box", None)
+        if not callable(get_box) or not callable(save_box):
+            return
+        try:
+            rows = list(get_box() or [])
+            for idx, row in enumerate(rows):
+                if isinstance(row, dict) and str(row.get("name") or "").strip() == op_name:
+                    copy_row = dict(row)
+                    if new_elite is not None and int(copy_row.get("elite", 0) or 0) < int(new_elite):
+                        copy_row["elite"] = int(new_elite)
+                    if new_level is not None:
+                        copy_row["level"] = int(new_level)
+                    rows[idx] = copy_row
+                    save_box(rows)
+                    return
+        except Exception:
+            pass
 
     def _should_try_friend_support(self, stage: str, support_mode: str) -> bool:
         mode = str(support_mode or "auto").strip().lower()
-        if mode == "off" or not stage:
-            return False
-        if stage.upper().startswith("TR-"):
+        if mode == "off" or not stage or stage.upper().startswith("TR-"):
             return False
         lookup = getattr(self.gamedata, "lookup_stage", None)
         meta = lookup(stage) if callable(lookup) else None
@@ -567,7 +425,6 @@ class LocalMissionOrchestrator:
             return False
         if mode == "prefer":
             return True
-        # Auto mode triggers when stage already failed >= 1 or danger gap >= 8 and friend supports exist.
         get_friends = getattr(self.memory, "get_friend_supports", None)
         friends = get_friends() if callable(get_friends) else []
         if not friends:
@@ -575,25 +432,14 @@ class LocalMissionOrchestrator:
         sf_fn = getattr(self.maa_toolkit, "get_stage_failure_status", None)
         if callable(sf_fn):
             try:
-                sf = sf_fn(stage) or {}
-                if int(sf.get("fail_count", 0) or 0) >= 1:
+                if int((sf_fn(stage) or {}).get("fail_count", 0) or 0) >= 1:
                     return True
             except Exception:
                 pass
-        from .strategist import parse_danger_level
-
         danger_val = parse_danger_level(self._stage_danger_level(stage))
-        box_avg = self._compute_box_avg_level()
-        return danger_val > 0 and (danger_val - box_avg) >= 8.0
+        return danger_val > 0 and (danger_val - self._compute_box_avg_level()) >= 8.0
 
-    def _run_push_once(
-        self,
-        stage: str,
-        *,
-        allow_auto_planner: bool,
-        support_mode: str = "auto",
-        max_attempts: int = 3,
-    ) -> ToolResult:
+    def _run_push_once(self, stage: str, *, allow_auto_planner: bool, support_mode: str = "auto", max_attempts: int = 3) -> ToolResult:
         if self._should_try_friend_support(stage, support_mode):
             find_fn = getattr(self.maa_toolkit, "find_support_carry_copilot", None)
             if callable(find_fn):
@@ -612,578 +458,148 @@ class LocalMissionOrchestrator:
                         return sup_res
         if allow_auto_planner:
             return self.maa_toolkit.maa_auto_battle(stage_code=stage, max_attempts=max_attempts, auto_navigate=True)
-        target = self._resolve_copilot_target(stage)
-        if not target:
-            return ToolResult(
-                ok=False,
-                code=ErrorCode.VERIFICATION_FAILED,
-                error=f"未找到关卡 {stage} 的适配本地或 PRTS 作业",
-                data={"stage": stage, "failure_category": FailureCategory.COPILOT_MISSING.value},
-                hint="请开启 allow_auto_planner=true 交由本地排阵器生成剧本。",
-            )
-        return self.maa_toolkit.maa_copilot(target=target, auto_navigate=True)
-
-    def _execute_push_stage(self, item: MissionItem, *, stop_event: threading.Event | None) -> tuple[ToolResult, list[dict[str, Any]]]:
-        stage = str(item.params.get("stage") or "").strip()
-        allow_auto_planner = bool(item.params.get("allow_auto_planner", True))
-        support_mode = str(item.params.get("support_mode") or "auto")
-        attempts: list[dict[str, Any]] = []
-
-        if stop_event is not None and stop_event.is_set():
-            return ToolResult(ok=False, code=ErrorCode.CANCELLED, error="任务执行前收到停止信号"), attempts
-
-        res = self._run_push_once(
-            stage,
-            allow_auto_planner=allow_auto_planner,
-            support_mode=support_mode,
-            max_attempts=3,
-        )
-        bp = (res.data or {}).get("battle_progress") if isinstance(res.data, dict) else None
-        kills_val = (res.data or {}).get("kills") if isinstance(res.data, dict) else None
-        if kills_val is None and isinstance(bp, dict):
-            kills_val = bp.get("max_kills")
-        total_val = (res.data or {}).get("enemies_total") if isinstance(res.data, dict) else None
-        if total_val is None and isinstance(bp, dict):
-            total_val = bp.get("enemies_total")
-
-        attempts.append(
-            {
-                "source": "maa_auto_battle" if allow_auto_planner else "maa_copilot",
-                "ok": res.ok,
-                "code": res.code.value,
-                "error": res.error,
-                "kills": kills_val,
-                "enemies_total": total_val,
-                "latency_ms": res.latency_ms,
-            }
+        return ToolResult(
+            ok=False,
+            code=ErrorCode.VERIFICATION_FAILED,
+            error=f"关卡 {stage} 缺少可用作业且未允许自动排阵",
+            data={"stage": stage, "failure_category": FailureCategory.COPILOT_MISSING.value},
         )
 
-        # Up to 2 local System1Reflex cleanup bursts if UI obstruction halted entry.
-        if (
-            not res.ok
-            and (res.code == ErrorCode.MODAL_OBSTRUCTED or res.data.get("battle_outcome") == "modal_obstructed")
-            and self.system1_reflex is not None
-            and getattr(self.system1_reflex, "enabled", False)
-            and self.ui_toolkit is not None
-        ):
-            for _ in range(2):
-                if stop_event is not None and stop_event.is_set():
-                    res = ToolResult(ok=False, code=ErrorCode.CANCELLED, error="任务收到停止信号")
-                    break
-                burst = self.system1_reflex.run_burst(
-                    self.ui_toolkit,
-                    stop_event=stop_event,
-                    guard=self.guard,
-                )
-                if stop_event is not None and stop_event.is_set():
-                    res = ToolResult(ok=False, code=ErrorCode.CANCELLED, error="任务收到停止信号")
-                    break
-                if getattr(burst, "auth_detected", False):
-                    res = ToolResult(
-                        ok=False,
-                        code=ErrorCode.GUARD_HALTED,
-                        error=f"登录或安全验证提示：{getattr(burst, 'auth_reason', '')}",
-                        data={"failure_category": FailureCategory.AUTH_OR_GUARD_HALTED.value},
-                    )
-                    break
-                if getattr(burst, "guard_halted", False):
-                    res = ToolResult(
-                        ok=False,
-                        code=ErrorCode.GUARD_HALTED,
-                        error="安全闸门停机",
-                        data={"failure_category": FailureCategory.AUTH_OR_GUARD_HALTED.value},
-                    )
-                    break
-                if not getattr(burst, "any_changed", False):
-                    break
-                res = self._run_push_once(
-                    stage,
-                    allow_auto_planner=allow_auto_planner,
-                    support_mode=support_mode,
-                    max_attempts=2,
-                )
-                attempts.append(
-                    {
-                        "source": "reflex_retry",
-                        "ok": res.ok,
-                        "code": res.code.value,
-                        "error": res.error,
-                        "latency_ms": res.latency_ms,
-                    }
-                )
-                if res.ok or not (res.code == ErrorCode.MODAL_OBSTRUCTED or res.data.get("battle_outcome") == "modal_obstructed"):
-                    break
+    # ------------------------------------------------------------------
+    # Unified single-step runner (P0 guardrails + breaker + WebUI state)
+    # ------------------------------------------------------------------
 
-        return res, attempts
-
-    def _current_operator_elite(self, op_name: str) -> int:
-        get_box = getattr(self.memory, "get_box", None)
-        if not callable(get_box):
-            return 0
-        try:
-            for row in get_box() or ():
-                if isinstance(row, dict) and str(row.get("name") or "").strip() == op_name:
-                    return max(0, int(row.get("elite", 0) or 0))
-        except Exception:
-            pass
-        return 0
-
-    def _sync_operator_progress_to_box(
-        self,
-        op_name: str,
-        *,
-        new_level: int | None = None,
-        new_elite: int | None = None,
-    ) -> None:
-        """Keep operator ledger/box fresh incrementally after local leveling/promotion."""
-        if new_level is None and new_elite is None:
-            return
-        ledger = getattr(self.memory, "ledger", None)
-        if ledger is not None:
-            try:
-                res = ledger.commit_operator_delta(op_name, new_elite=new_elite, new_level=new_level, source="orchestrator_raise")
-                ledger.invalidate_fields(("lmd",), reason="operator_raise")
-                if res.get("ok"):
-                    return
-            except Exception:
-                pass
-        get_box = getattr(self.memory, "get_box", None)
-        save_box = getattr(self.memory, "save_box", None)
-        if not callable(get_box) or not callable(save_box):
-            return
-        try:
-            rows = list(get_box() or [])
-            updated = False
-            for idx, row in enumerate(rows):
-                if isinstance(row, dict) and str(row.get("name") or "").strip() == op_name:
-                    copy_row = dict(row)
-                    if new_elite is not None and int(copy_row.get("elite", 0) or 0) < int(new_elite):
-                        copy_row["elite"] = int(new_elite)
-                        updated = True
-                    if new_level is not None and int(copy_row.get("level", 1) or 1) != int(new_level):
-                        copy_row["level"] = int(new_level)
-                        updated = True
-                    rows[idx] = copy_row
-                    break
-            if updated:
-                save_box(rows)
-        except Exception:
-            pass
-
-    def _execute_raise_operator(
-        self,
-        item: MissionItem,
-        *,
-        stop_event: threading.Event | None = None,
-    ) -> tuple[ToolResult, list[dict[str, Any]]]:
-        op_name = str(item.params.get("operator_name") or "").strip()
-        target_level = item.params.get("target_level")
-        target_elite = item.params.get("target_elite")
-        target_skill = item.params.get("target_skill_level")
-        skill_mastery = item.params.get("skill_mastery")
-        attempts: list[dict[str, Any]] = []
-        elite_done = False
-
-        if stop_event is not None and stop_event.is_set():
-            return ToolResult(ok=False, code=ErrorCode.CANCELLED, error="任务执行前收到停止信号"), attempts
-
-        last_res = ToolResult(ok=True, code=ErrorCode.OK, data={"operator": op_name})
-        if target_level is not None:
-            with self._lock:
-                shortage = self._active_resource_shortage_locked()
-            if shortage is not None:
-                return self._leveling_blocked(shortage, deferred=True), attempts
-            if self.fast_skills is None:
-                return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="fast_skills 未初始化"), attempts
-            cur_elite = self._current_operator_elite(op_name)
-            last_res = self.fast_skills.fast_levelup_operator(operator_name=op_name, target_level=int(target_level))
-            attempts.append(
-                {
-                    "source": "fast_levelup_operator",
-                    "ok": last_res.ok,
-                    "code": last_res.code.value,
-                    "error": last_res.error,
-                    "data": last_res.data,
-                }
-            )
-            if last_res.ok and isinstance(last_res.data, dict) and isinstance(last_res.data.get("after_lv"), int):
-                after_lv = int(last_res.data["after_lv"])
-                self._sync_operator_progress_to_box(op_name, new_level=after_lv)
-                consume_fn = getattr(self.memory, "consume_depot_exp", None)
-                before_lv = last_res.data.get("before_lv")
-                if callable(consume_fn) and isinstance(before_lv, int) and after_lv > before_lv:
-                    try:
-                        from .strategist import estimate_levelup_cost
-
-                        gd_op = self.gamedata.lookup_operator(op_name) if hasattr(self.gamedata, "lookup_operator") else None
-                        rarity = int((gd_op or {}).get("rarity", 3) or 3)
-                        used_exp, _ = estimate_levelup_cost(rarity, cur_elite, before_lv, after_lv)
-                        consume_fn(used_exp)
-                    except Exception:
-                        pass
-            cat = (last_res.data or {}).get("failure_category") if isinstance(last_res.data, dict) else ""
-            if not last_res.ok and cat == FailureCategory.ELITE_CAP_REACHED.value and target_elite is not None:
-                if stop_event is not None and stop_event.is_set():
-                    return ToolResult(ok=False, code=ErrorCode.CANCELLED, error="任务收到停止信号"), attempts
-                last_res = self.maa_toolkit.maa_train_operator(operator_name=op_name, target_elite=int(target_elite))
-                attempts.append(
-                    {
-                        "source": "maa_train_operator",
-                        "ok": last_res.ok,
-                        "code": last_res.code.value,
-                        "error": last_res.error,
-                    }
-                )
-                if last_res.ok:
-                    elite_done = True
-                    self._sync_operator_progress_to_box(op_name, new_level=1, new_elite=int(target_elite))
-                    if stop_event is not None and stop_event.is_set():
-                        return ToolResult(ok=False, code=ErrorCode.CANCELLED, error="任务收到停止信号"), attempts
-                    last_res = self.fast_skills.fast_levelup_operator(
-                        operator_name=op_name, target_level=int(target_level)
-                    )
-                    attempts.append(
-                        {
-                            "source": "fast_levelup_operator_post_elite",
-                            "ok": last_res.ok,
-                            "code": last_res.code.value,
-                            "error": last_res.error,
-                        }
-                    )
-                    if last_res.ok and isinstance(last_res.data, dict) and isinstance(last_res.data.get("after_lv"), int):
-                        after_lv_post = int(last_res.data["after_lv"])
-                        self._sync_operator_progress_to_box(op_name, new_level=after_lv_post)
-                        consume_fn = getattr(self.memory, "consume_depot_exp", None)
-                        before_lv_post = last_res.data.get("before_lv")
-                        if callable(consume_fn) and isinstance(before_lv_post, int) and after_lv_post > before_lv_post:
-                            try:
-                                from .strategist import estimate_levelup_cost
-
-                                gd_op = self.gamedata.lookup_operator(op_name) if hasattr(self.gamedata, "lookup_operator") else None
-                                rarity = int((gd_op or {}).get("rarity", 3) or 3)
-                                used_exp, _ = estimate_levelup_cost(rarity, int(target_elite), before_lv_post, after_lv_post)
-                                consume_fn(used_exp)
-                            except Exception:
-                                pass
-
-        rem_elite = None if elite_done else (int(target_elite) if target_elite is not None else None)
-        if last_res.ok and (rem_elite is not None or target_skill is not None or skill_mastery is not None):
-            if stop_event is not None and stop_event.is_set():
-                return ToolResult(ok=False, code=ErrorCode.CANCELLED, error="任务收到停止信号"), attempts
-            last_res = self.maa_toolkit.maa_train_operator(
-                operator_name=op_name,
-                target_elite=rem_elite,
-                target_skill_level=int(target_skill) if target_skill is not None else None,
-                skill_mastery=skill_mastery if isinstance(skill_mastery, list) else None,
-            )
-            attempts.append(
-                {
-                    "source": "maa_train_operator",
-                    "ok": last_res.ok,
-                    "code": last_res.code.value,
-                    "error": last_res.error,
-                }
-            )
-            if last_res.ok and rem_elite is not None:
-                self._sync_operator_progress_to_box(op_name, new_elite=rem_elite)
-
-        return last_res, attempts
-
-    def _execute_daily_or_farm(
-        self,
-        item: MissionItem,
-        *,
-        stop_event: threading.Event | None = None,
-    ) -> tuple[ToolResult, list[dict[str, Any]]]:
-        attempts: list[dict[str, Any]] = []
-        if stop_event is not None and stop_event.is_set():
-            return ToolResult(ok=False, code=ErrorCode.CANCELLED, error="任务执行前收到停止信号"), attempts
-        drones = str(item.params.get("drones") or "_NotUse")
-        if item.kind == "daily_routine":
-            mods = [str(m) for m in (item.params.get("modules") or [])]
-            stage = str(item.params.get("fight_stage") or "")
-            res = self.maa_toolkit.maa_daily(modules=mods, fight_stage=stage, drones=drones)
-            attempts.append({"source": "maa_daily", "ok": res.ok, "code": res.code.value, "error": res.error})
-            return res, attempts
-
-        stage = str(item.params.get("stage") or "")
-        repeat = max(1, int(item.params.get("repeat") or 1))
-        row = self.gamedata.lookup_stage(stage) if (stage and hasattr(self.gamedata, "lookup_stage")) else None
-        canonical_stage = str(row.get("code") or stage).strip() if isinstance(row, dict) else (stage.strip() or stage)
-        read_ledger_fn = getattr(self.memory, "read_ledger_snapshot", None)
-        if callable(read_ledger_fn):
-            auto_unlocked = canonical_stage.upper() in {c.upper() for c in read_ledger_fn().auto_deploy_codes()}
-        else:
-            is_3star_fn = getattr(self.memory, "is_stage_3star_cleared", None)
-            auto_unlocked = bool(is_3star_fn(canonical_stage)) if (canonical_stage and callable(is_3star_fn)) else True
-
-        last_res = ToolResult(ok=True, code=ErrorCode.OK, data={"stage": canonical_stage})
-        if canonical_stage and not auto_unlocked:
-            first_item = MissionItem(
-                id=item.id,
-                kind="push_stage",
-                params={"stage": canonical_stage, "allow_auto_planner": True},
-            )
-            last_res, first_attempts = self._execute_push_stage(first_item, stop_event=stop_event)
-            attempts.extend(
-                first_attempts
-                or [
-                    {
-                        "source": "farm_first_clear",
-                        "ok": last_res.ok,
-                        "code": last_res.code.value,
-                        "error": last_res.error,
-                    }
-                ]
-            )
-            if not last_res.ok:
-                return last_res, attempts
-            repeat = max(0, repeat - 1)
-            if repeat == 0:
-                return last_res, attempts
-
-        import inspect
-
-        daily_fn = self.maa_toolkit.maa_daily
-        supports_times = False
-        try:
-            sig = inspect.signature(daily_fn)
-            supports_times = "fight_times" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
-        except (TypeError, ValueError):
-            supports_times = False
-
-        for idx in range(repeat):
-            if stop_event is not None and stop_event.is_set():
-                return ToolResult(ok=False, code=ErrorCode.CANCELLED, error="刷关循环收到停止信号"), attempts
-            call_kwargs: dict[str, Any] = {"modules": ["fight"], "fight_stage": canonical_stage, "drones": drones}
-            if supports_times:
-                call_kwargs["fight_times"] = 1
-            last_res = daily_fn(**call_kwargs)
-            attempts.append(
-                {
-                    "source": f"farm_stage#{idx + 1}",
-                    "ok": last_res.ok,
-                    "code": last_res.code.value,
-                    "error": last_res.error,
-                    "fight_times": 1,
-                }
-            )
-            if not last_res.ok:
-                break
-        return last_res, attempts
-
-    def _execute_account_action(
-        self,
-        item: MissionItem,
-        *,
-        stop_event: threading.Event | None = None,
-    ) -> tuple[ToolResult, list[dict[str, Any]]]:
-        action = str(item.params.get("action") or "").strip().lower()
-        attempts: list[dict[str, Any]] = []
-        if stop_event is not None and stop_event.is_set():
-            return ToolResult(ok=False, code=ErrorCode.CANCELLED, error="任务执行前收到停止信号"), attempts
-        if action == "calibrate_telemetry":
-            nav_res = self.maa_toolkit.maa_navigate(target="home")
-            attempts.append({"source": "navigate_home", "ok": nav_res.ok, "code": nav_res.code.value, "error": nav_res.error})
-            if not nav_res.ok:
-                return nav_res, attempts
-            ctrl = getattr(self.ui_toolkit, "ctrl", None) or getattr(self.maa_toolkit, "ctrl", None)
-            ocr = getattr(getattr(self.ui_toolkit, "perception", None), "ocr", None) or getattr(self.maa_toolkit, "ocr", None)
-            ledger = getattr(self.memory, "ledger", None)
-            if ctrl is None or ocr is None or ledger is None:
-                res = ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="缺少控制器/OCR/账本，无法执行首页遥测校准")
-            else:
-                from ..perception.account_hud import AccountHUDReader
-
-                cal = AccountHUDReader(ocr).capture_consensus_telemetry(ctrl, ledger, scene="HOME")
-                if cal.get("ok"):
-                    res = ToolResult(ok=True, code=ErrorCode.OK, data=cal)
-                else:
-                    res = ToolResult(
-                        ok=False,
-                        code=ErrorCode.VERIFICATION_FAILED,
-                        error=str(cal.get("error") or "首页双帧遥测校准失败"),
-                        data=cal,
-                    )
-        elif action == "scan_depot":
-            res = self.maa_toolkit.maa_scan_depot()
-        elif action == "scan_box":
-            res = self.maa_toolkit.maa_scan_box()
-        elif action in _SUPPORTED_ACCOUNT_ACTIONS:
-            res = self.maa_toolkit.maa_utility(action=action)
-            if action in ("gacha_ten", "gacha_once") and res.ok:
-                ledger = getattr(self.memory, "ledger", None)
-                rec_fn = getattr(ledger, "record_gacha_pull", None) if ledger is not None else None
-                if callable(rec_fn):
-                    try:
-                        rec_fn(
-                            pulls=10 if action == "gacha_ten" else 1,
-                            banner_type=str(item.params.get("banner_type") or "standard"),
-                            cost_type=str(item.params.get("cost_type") or "orundum_or_permit"),
-                        )
-                    except Exception:
-                        pass
-        else:
-            res = ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error=f"未知账号动作：{action}")
-        attempts.append({"source": action, "ok": res.ok, "code": res.code.value, "error": res.error})
-        return res, attempts
-
-    def run_next_mission(
+    def _run_single_action(
         self,
         *,
+        kind: str,
+        target: str,
+        params: dict[str, Any],
+        runner: Callable[[], tuple[ToolResult, list[dict[str, Any]]]],
         stop_event: threading.Event | None = None,
         emit_event: Callable[[RuntimeEvent], None] | None = None,
         set_job: Callable[[str], None] | None = None,
-    ) -> MissionReport | None:
-        """Execute one queued mission locally at 0 LLM tokens and persist crash-safe report."""
+        bypass_breaker: bool = False,
+    ) -> tuple[ToolResult, MissionReport]:
+        """Run one atomic fixed action with P0 guard, circuit breaker, and crash-safe reporting."""
+        # P0 #1: Hard SafetyGuard check before touching the device.
         if self.guard is not None and self.guard.is_halted():
             reason = self.guard.status().halt_reason or "安全闸门停机"
-            return MissionReport(
+            res = ToolResult(
+                ok=False,
+                code=ErrorCode.GUARD_HALTED,
+                error=f"安全闸门已停机：{reason}",
+                data={"failure_category": FailureCategory.AUTH_OR_GUARD_HALTED.value},
+            )
+            rep = MissionReport(
                 mission_id="guard-precheck",
-                kind="guard",
-                target="",
+                kind=kind,
+                target=target,
                 status="paused_guard",
                 failure_category=FailureCategory.AUTH_OR_GUARD_HALTED.value,
                 suggested_next=reason,
-                summary=f"安全闸门已停机：{reason}",
+                summary=res.error or reason,
                 timestamp=_now_iso(),
             )
+            return res, rep
 
-        with self._lock:
-            picked = self._select_next_item_locked()
-            if picked is None:
-                return None
-            idx, item = picked
-            target = self._mission_target(item)
-            if item.status == "running" and item.attempts >= 3:
-                failed_item = item.model_copy(update={"status": "failed"})
-                state = self._get_state()
-                queue = list(state.mission_queue)
-                queue[idx] = failed_item
-                cap_report = MissionReport(
-                    mission_id=item.id,
-                    kind=item.kind,
-                    target=target,
-                    status="failed",
-                    failure_category=FailureCategory.UNKNOWN_UI_STUCK.value,
-                    box_avg_level=self._compute_box_avg_level(),
-                    stage_danger_level=self._stage_danger_level(target),
-                    suggested_next="任务连续异常中断达到上限，已终止重试并交由大脑复盘",
-                    summary=f"任务 {item.kind} {target} 已连续中断 {item.attempts} 次，停止自动重跑",
-                    timestamp=_now_iso(),
-                )
-                self._save_state(
-                    state.model_copy(
-                        update={
-                            "mission_queue": queue,
-                            "last_mission_report": cap_report.model_dump(mode="json"),
-                            "last_step": cap_report.summary,
-                        }
-                    )
-                )
-                return cap_report
-            running_item = item.model_copy(update={"status": "running", "attempts": item.attempts + 1})
-            state = self._get_state()
-            queue = list(state.mission_queue)
-            queue[idx] = running_item
-            self._save_state(
-                state.model_copy(
-                    update={
-                        "mission_queue": queue,
-                        "last_step": f"本地执行：{running_item.kind} {target} (第{running_item.attempts}次)",
-                    }
-                )
-            )
-            pending_total = sum(1 for it in queue if it.status in ("pending", "running"))
-
-        job_desc = f"本地执行：{running_item.kind} {target} (余{pending_total}项)"
-        if callable(set_job):
-            set_job(job_desc)
-        if callable(emit_event):
-            emit_event(
-                _new_event(
-                    "phase",
-                    job_desc,
-                    {"mission_id": running_item.id, "kind": running_item.kind, "target": target, "attempts": running_item.attempts},
-                )
-            )
-
-        try:
-            if running_item.kind == "push_stage":
-                res, attempts = self._execute_push_stage(running_item, stop_event=stop_event)
-            elif running_item.kind == "raise_operator":
-                res, attempts = self._execute_raise_operator(running_item, stop_event=stop_event)
-            elif running_item.kind == "account_action":
-                res, attempts = self._execute_account_action(running_item, stop_event=stop_event)
-            else:
-                res, attempts = self._execute_daily_or_farm(running_item, stop_event=stop_event)
-        except Exception as exc:
-            attempts = [{"source": running_item.kind, "ok": False, "code": ErrorCode.INTERNAL_ERROR.value, "error": str(exc)}]
-            res = ToolResult(
-                ok=False,
-                code=ErrorCode.INTERNAL_ERROR,
-                error=f"本地任务执行异常：{exc}",
-            )
-
-        treated_as_ok = bool(res.ok or res.code == ErrorCode.STAGE_ALREADY_CLEARED)
-        if treated_as_ok:
-            summary_txt = (
-                f"关卡 {target} 已三星通关，自动跳过并推进后续任务"
-                if res.code == ErrorCode.STAGE_ALREADY_CLEARED
-                else f"本地已完成 {running_item.kind} {target}"
-            )
-            report = MissionReport(
-                mission_id=running_item.id,
-                kind=running_item.kind,
-                target=target,
-                status="completed",
-                attempts=attempts,
-                box_avg_level=self._compute_box_avg_level(),
-                stage_danger_level=self._stage_danger_level(target),
-                summary=summary_txt,
-                timestamp=_now_iso(),
-            )
-            final_item_status: str = "completed"
-        elif res.code == ErrorCode.CANCELLED:
-            report = MissionReport(
-                mission_id=running_item.id,
-                kind=running_item.kind,
+        if stop_event is not None and stop_event.is_set():
+            res = ToolResult(ok=False, code=ErrorCode.CANCELLED, error="任务执行前收到停止信号")
+            rep = MissionReport(
+                mission_id=_new_mission_id(),
+                kind=kind,
                 target=target,
                 status="failed",
+                failure_category="",
+                summary="任务执行前收到停止信号",
+                timestamp=_now_iso(),
+            )
+            return res, rep
+
+        # P0 #7: Consecutive identical failure circuit breaker (blocks 3rd blind retry).
+        breaker_key = f"{kind}:{target.upper()}"
+        with self._lock:
+            streak = self._consecutive_fails.get(breaker_key, 0)
+        if not bypass_breaker and streak >= 2:
+            err_msg = (
+                f"连续失败熔断：{kind}({target}) 已连续失败 {streak} 次，严禁第 {streak + 1} 次原样硬试！"
+                "请立即换路（先领奖凑抽/扫已三星资源本/借好友助战/查知识库与攻略/调用 visual_rescue 或休眠）。"
+            )
+            res = ToolResult(
+                ok=False,
+                code=ErrorCode.VERIFICATION_FAILED,
+                error=err_msg,
+                data={"consecutive_failure_limit": True, "fail_count": streak, "action": kind, "target": target},
+                hint="CONSECUTIVE_FAILURE_LIMIT：必须更换策略或目标。",
+            )
+            rep = MissionReport(
+                mission_id=_new_mission_id(),
+                kind=kind,
+                target=target,
+                status="failed",
+                failure_category=FailureCategory.COMBAT_MID_DEFEAT.value if kind == "push_stage" else FailureCategory.UNKNOWN_UI_STUCK.value,
+                summary=err_msg,
+                timestamp=_now_iso(),
+            )
+            return res, rep
+
+        # Single active slot in RuntimeState.mission_queue for clean WebUI display (NO multi-step backlog).
+        item = MissionItem(
+            id=_new_mission_id(),
+            kind=kind,  # type: ignore[arg-type]
+            params=dict(params),
+            status="running",
+            attempts=1,
+            stop_on_failure=True,
+            created_at=_now_iso(),
+        )
+        with self._lock:
+            state = self._get_state()
+            finished = [it for it in (state.mission_queue or []) if it.status in ("completed", "failed", "skipped")][-10:]
+            self._save_state(state.model_copy(update={"mission_queue": finished + [item]}))
+
+        if callable(set_job):
+            set_job(f"{kind} {target}".strip())
+
+        res, attempts = runner()
+        treated_as_ok = bool(res.ok or res.code == ErrorCode.STAGE_ALREADY_CLEARED)
+
+        if treated_as_ok:
+            summary_ok = (
+                f"已完成 {kind} {target}（已3★通关）".strip()
+                if res.code == ErrorCode.STAGE_ALREADY_CLEARED
+                else f"已完成 {kind} {target}".strip()
+            )
+            report = MissionReport(
+                mission_id=item.id,
+                kind=kind,
+                target=target,
+                status="completed",
                 failure_category="",
                 attempts=attempts,
                 box_avg_level=self._compute_box_avg_level(),
                 stage_danger_level=self._stage_danger_level(target),
-                suggested_next="任务已被主动取消",
-                summary=res.error or f"{running_item.kind} {target} 已取消",
+                suggested_next="",
+                summary=summary_ok,
                 timestamp=_now_iso(),
             )
-            final_item_status = "skipped"
+            final_status = "completed"
         else:
             stage_is_predefined = False
             mechanics_hint = ""
-            if running_item.kind == "push_stage" and target and self.gamedata is not None:
-                lookup_fn = getattr(self.gamedata, "lookup_stage", None)
-                if callable(lookup_fn):
-                    srow = lookup_fn(target)
-                    if isinstance(srow, dict):
-                        stage_is_predefined = bool(srow.get("is_predefined") or srow.get("is_tutorial"))
-                if stage_is_predefined:
-                    mech_txt_fn = getattr(self.gamedata, "format_stage_mechanics_text", None)
-                    if callable(mech_txt_fn):
-                        try:
-                            mechanics_hint = str(mech_txt_fn(target, max_chars=240) or "").strip()
-                        except Exception:
-                            mechanics_hint = ""
+            if kind == "push_stage" and target and hasattr(self.gamedata, "lookup_stage"):
+                srow = self.gamedata.lookup_stage(target)
+                if isinstance(srow, dict):
+                    stage_is_predefined = bool(srow.get("is_predefined") or srow.get("is_tutorial"))
+                if stage_is_predefined and callable(getattr(self.gamedata, "format_stage_mechanics_text", None)):
+                    try:
+                        mechanics_hint = str(self.gamedata.format_stage_mechanics_text(target, max_chars=240) or "").strip()
+                    except Exception:
+                        mechanics_hint = ""
             category, suggested = classify_failure(
-                res,
-                kind=running_item.kind,
-                is_predefined=stage_is_predefined,
-                mechanics_hint=mechanics_hint,
+                res, kind=kind, is_predefined=stage_is_predefined, mechanics_hint=mechanics_hint
             )
-            if running_item.kind == "push_stage" and category == FailureCategory.NAV_FAILED.value and target:
+            if kind == "push_stage" and category == FailureCategory.NAV_FAILED.value and target:
                 ledger = getattr(self.memory, "ledger", None)
                 if ledger is not None and callable(getattr(ledger, "invalidate_fields", None)):
                     try:
@@ -1192,68 +608,80 @@ class LocalMissionOrchestrator:
                         pass
             err_text = res.error or ""
             if category == FailureCategory.AUTH_OR_GUARD_HALTED.value:
-                report_status = "paused_auth" if _AUTH_ERROR_RE.search(err_text) else "paused_guard"
+                rep_status = "paused_auth" if _AUTH_ERROR_RE.search(err_text) else "paused_guard"
             elif category == FailureCategory.UNKNOWN_UI_STUCK.value:
-                report_status = "need_rescue"
+                rep_status = "need_rescue"
             elif category == FailureCategory.RESOURCE_EXHAUSTED.value and _SANITY_EXHAUSTED_RE.search(err_text):
-                report_status = "out_of_sanity"
+                rep_status = "out_of_sanity"
             else:
-                report_status = "failed"
-
+                rep_status = "failed"
             report = MissionReport(
-                mission_id=running_item.id,
-                kind=running_item.kind,
+                mission_id=item.id,
+                kind=kind,
                 target=target,
-                status=report_status,  # type: ignore[arg-type]
+                status=rep_status,  # type: ignore[arg-type]
                 failure_category=category,
                 attempts=attempts,
                 box_avg_level=self._compute_box_avg_level(),
                 stage_danger_level=self._stage_danger_level(target),
                 suggested_next=suggested,
-                summary=err_text or f"{running_item.kind} {target} 失败（{category}）",
+                summary=err_text or f"{kind} {target} 失败（{category}）",
                 timestamp=_now_iso(),
             )
-            final_item_status = "failed"
+            final_status = "failed"
 
         with self._lock:
-            state = self._get_state()
-            queue = list(state.mission_queue)
-            for q_idx, q_item in enumerate(queue):
-                if q_item.id == running_item.id:
-                    queue[q_idx] = q_item.model_copy(update={"status": final_item_status})
-                    break
-            if not treated_as_ok and (running_item.stop_on_failure or report.status == "out_of_sanity"):
-                for q_idx, q_item in enumerate(queue):
-                    if q_item.status == "pending":
-                        queue[q_idx] = q_item.model_copy(update={"status": "skipped"})
+            if treated_as_ok:
+                self._consecutive_fails.pop(breaker_key, None)
+                # Progression actions (raising ops, gacha, farming, syncing) unlock previously stuck stages.
+                if kind in ("raise_operator", "account_action", "farm_stage"):
+                    for k in [k for k in self._consecutive_fails if k.startswith("push_stage:")]:
+                        self._consecutive_fails.pop(k, None)
+            elif res.code != ErrorCode.CANCELLED:
+                self._consecutive_fails[breaker_key] = self._consecutive_fails.get(breaker_key, 0) + 1
 
+            self._recent_actions.append(
+                {
+                    "ts": report.timestamp,
+                    "kind": kind,
+                    "target": target,
+                    "ok": treated_as_ok,
+                    "status": report.status,
+                    "category": report.failure_category,
+                    "summary": report.summary[:120],
+                }
+            )
+            self._recent_actions = self._recent_actions[-10:]
+
+            state = self._get_state()
+            queue = [
+                (q.model_copy(update={"status": final_status}) if q.id == item.id else q)
+                for q in (state.mission_queue or [])
+            ]
             shortage = state.operator_resource_shortage
             if (
-                running_item.kind == "raise_operator"
-                and running_item.params.get("target_level") is not None
+                kind == "raise_operator"
+                and params.get("target_level") is not None
                 and report.failure_category == FailureCategory.RESOURCE_EXHAUSTED.value
                 and report.status != "out_of_sanity"
-                and not res.data.get("deferred")
+                and not (isinstance(res.data, dict) and res.data.get("deferred"))
+                and not (isinstance(res.data, dict) and res.data.get("precheck_shortage"))
             ):
                 shortage = OperatorResourceShortage(
                     expires_at=datetime.now(timezone.utc) + _OPERATOR_RESOURCE_RETRY_DELAY,
                     reason=report.summary,
                 )
-            elif res.ok and (
-                running_item.kind == "farm_stage"
-                or (
-                    running_item.kind == "daily_routine"
-                    and {"award", "infrast", "fight"}.intersection(running_item.params.get("modules") or ())
-                )
+            elif treated_as_ok and (
+                kind == "farm_stage"
+                or (kind == "daily_routine" and {"award", "infrast", "fight"}.intersection(params.get("modules") or ()))
             ):
                 shortage = None
 
-            report_dict = report.model_dump(mode="json")
             self._save_state(
                 state.model_copy(
                     update={
                         "mission_queue": queue,
-                        "last_mission_report": report_dict,
+                        "last_mission_report": report.model_dump(mode="json"),
                         "operator_resource_shortage": shortage,
                         "last_step": report.summary,
                     }
@@ -1269,4 +697,537 @@ class LocalMissionOrchestrator:
                 )
             )
 
-        return report
+        # Attach structured report metadata to ToolResult so the Brain sees exact truth immediately.
+        enriched_data = dict(res.data) if isinstance(res.data, dict) else {}
+        enriched_data["mission_status"] = report.status
+        if report.failure_category:
+            enriched_data.setdefault("failure_category", report.failure_category)
+        if report.suggested_next and not res.hint:
+            res = res.model_copy(update={"data": enriched_data, "hint": report.suggested_next})
+        else:
+            res = res.model_copy(update={"data": enriched_data})
+        return res, report
+
+    # ------------------------------------------------------------------
+    # Public single-step atomic operational actions (called by Brain tools)
+    # ------------------------------------------------------------------
+
+    def execute_collect_rewards(
+        self,
+        *,
+        include_infrast: bool = True,
+        include_recruit: bool = True,
+        include_mall: bool = True,
+        include_startup: bool = False,
+        drones: str = "_NotUse",
+        stop_event: threading.Event | None = None,
+        emit_event: Callable[[RuntimeEvent], None] | None = None,
+        set_job: Callable[[str], None] | None = None,
+    ) -> tuple[ToolResult, MissionReport]:
+        """Collect daily/mail/mission rewards with hard P0 #3 Base (0-11) unlock gate."""
+        cleared, _ = self._cleared_stages()
+        infrast_unlocked = _is_infrast_unlocked(cleared)
+        modules: list[str] = []
+        if include_startup:
+            modules.append("startup")
+        modules.append("award")
+        skipped_infrast = False
+        if include_infrast:
+            if infrast_unlocked:
+                modules.append("infrast")
+            else:
+                skipped_infrast = True
+        if include_recruit:
+            modules.append("recruit")
+        if include_mall and infrast_unlocked:
+            modules.append("mall")
+
+        def _run() -> tuple[ToolResult, list[dict[str, Any]]]:
+            res = self.maa_toolkit.maa_daily(modules=modules, fight_stage="", drones=drones or "_NotUse")
+            if skipped_infrast:
+                d = dict(res.data) if isinstance(res.data, dict) else {}
+                d["infrast_skipped_reason"] = "未通关 0-11，罗德岛基建尚未解锁，已自动跳过 infrast/mall"
+                d["executed_modules"] = list(modules)
+                res = res.model_copy(update={"data": d})
+            return res, [{"source": "maa_daily", "ok": res.ok, "code": res.code.value, "error": res.error}]
+
+        return self._run_single_action(
+            kind="daily_routine",
+            target=",".join(modules),
+            params={"modules": modules, "drones": drones},
+            runner=_run,
+            stop_event=stop_event,
+            emit_event=emit_event,
+            set_job=set_job,
+        )
+
+    def execute_farm_stage(
+        self,
+        *,
+        stage: str,
+        times: int = 1,
+        drones: str = "_NotUse",
+        stop_event: threading.Event | None = None,
+        emit_event: Callable[[RuntimeEvent], None] | None = None,
+        set_job: Callable[[str], None] | None = None,
+    ) -> tuple[ToolResult, MissionReport]:
+        """Auto-deploy sweep strictly limited to verified 3★ cleared stages (P0 #4)."""
+        raw_stage = str(stage or "").strip()
+        row = self.gamedata.lookup_stage(raw_stage) if (raw_stage and hasattr(self.gamedata, "lookup_stage")) else None
+        canonical = str(row.get("code") or raw_stage).strip().upper() if isinstance(row, dict) else raw_stage.upper()
+        repeat = max(1, min(10, int(times or 1)))
+
+        _, c3 = self._cleared_stages()
+        # P0 #4 HARD GATE: refuse farming any stage that is NOT verified 3★ cleared!
+        if not canonical or canonical not in c3:
+            safe_map = list_safe_3star_farm_stages(c3)
+            safe_flat = [code for codes in safe_map.values() for code in codes]
+            err = (
+                f"拒绝代理刷取未 3★ 关卡 {canonical or raw_stage}！"
+                f"当前今日已 3★ 可安全扫荡的资源关：{safe_flat or '暂无（请先用 push_stage 首通低阶资源关或推主线）'}。"
+            )
+            res = ToolResult(
+                ok=False,
+                code=ErrorCode.VERIFICATION_FAILED,
+                error=err,
+                data={
+                    "stage": canonical or raw_stage,
+                    "not_3star_blocked": True,
+                    "safe_3star_farm_stages": safe_map,
+                    "failure_category": FailureCategory.NAV_FAILED.value,
+                },
+                hint="只能对 safe_3star_farm_stages 调用 farm_stage；首次通关请改用 push_stage。",
+            )
+            rep = MissionReport(
+                mission_id=_new_mission_id(),
+                kind="farm_stage",
+                target=canonical or raw_stage,
+                status="failed",
+                failure_category=FailureCategory.NAV_FAILED.value,
+                suggested_next=res.hint,
+                summary=err,
+                timestamp=_now_iso(),
+            )
+            return res, rep
+
+        def _run() -> tuple[ToolResult, list[dict[str, Any]]]:
+            attempts: list[dict[str, Any]] = []
+            daily_fn = self.maa_toolkit.maa_daily
+            supports_times = False
+            try:
+                sig = inspect.signature(daily_fn)
+                supports_times = "fight_times" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                supports_times = False
+
+            last_res = ToolResult(ok=True, code=ErrorCode.OK, data={"stage": canonical, "completed_runs": 0})
+            done_runs = 0
+            for idx in range(repeat):
+                if stop_event is not None and stop_event.is_set():
+                    return ToolResult(ok=False, code=ErrorCode.CANCELLED, error="刷关循环收到停止信号"), attempts
+                call_kwargs: dict[str, Any] = {"modules": ["fight"], "fight_stage": canonical, "drones": drones or "_NotUse"}
+                if supports_times:
+                    call_kwargs["fight_times"] = 1
+                last_res = daily_fn(**call_kwargs)
+                attempts.append(
+                    {
+                        "source": f"farm_stage#{idx + 1}",
+                        "ok": last_res.ok,
+                        "code": last_res.code.value,
+                        "error": last_res.error,
+                    }
+                )
+                if not last_res.ok:
+                    break
+                done_runs += 1
+            if last_res.ok:
+                d = dict(last_res.data) if isinstance(last_res.data, dict) else {}
+                d["stage"] = canonical
+                d["completed_runs"] = done_runs
+                last_res = last_res.model_copy(update={"data": d})
+            return last_res, attempts
+
+        return self._run_single_action(
+            kind="farm_stage",
+            target=canonical,
+            params={"stage": canonical, "repeat": repeat, "drones": drones},
+            runner=_run,
+            stop_event=stop_event,
+            emit_event=emit_event,
+            set_job=set_job,
+        )
+
+    def execute_push_stage(
+        self,
+        *,
+        stage: str,
+        support_mode: str = "auto",
+        allow_auto_planner: bool = True,
+        stop_event: threading.Event | None = None,
+        emit_event: Callable[[RuntimeEvent], None] | None = None,
+        set_job: Callable[[str], None] | None = None,
+    ) -> tuple[ToolResult, MissionReport]:
+        """Attempt first-clear / progression push on one single stage."""
+        code = str(stage or "").strip().upper()
+        norm_support = str(support_mode or "auto").strip().lower()
+        if norm_support not in _VALID_SUPPORT_MODES:
+            norm_support = "auto"
+
+        def _run() -> tuple[ToolResult, list[dict[str, Any]]]:
+            attempts: list[dict[str, Any]] = []
+            res = self._run_push_once(
+                code, allow_auto_planner=allow_auto_planner, support_mode=norm_support, max_attempts=3
+            )
+            bp = (res.data or {}).get("battle_progress") if isinstance(res.data, dict) else None
+            kills_val = (res.data or {}).get("kills") if isinstance(res.data, dict) else None
+            if kills_val is None and isinstance(bp, dict):
+                kills_val = bp.get("max_kills")
+            total_val = (res.data or {}).get("enemies_total") if isinstance(res.data, dict) else None
+            if total_val is None and isinstance(bp, dict):
+                total_val = bp.get("enemies_total")
+            attempts.append(
+                {
+                    "source": "maa_auto_battle" if allow_auto_planner else "maa_copilot",
+                    "ok": res.ok,
+                    "code": res.code.value,
+                    "error": res.error,
+                    "kills": kills_val,
+                    "enemies_total": total_val,
+                    "latency_ms": res.latency_ms,
+                }
+            )
+            if (
+                not res.ok
+                and (res.code == ErrorCode.MODAL_OBSTRUCTED or (isinstance(res.data, dict) and res.data.get("battle_outcome") == "modal_obstructed"))
+                and self.system1_reflex is not None
+                and getattr(self.system1_reflex, "enabled", False)
+                and self.ui_toolkit is not None
+            ):
+                for _ in range(2):
+                    if stop_event is not None and stop_event.is_set():
+                        return ToolResult(ok=False, code=ErrorCode.CANCELLED, error="任务收到停止信号"), attempts
+                    burst = self.system1_reflex.run_burst(self.ui_toolkit, stop_event=stop_event, guard=self.guard)
+                    if getattr(burst, "auth_detected", False):
+                        return (
+                            ToolResult(
+                                ok=False,
+                                code=ErrorCode.GUARD_HALTED,
+                                error=f"登录或安全验证提示：{getattr(burst, 'auth_reason', '')}",
+                                data={"failure_category": FailureCategory.AUTH_OR_GUARD_HALTED.value},
+                            ),
+                            attempts,
+                        )
+                    if getattr(burst, "guard_halted", False):
+                        return (
+                            ToolResult(
+                                ok=False,
+                                code=ErrorCode.GUARD_HALTED,
+                                error="安全闸门停机",
+                                data={"failure_category": FailureCategory.AUTH_OR_GUARD_HALTED.value},
+                            ),
+                            attempts,
+                        )
+                    if not getattr(burst, "any_changed", False):
+                        break
+                    res = self._run_push_once(
+                        code, allow_auto_planner=allow_auto_planner, support_mode=norm_support, max_attempts=2
+                    )
+                    attempts.append({"source": "reflex_retry", "ok": res.ok, "code": res.code.value, "error": res.error})
+                    if res.ok or res.code != ErrorCode.MODAL_OBSTRUCTED:
+                        break
+            return res, attempts
+
+        return self._run_single_action(
+            kind="push_stage",
+            target=code,
+            params={"stage": code, "support_mode": norm_support, "allow_auto_planner": allow_auto_planner},
+            runner=_run,
+            stop_event=stop_event,
+            emit_event=emit_event,
+            set_job=set_job,
+        )
+
+    def execute_raise_operator(
+        self,
+        *,
+        operator_name: str,
+        target_level: int | None = None,
+        target_elite: int | None = None,
+        target_skill_level: int | None = None,
+        skill_mastery: list[int] | None = None,
+        stop_event: threading.Event | None = None,
+        emit_event: Callable[[RuntimeEvent], None] | None = None,
+        set_job: Callable[[str], None] | None = None,
+    ) -> tuple[ToolResult, MissionReport]:
+        """Raise one operator with hard P0 #5 arithmetic pre-check & 1★/2★ EXP ban."""
+        op_name = str(operator_name or "").strip()
+        gd_op = self.gamedata.lookup_operator(op_name) if (op_name and hasattr(self.gamedata, "lookup_operator")) else None
+        op_row = self._current_operator_row(op_name)
+        rarity = int(
+            (op_row or {}).get("rarity")
+            or (gd_op.get("rarity") if isinstance(gd_op, dict) else 3)
+            or 3
+        )
+        cur_elite = int((op_row or {}).get("elite", 0) or 0)
+        cur_lv = max(1, int((op_row or {}).get("level", 1) or 1))
+
+        # P0 #5a: Hard ban on feeding EXP to 1★/2★ operators.
+        if rarity <= 2 and target_level is not None:
+            err = f"拒绝给 {rarity}★ 干员 {op_name} 投喂作战记录！1★/2★ 干员严禁消耗经验书。"
+            res = ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error=err, data={"operator": op_name, "rarity": rarity})
+            rep = MissionReport(
+                mission_id=_new_mission_id(),
+                kind="raise_operator",
+                target=op_name,
+                status="failed",
+                failure_category="",
+                summary=err,
+                timestamp=_now_iso(),
+            )
+            return res, rep
+
+        # P0 #5b: Exact official EXP / LMD pre-check before touching UI (checks EXP and LMD independently).
+        get_depot = getattr(self.memory, "get_depot", None)
+        depot = get_depot() if callable(get_depot) else None
+        get_snap = getattr(self.memory, "get_snapshot", None)
+        snap = get_snap() if callable(get_snap) else None
+        depot_scanned = bool(depot is not None and getattr(depot, "updated_at", ""))
+        lmd_known = bool(snap is not None and snap.lmd >= 0)
+        if depot_scanned or lmd_known:
+            exp_need = 0
+            lmd_need = 0
+            if target_elite is not None and int(target_elite) > cur_elite:
+                lmd_need += estimate_promotion_cost(rarity, int(target_elite))
+                if target_level is not None and int(target_level) > 1:
+                    e2, l2 = estimate_levelup_cost(rarity, int(target_elite), 1, int(target_level))
+                    exp_need += e2
+                    lmd_need += l2
+            elif target_level is not None and int(target_level) > cur_lv:
+                e1, l1 = estimate_levelup_cost(rarity, cur_elite, cur_lv, int(target_level))
+                exp_need += e1
+                lmd_need += l1
+            exp_have = int(getattr(depot, "total_exp", 0) or 0) if depot_scanned else -1
+            lmd_have = int(snap.lmd) if lmd_known and snap is not None else -1
+            exp_short = max(0, exp_need - exp_have) if depot_scanned else 0
+            lmd_short = max(0, lmd_need - lmd_have) if lmd_known else 0
+            if exp_short > 0 or lmd_short > 0:
+                err = (
+                    f"养成预检资源不足（{op_name}）：经验缺口 {exp_short}（现有 {exp_have}/需 {exp_need}），"
+                    f"龙门币缺口 {lmd_short}（现有 {lmd_have}/需 {lmd_need}）。请先扫荡已 3★ 的 LS/CE 资源关或领奖！"
+                )
+                res = ToolResult(
+                    ok=False,
+                    code=ErrorCode.VERIFICATION_FAILED,
+                    error=err,
+                    data={
+                        "operator": op_name,
+                        "precheck_shortage": True,
+                        "failure_category": FailureCategory.RESOURCE_EXHAUSTED.value,
+                        "exp_have": exp_have,
+                        "exp_need": exp_need,
+                        "exp_short": exp_short,
+                        "lmd_have": lmd_have,
+                        "lmd_need": lmd_need,
+                        "lmd_short": lmd_short,
+                    },
+                    hint="先用 farm_stage 扫荡已 3★ 的 LS/CE 或 collect_rewards，严禁空点升级。",
+                )
+                rep = MissionReport(
+                    mission_id=_new_mission_id(),
+                    kind="raise_operator",
+                    target=op_name,
+                    status="failed",
+                    failure_category=FailureCategory.RESOURCE_EXHAUSTED.value,
+                    suggested_next=res.hint,
+                    summary=err,
+                    timestamp=_now_iso(),
+                )
+                return res, rep
+
+        def _run() -> tuple[ToolResult, list[dict[str, Any]]]:
+            attempts: list[dict[str, Any]] = []
+            elite_done = False
+            last_res = ToolResult(ok=True, code=ErrorCode.OK, data={"operator": op_name})
+
+            if target_level is not None:
+                with self._lock:
+                    shortage = self._active_resource_shortage_locked()
+                if shortage is not None:
+                    return self._leveling_blocked(shortage, deferred=True), attempts
+                if self.fast_skills is None:
+                    return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="fast_skills 未初始化"), attempts
+                last_res = self.fast_skills.fast_levelup_operator(operator_name=op_name, target_level=int(target_level))
+                attempts.append({"source": "fast_levelup_operator", "ok": last_res.ok, "code": last_res.code.value, "error": last_res.error})
+                if last_res.ok and isinstance(last_res.data, dict) and isinstance(last_res.data.get("after_lv"), int):
+                    after_lv = int(last_res.data["after_lv"])
+                    self._sync_operator_progress_to_box(op_name, new_level=after_lv)
+                    consume_fn = getattr(self.memory, "consume_depot_exp", None)
+                    before_lv = last_res.data.get("before_lv")
+                    if callable(consume_fn) and isinstance(before_lv, int) and after_lv > before_lv:
+                        try:
+                            used_exp, _ = estimate_levelup_cost(rarity, cur_elite, before_lv, after_lv)
+                            consume_fn(used_exp)
+                        except Exception:
+                            pass
+                cat = (last_res.data or {}).get("failure_category") if isinstance(last_res.data, dict) else ""
+                if not last_res.ok and cat == FailureCategory.ELITE_CAP_REACHED.value and target_elite is not None:
+                    last_res = self.maa_toolkit.maa_train_operator(operator_name=op_name, target_elite=int(target_elite))
+                    attempts.append({"source": "maa_train_operator", "ok": last_res.ok, "code": last_res.code.value, "error": last_res.error})
+                    if last_res.ok:
+                        elite_done = True
+                        self._sync_operator_progress_to_box(op_name, new_level=1, new_elite=int(target_elite))
+                        last_res = self.fast_skills.fast_levelup_operator(operator_name=op_name, target_level=int(target_level))
+                        attempts.append({"source": "fast_levelup_operator_post_elite", "ok": last_res.ok, "code": last_res.code.value, "error": last_res.error})
+                        if last_res.ok and isinstance(last_res.data, dict) and isinstance(last_res.data.get("after_lv"), int):
+                            self._sync_operator_progress_to_box(op_name, new_level=int(last_res.data["after_lv"]))
+
+            rem_elite = None if elite_done else (int(target_elite) if target_elite is not None else None)
+            if last_res.ok and (rem_elite is not None or target_skill_level is not None or skill_mastery is not None):
+                last_res = self.maa_toolkit.maa_train_operator(
+                    operator_name=op_name,
+                    target_elite=rem_elite,
+                    target_skill_level=int(target_skill_level) if target_skill_level is not None else None,
+                    skill_mastery=skill_mastery if isinstance(skill_mastery, list) else None,
+                )
+                attempts.append({"source": "maa_train_operator", "ok": last_res.ok, "code": last_res.code.value, "error": last_res.error})
+                if last_res.ok and rem_elite is not None:
+                    self._sync_operator_progress_to_box(op_name, new_elite=rem_elite)
+            return last_res, attempts
+
+        return self._run_single_action(
+            kind="raise_operator",
+            target=op_name,
+            params={
+                "operator_name": op_name,
+                "target_level": target_level,
+                "target_elite": target_elite,
+                "target_skill_level": target_skill_level,
+            },
+            runner=_run,
+            stop_event=stop_event,
+            emit_event=emit_event,
+            set_job=set_job,
+        )
+
+    def execute_gacha(
+        self,
+        *,
+        mode: str = "ten",
+        banner_type: str = "standard",
+        stop_event: threading.Event | None = None,
+        emit_event: Callable[[RuntimeEvent], None] | None = None,
+        set_job: Callable[[str], None] | None = None,
+    ) -> tuple[ToolResult, MissionReport]:
+        """Perform headhunting (ten/once) with strict P0 #1 0-originite / SafetyGuard gate."""
+        clean_mode = str(mode or "ten").strip().lower()
+        action = "gacha_once" if clean_mode in ("once", "single", "1", "gacha_once") else "gacha_ten"
+
+        if self.guard is not None and not bool(getattr(self.guard.status(), "allow_orundum_gacha", True)):
+            err = "安全设置未开启合成玉抽卡授权（allow_orundum_gacha=false），禁止寻访，严禁触碰至纯源石。"
+            res = ToolResult(ok=False, code=ErrorCode.SAFETY_BLOCKED, error=err, data={"failure_category": FailureCategory.AUTH_OR_GUARD_HALTED.value})
+            rep = MissionReport(
+                mission_id=_new_mission_id(),
+                kind="account_action",
+                target=action,
+                status="failed",
+                failure_category=FailureCategory.AUTH_OR_GUARD_HALTED.value,
+                summary=err,
+                timestamp=_now_iso(),
+            )
+            return res, rep
+
+        def _run() -> tuple[ToolResult, list[dict[str, Any]]]:
+            res = self.maa_toolkit.maa_utility(action=action)
+            if res.ok:
+                ledger = getattr(self.memory, "ledger", None)
+                rec_fn = getattr(ledger, "record_gacha_pull", None) if ledger is not None else None
+                if callable(rec_fn):
+                    try:
+                        pity_summary = rec_fn(
+                            pulls=10 if action == "gacha_ten" else 1,
+                            banner_type=banner_type or "standard",
+                            cost_type="orundum_or_permit",
+                        )
+                        d = dict(res.data) if isinstance(res.data, dict) else {}
+                        d["gacha_summary"] = pity_summary
+                        res = res.model_copy(update={"data": d})
+                    except Exception:
+                        pass
+            return res, [{"source": action, "ok": res.ok, "code": res.code.value, "error": res.error}]
+
+        return self._run_single_action(
+            kind="account_action",
+            target=action,
+            params={"action": action, "banner_type": banner_type},
+            runner=_run,
+            stop_event=stop_event,
+            emit_event=emit_event,
+            set_job=set_job,
+        )
+
+    def execute_sync_state(
+        self,
+        *,
+        scope: str = "home",
+        stop_event: threading.Event | None = None,
+        emit_event: Callable[[RuntimeEvent], None] | None = None,
+        set_job: Callable[[str], None] | None = None,
+    ) -> tuple[ToolResult, MissionReport]:
+        """Refresh authoritative telemetry (home), operator box (box), depot (depot), or mail/potential."""
+        clean = str(scope or "home").strip().lower()
+        alias_map = {"calibrate_telemetry": "home", "scan_box": "box", "scan_depot": "depot"}
+        clean = alias_map.get(clean, clean)
+        if clean not in _SUPPORTED_SYNC_SCOPES:
+            err = f"不支持的 sync_state scope：{scope!r}（支持：home / box / depot / raise_potential / collect_mail）"
+            res = ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error=err)
+            rep = MissionReport(
+                mission_id=_new_mission_id(), kind="account_action", target=clean, status="failed", summary=err, timestamp=_now_iso()
+            )
+            return res, rep
+
+        def _run() -> tuple[ToolResult, list[dict[str, Any]]]:
+            attempts: list[dict[str, Any]] = []
+            if clean == "home":
+                nav_res = self.maa_toolkit.maa_navigate(target="home")
+                attempts.append({"source": "navigate_home", "ok": nav_res.ok, "code": nav_res.code.value, "error": nav_res.error})
+                if not nav_res.ok:
+                    return nav_res, attempts
+                ctrl = getattr(self.ui_toolkit, "ctrl", None) or getattr(self.maa_toolkit, "ctrl", None)
+                ocr = getattr(getattr(self.ui_toolkit, "perception", None), "ocr", None) or getattr(self.maa_toolkit, "ocr", None)
+                ledger = getattr(self.memory, "ledger", None)
+                if ctrl is None or ocr is None or ledger is None:
+                    res = ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="缺少控制器/OCR/账本，无法执行首页遥测校准")
+                else:
+                    from ..perception.account_hud import AccountHUDReader
+
+                    cal = AccountHUDReader(ocr).capture_consensus_telemetry(ctrl, ledger, scene="HOME")
+                    res = (
+                        ToolResult(ok=True, code=ErrorCode.OK, data=cal)
+                        if cal.get("ok")
+                        else ToolResult(ok=False, code=ErrorCode.VERIFICATION_FAILED, error=str(cal.get("error") or "首页双帧遥测校准失败"), data=cal)
+                    )
+            elif clean == "box":
+                res = self.maa_toolkit.maa_scan_box()
+            elif clean == "depot":
+                res = self.maa_toolkit.maa_scan_depot()
+            else:
+                res = self.maa_toolkit.maa_utility(action=clean)
+            attempts.append({"source": f"sync_{clean}", "ok": res.ok, "code": res.code.value, "error": res.error})
+            return res, attempts
+
+        return self._run_single_action(
+            kind="account_action",
+            target=f"sync_{clean}",
+            params={"action": clean},
+            runner=_run,
+            stop_event=stop_event,
+            emit_event=emit_event,
+            set_job=set_job,
+            bypass_breaker=True,
+        )
+
+
+# Preserve legacy symbol alias so callers importing LocalMissionOrchestrator need zero churn.
+LocalMissionOrchestrator = FixedActionExecutor

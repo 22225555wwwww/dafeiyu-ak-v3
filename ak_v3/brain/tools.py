@@ -64,28 +64,13 @@ _MUTATING_TOOLS = frozenset(
         "maa_endgame",
         "fast_squad_fill",
         "fast_levelup_operator",
-        "enqueue_push_stages",
-        "enqueue_raise_operators",
-        "enqueue_daily_routine",
-        "enqueue_account_action",
+        "collect_rewards",
+        "farm_stage",
+        "push_stage",
+        "raise_operator",
+        "gacha",
+        "sync_state",
         "update_account_state",
-    }
-)
-
-_STRATEGIC_DIRECT_NAMES = frozenset(
-    {
-        "maa_utility",
-        "maa_endgame",
-        "maa_special_copilot",
-        "maa_scan_box",
-        "maa_scan_depot",
-        "maa_activity",
-        "prts_search",
-        "game_lookup",
-        "load_skill",
-        "save_lesson",
-        "update_account_state",
-        "finish_cycle",
     }
 )
 
@@ -297,6 +282,7 @@ class ToolRegistry:
         secrets_provider: Callable[[], tuple[str, ...]] | None = None,
         fast_skills: Any | None = None,
         mission_enqueuer: Any | None = None,
+        knowledge_base: Any | None = None,
     ) -> None:
         self.ui_toolkit = ui_toolkit
         self.battle_engine = battle_engine
@@ -309,6 +295,11 @@ class ToolRegistry:
         self._secrets_provider = secrets_provider
         self.fast_skills = fast_skills
         self.mission_enqueuer = mission_enqueuer
+        if knowledge_base is None:
+            from .knowledge import ArknightsKnowledgeBase
+
+            knowledge_base = ArknightsKnowledgeBase()
+        self.knowledge_base = knowledge_base
 
     def _stage_replay_allowed(self) -> bool:
         return bool(self._allow_stage_replay()) if callable(self._allow_stage_replay) else bool(self._allow_stage_replay)
@@ -654,80 +645,108 @@ class ToolRegistry:
             ),
         ]
         if mode == "strategic":
-            strategic_queue_tools = [
+            # Lean 10-tool atomic operational brain surface (replaces 33 overlapping tools & multi-step queues).
+            return [
                 _fn_tool(
-                    "enqueue_push_stages",
-                    "将一组顺序推进的主线/活动关卡压入本地 0-Token 执行队列，由本地编排器依次通过 MAA 与自动排阵推图（支持 support_mode='prefer'|'auto'|'off' 借好友助战破局）。",
+                    "collect_rewards",
+                    "收取日常/任务/邮件/签到奖励，并按需执行公招、信用商店与基建收菜（未通关 0-11 前底层自动跳过 infrast）。",
                     {
-                        "stages": {"type": "array", "items": {"type": "string"}},
-                        "stop_on_failure": {"type": "boolean", "default": True},
-                        "allow_auto_planner": {"type": "boolean", "default": True},
-                        "support_mode": {"type": "string", "enum": ["auto", "prefer", "off"], "default": "auto"},
-                    },
-                    required=["stages"],
-                ),
-                _fn_tool(
-                    "enqueue_account_action",
-                    "下发单步确定性账号运营动作至本地执行队列（calibrate_telemetry/scan_depot/scan_box/gacha_ten/gacha_once/raise_potential/collect_mail）。",
-                    {
-                        "action": {
-                            "type": "string",
-                            "enum": ["calibrate_telemetry", "scan_depot", "scan_box", "gacha_ten", "gacha_once", "raise_potential", "collect_mail"],
-                        }
-                    },
-                    required=["action"],
-                ),
-                _fn_tool(
-                    "enqueue_raise_operators",
-                    "批量下发干员培养任务至本地执行队列（支持 target_level 喂录像带升级、target_elite 精英化、target_skill_level 技能升级）。",
-                    {
-                        "targets": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "operator_name": {"type": "string"},
-                                    "target_level": {"type": "integer"},
-                                    "target_elite": {"type": "integer"},
-                                    "target_skill_level": {"type": "integer"},
-                                },
-                                "required": ["operator_name"],
-                            },
-                        }
-                    },
-                    required=["targets"],
-                ),
-                _fn_tool(
-                    "enqueue_daily_routine",
-                    (
-                        "下发日常清剿/基建收菜/公招/指定资源关连续刷取任务至本地执行队列。"
-                        "modules 仅支持以下标准模块（含邮件/免费公招/签到→award，访友/信用商店→mall，基建/线索→infrast）："
-                        "startup, award, mall, recruit, infrast, fight, annihilation。"
-                    ),
-                    {
-                        "modules": {
-                            "type": "array",
-                            "items": {
-                                "type": "string",
-                                "enum": ["startup", "award", "mall", "recruit", "infrast", "fight", "annihilation"],
-                            },
-                            "description": "标准 MAA 日常模块列表：startup/award/mall/recruit/infrast/fight/annihilation",
-                        },
-                        "fight_stage": {"type": "string", "default": ""},
-                        "repeat": {"type": "integer", "default": 1},
+                        "include_infrast": {"type": "boolean", "default": True},
+                        "include_recruit": {"type": "boolean", "default": True},
+                        "include_mall": {"type": "boolean", "default": True},
+                        "include_startup": {"type": "boolean", "default": False},
                         "drones": {"type": "string", "default": "_NotUse"},
                     },
-                    required=["modules"],
                 ),
                 _fn_tool(
-                    "enter_rescue_mode",
-                    "当战略模式需要亲眼查看游戏画面以解围未知界面、强教学聚光灯关或回答视觉提问时，请求切换至 Rescue Mode（带截图+全量手操工具）。",
+                    "farm_stage",
+                    "稳定代理扫荡已 3★ 通关的资源本或活动本（严禁传入未 3★ 关卡；体力溢出泄体与攒书/攒币主力工具）。",
+                    {
+                        "stage": {"type": "string", "description": "已 3★ 通关的关卡代号，如 LS-3 / CE-3 / 1-7"},
+                        "times": {"type": "integer", "default": 1, "description": "本次连刷次数（1~10）"},
+                        "drones": {"type": "string", "default": "_NotUse"},
+                    },
+                    required=["stage"],
+                ),
+                _fn_tool(
+                    "push_stage",
+                    "单关推进未通关的主线、教学关、资源关首通或活动关（自动走 PRTS 作业 / 离线排阵，支持借好友助战破局）。",
+                    {
+                        "stage": {"type": "string", "description": "目标关卡代号，如 1-10 / 2-7 / LS-4"},
+                        "support_mode": {"type": "string", "enum": ["auto", "prefer", "off"], "default": "auto"},
+                    },
+                    required=["stage"],
+                ),
+                _fn_tool(
+                    "raise_operator",
+                    "培养单名 3★ 及以上核心干员（升级/精英化/升技能）；执行前自动精确预检经验书与龙门币，不足时 0 毫秒返回缺口。",
+                    {
+                        "operator_name": {"type": "string"},
+                        "target_level": {"type": "integer"},
+                        "target_elite": {"type": "integer"},
+                        "target_skill_level": {"type": "integer"},
+                    },
+                    required=["operator_name"],
+                ),
+                _fn_tool(
+                    "gacha",
+                    "执行寻访抽卡（仅限寻访凭证与合成玉，硬锁 0 源石 / 0 氪金，自动写入垫刀账本）。抽完务必调 sync_state(scope='box')。",
+                    {
+                        "mode": {"type": "string", "enum": ["ten", "once"], "default": "ten"},
+                        "banner_type": {"type": "string", "enum": ["newbie", "standard", "limited"], "default": "standard"},
+                    },
+                ),
+                _fn_tool(
+                    "sync_state",
+                    "校准刷新权威账号事实：home（首页双帧 OCR 校准理智/龙门币/玉）、box（扫描干员档案）、depot（扫描仓库与凭证）、raise_potential、collect_mail。",
+                    {
+                        "scope": {
+                            "type": "string",
+                            "enum": ["home", "box", "depot", "raise_potential", "collect_mail"],
+                            "default": "home",
+                        }
+                    },
+                    required=["scope"],
+                ),
+                _fn_tool(
+                    "query_knowledge",
+                    "查询明日方舟深度知识库(kb)、官方离线干员/关卡/敌兵数据(operator/stage/enemy)、PRTS 抄作业(prts)或当期活动(activity)。",
+                    {
+                        "kind": {
+                            "type": "string",
+                            "enum": ["kb", "operator", "stage", "enemy", "prts", "activity"],
+                        },
+                        "query": {"type": "string", "default": "", "description": "专题名/关键词、干员名或关卡代号"},
+                    },
+                    required=["kind"],
+                ),
+                _fn_tool(
+                    "visual_rescue",
+                    "遇到未知弹窗、陌生公告、教学聚光灯、非标领奖页或需要亲眼看图救场时，移交视觉救援模式处理。",
                     {"reason": {"type": "string"}},
                     required=["reason"],
                 ),
+                _fn_tool(
+                    "save_lesson",
+                    "记录经实战核实的关卡机制或阵容复盘经验到长期记忆。",
+                    {
+                        "lesson": {"type": "string"},
+                        "stage": {"type": "string", "default": ""},
+                        "topic": {"type": "string", "default": ""},
+                    },
+                    required=["lesson"],
+                ),
+                _fn_tool(
+                    "sleep_until_next",
+                    "本轮运营行动全部完成或理智不足无事可做时调用，汇报本轮进展并休眠等待下次巡检。",
+                    {
+                        "summary": {"type": "string", "description": "1~3 句口语化中文汇报本轮做了什么、发现了什么"},
+                        "minutes": {"type": "integer", "default": 10},
+                        "outcome": {"type": "string", "enum": ["progress", "idle", "blocked"], "default": "progress"},
+                    },
+                    required=["summary"],
+                ),
             ]
-            filtered = [t for t in tools if t["function"]["name"] in _STRATEGIC_DIRECT_NAMES]
-            return strategic_queue_tools + filtered
 
         if self.fast_skills is not None:
             tools.extend(
@@ -755,7 +774,14 @@ class ToolRegistry:
             )
         return tools
 
-    def dispatch(self, name: str, arguments: dict[str, Any] | str | None = None) -> ToolResult:
+    def dispatch(
+        self,
+        name: str,
+        arguments: dict[str, Any] | str | None = None,
+        *,
+        stop_event: Any | None = None,
+        emit_event: Any | None = None,
+    ) -> ToolResult:
         t0 = time.perf_counter()
         raw_name = str(name or "").strip()
         canonical = _LEGACY_ALIASES.get(raw_name, raw_name)
@@ -787,7 +813,7 @@ class ToolRegistry:
             return ToolResult(ok=False, code=ErrorCode.GUARD_HALTED, error=f"安全闸门已停机：{reason}", latency_ms=int(round((time.perf_counter() - t0) * 1000)))
 
         try:
-            result = self._execute(canonical, args, raw_name=raw_name)
+            result = self._execute(canonical, args, raw_name=raw_name, stop_event=stop_event, emit_event=emit_event)
         except ValueError as exc:
             return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error=self._redact(str(exc)), latency_ms=int(round((time.perf_counter() - t0) * 1000)))
         except Exception as exc:
@@ -795,7 +821,15 @@ class ToolRegistry:
 
         return _coerce_tool_result(result, int(round((time.perf_counter() - t0) * 1000)))
 
-    def _execute(self, name: str, args: dict[str, Any], *, raw_name: str) -> Any:
+    def _execute(
+        self,
+        name: str,
+        args: dict[str, Any],
+        *,
+        raw_name: str,
+        stop_event: Any | None = None,
+        emit_event: Any | None = None,
+    ) -> Any:
         if name == "ui_observe":
             mode = str(args.get("mode") or "full")
             mode = mode if mode in ("fast", "full") else "full"
@@ -1041,55 +1075,134 @@ class ToolRegistry:
                 dry_run=bool(args.get("dry_run", False)),
             )
 
-        if name == "enqueue_push_stages":
+        if name == "collect_rewards":
             if self.mission_enqueuer is None:
-                return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="mission_enqueuer 未初始化")
-            stages = args.get("stages")
-            if not isinstance(stages, list) or not stages:
-                raise ValueError("enqueue_push_stages 需要非空 stages 列表")
-            push_kwargs: dict[str, Any] = {
-                "stages": stages,
-                "stop_on_failure": bool(args.get("stop_on_failure", True)),
-                "allow_auto_planner": bool(args.get("allow_auto_planner", True)),
-            }
-            if "support_mode" in args and args["support_mode"] is not None:
-                push_kwargs["support_mode"] = str(args["support_mode"]).strip().lower() or "auto"
-            return self.mission_enqueuer.enqueue_push_stages(**push_kwargs)
-
-        if name == "enqueue_account_action":
-            if self.mission_enqueuer is None:
-                return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="mission_enqueuer 未初始化")
-            action = str(args.get("action") or "").strip().lower()
-            if not action:
-                raise ValueError("enqueue_account_action 需要非空 action")
-            return self.mission_enqueuer.enqueue_account_action(action=action)
-
-        if name == "enqueue_raise_operators":
-            if self.mission_enqueuer is None:
-                return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="mission_enqueuer 未初始化")
-            targets = args.get("targets")
-            if not isinstance(targets, list) or not targets:
-                raise ValueError("enqueue_raise_operators 需要非空 targets 列表")
-            return self.mission_enqueuer.enqueue_raise_operators(targets=targets)
-
-        if name == "enqueue_daily_routine":
-            if self.mission_enqueuer is None:
-                return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="mission_enqueuer 未初始化")
-            raw_modules = args.get("modules")
-            modules = [str(m) for m in raw_modules] if isinstance(raw_modules, list) else []
-            return self.mission_enqueuer.enqueue_daily_routine(
-                modules=modules,
-                fight_stage=str(args.get("fight_stage") or "").strip(),
-                repeat=max(1, _as_int(args.get("repeat"), field_name="repeat", default=1) or 1),
+                return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="fixed_executor 未初始化")
+            res, _ = self.mission_enqueuer.execute_collect_rewards(
+                include_infrast=bool(args.get("include_infrast", True)),
+                include_recruit=bool(args.get("include_recruit", True)),
+                include_mall=bool(args.get("include_mall", True)),
+                include_startup=bool(args.get("include_startup", False)),
                 drones=str(args.get("drones") or "_NotUse").strip() or "_NotUse",
+                stop_event=stop_event,
+                emit_event=emit_event,
             )
+            return res
 
-        if name == "enter_rescue_mode":
-            clean_reason = str(args.get("reason") or "").strip() or "战略大脑主动申请视觉查看界面"
+        if name == "farm_stage":
+            if self.mission_enqueuer is None:
+                return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="fixed_executor 未初始化")
+            stage = str(args.get("stage") or "").strip()
+            if not stage:
+                raise ValueError("farm_stage 需要非空 stage 关卡代号")
+            res, _ = self.mission_enqueuer.execute_farm_stage(
+                stage=stage,
+                times=max(1, min(10, _as_int(args.get("times"), field_name="times", default=1) or 1)),
+                drones=str(args.get("drones") or "_NotUse").strip() or "_NotUse",
+                stop_event=stop_event,
+                emit_event=emit_event,
+            )
+            return res
+
+        if name == "push_stage":
+            if self.mission_enqueuer is None:
+                return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="fixed_executor 未初始化")
+            stage = str(args.get("stage") or "").strip()
+            if not stage:
+                raise ValueError("push_stage 需要非空 stage 关卡代号")
+            res, _ = self.mission_enqueuer.execute_push_stage(
+                stage=stage,
+                support_mode=str(args.get("support_mode") or "auto").strip().lower() or "auto",
+                allow_auto_planner=bool(args.get("allow_auto_planner", True)),
+                stop_event=stop_event,
+                emit_event=emit_event,
+            )
+            return res
+
+        if name == "raise_operator":
+            if self.mission_enqueuer is None:
+                return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="fixed_executor 未初始化")
+            op_name = str(args.get("operator_name") or args.get("name") or "").strip()
+            if not op_name:
+                raise ValueError("raise_operator 需要非空 operator_name")
+            res, _ = self.mission_enqueuer.execute_raise_operator(
+                operator_name=op_name,
+                target_level=_as_int(args.get("target_level"), field_name="target_level"),
+                target_elite=_as_int(args.get("target_elite"), field_name="target_elite"),
+                target_skill_level=_as_int(args.get("target_skill_level"), field_name="target_skill_level"),
+                stop_event=stop_event,
+                emit_event=emit_event,
+            )
+            return res
+
+        if name == "gacha":
+            if self.mission_enqueuer is None:
+                return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="fixed_executor 未初始化")
+            res, _ = self.mission_enqueuer.execute_gacha(
+                mode=str(args.get("mode") or "ten").strip().lower() or "ten",
+                banner_type=str(args.get("banner_type") or "standard").strip().lower() or "standard",
+                stop_event=stop_event,
+                emit_event=emit_event,
+            )
+            return res
+
+        if name == "sync_state":
+            if self.mission_enqueuer is None:
+                return ToolResult(ok=False, code=ErrorCode.BAD_ARGS, error="fixed_executor 未初始化")
+            res, _ = self.mission_enqueuer.execute_sync_state(
+                scope=str(args.get("scope") or "home").strip().lower() or "home",
+                stop_event=stop_event,
+                emit_event=emit_event,
+            )
+            return res
+
+        if name == "query_knowledge":
+            kind = str(args.get("kind") or "").strip().lower()
+            query = str(args.get("query") or "").strip()
+            if kind == "kb":
+                if not query:
+                    return ToolResult(ok=True, code=ErrorCode.OK, data={"guides": self.knowledge_base.list_guides()})
+                direct = self.knowledge_base.read_guide(query, max_chars=8000)
+                if direct.get("ok"):
+                    return ToolResult(ok=True, code=ErrorCode.OK, data=direct)
+                hits = self.knowledge_base.search_guides(query, limit=3)
+                return ToolResult(ok=True, code=ErrorCode.OK, data={"query": query, "matches": hits, "guides": self.knowledge_base.list_guides()})
+            if kind == "activity":
+                return self.maa_toolkit.maa_activity()
+            if kind == "prts":
+                if not query:
+                    raise ValueError("query_knowledge(kind='prts') 需要关卡代号作为 query")
+                return self._execute("prts_search", {"stage": query, "limit": 6}, raw_name="prts_search")
+            if kind in ("operator", "stage", "enemy"):
+                if not query:
+                    raise ValueError(f"query_knowledge(kind='{kind}') 需要非空 query")
+                return self._execute("game_lookup", {"kind": kind, "query": query}, raw_name="game_lookup")
+            raise ValueError(f"不支持的 query_knowledge kind：{kind!r}")
+
+        if name in ("visual_rescue", "enter_rescue_mode"):
+            clean_reason = str(args.get("reason") or "").strip() or "运营大脑主动申请视觉查看界面"
             return ToolResult(
                 ok=True,
                 code=ErrorCode.OK,
                 data={"enter_rescue_mode": True, "reason": clean_reason},
+            )
+
+        if name == "sleep_until_next":
+            summary = str(args.get("summary") or "").strip() or "本轮运营动作已完成，休眠等待下一轮巡检。"
+            minutes = max(0, min(180, _as_int(args.get("minutes"), field_name="minutes", default=10) or 10))
+            outcome = str(args.get("outcome") or "progress").strip().lower()
+            if outcome not in ("progress", "idle", "blocked"):
+                outcome = "progress"
+            return ToolResult(
+                ok=True,
+                code=ErrorCode.OK,
+                data={
+                    "finished": True,
+                    "finish_cycle": True,
+                    "summary": summary,
+                    "sleep_minutes": minutes,
+                    "outcome": outcome,
+                },
             )
 
         if name == "maa_activity":

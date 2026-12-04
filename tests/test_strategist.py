@@ -79,12 +79,13 @@ def test_real_m4_replay_workflow() -> None:
     box = _m4_starter_box()
     cleared = {"0-8", "0-9", "TR-7", "0-10", "0-11", "1-1", "1-2", "1-3", "1-4", "1-5"}
 
-    # Step A: Unscanned depot -> must scan depot & collect award first.
+    # Step A: Unscanned depot -> Fact Card truthfully reports depot.scanned=False and sanity_overflow=True (no forced actions).
     plan_a = strat.recommend(snapshot=snap, box=box, depot=DepotSnapshot(), cleared_stages=cleared)
-    tools_a = [a["args"].get("action") or a["tool"] for a in plan_a.recommended_actions]
-    assert "scan_depot" in tools_a
+    assert plan_a.recommended_actions == []
+    assert plan_a.fact_card["depot"]["scanned"] is False
+    assert plan_a.fact_card["snapshot"]["sanity_overflow"] is True
 
-    # Step B: Depot scanned -> has 10-roll permit + 5★ selector, 0 six-star in Box -> newbie gacha_ten, ask user selector.
+    # Step B: Depot scanned -> has 10-roll permit + 5★ selector, 0 six-star in Box -> gacha_status recommends gacha_ten & flags selector.
     depot_b = DepotSnapshot(
         items=[
             DepotItem(id="2001", name="基础作战记录", count=8),
@@ -97,12 +98,13 @@ def test_real_m4_replay_workflow() -> None:
         selector_tickets=["5★干员自选券"],
     )
     plan_b = strat.recommend(snapshot=snap, box=box, depot=depot_b, cleared_stages=cleared, allow_orundum_gacha=True)
-    assert plan_b.milestone_id == "newbie_gacha_6star"
-    assert plan_b.recommended_actions[0] == {"tool": "enqueue_account_action", "args": {"action": "gacha_ten"}}
+    assert plan_b.gacha_plan["recommendation"] == "gacha_ten"
     assert any("5★干员自选券" in item for item in plan_b.pending_user_decisions)
     assert len(str(plan_b.to_compact_brief())) <= 950
 
-    # Step C: Suppose we pulled a 6★ and pushed to 2-3 (danger LV.30, 1-10 cleared -> LS-3 unlocked), EXP only 1600 -> must farm LS-3 before raising core, NEVER Nightblade/Yato.
+    # Step C: Suppose we pulled a 6★ and pushed to 2-3 (1-10 cleared -> LS-3 unlocked, only LS-2 is 3★ cleared).
+    # Fact Card MUST strictly separate safe_3star_farm_stages (LS-2) from unlocked_not_3star_resource_stages (LS-3),
+    # and training_roadmap must target 能天使 while NEVER targeting 2★ ops.
     box_with_6 = [{"name": "能天使", "rarity": 6, "elite": 0, "level": 1, "own": True}, *box]
     cleared_2_3 = cleared | {"TR-8", "1-6", "1-7", "1-8", "1-9", "1-10", "2-1", "2-2"}
     snap_2_3 = snap.model_copy(update={"current_main_stage": "2-3"})
@@ -111,18 +113,18 @@ def test_real_m4_replay_workflow() -> None:
         box=box_with_6,
         depot=depot_b,
         cleared_stages=cleared_2_3,
+        cleared_3star=cleared_2_3 | {"LS-1", "LS-2"},
         now_dt=datetime(2026, 12, 2, 12, 0, tzinfo=TZ_BJT),
     )
-    assert plan_c.recommended_actions[0]["tool"] == "enqueue_daily_routine"
-    assert plan_c.recommended_actions[0]["args"]["fight_stage"] == "LS-3"
-    raise_act = next(a for a in plan_c.recommended_actions if a["tool"] == "enqueue_raise_operators")
-    raised_names = [t["operator_name"] for t in raise_act["args"]["targets"]]
+    assert plan_c.fact_card["safe_3star_farm_stages"]["LS"] == ["LS-1", "LS-2"]
+    assert "LS-3" in plan_c.fact_card["unlocked_not_3star_resource_stages"]
+    raised_names = [t["operator_name"] for t in plan_c.training_roadmap["targets"]]
     assert "夜刀" not in raised_names
     assert "黑角" not in raised_names
     assert "12F" not in raised_names
     assert "能天使" in raised_names
 
-    # Step D: Stage tripped + friend support available -> prefer support carry!
+    # Step D: Stage failures & friend supports are cleanly surfaced in Fact Card for Brain reasoning.
     plan_d = strat.recommend(
         snapshot=snap_2_3,
         box=box_with_6,
@@ -131,9 +133,8 @@ def test_real_m4_replay_workflow() -> None:
         friend_supports=[FriendSupportUnit(name="银灰", elite=2, level=80, skill=3)],
         stage_failures={"2-3": {"fail_count": 2, "tripped": True}},
     )
-    assert plan_d.support_mode == "prefer"
-    assert plan_d.recommended_actions[0]["tool"] == "enqueue_push_stages"
-    assert plan_d.recommended_actions[0]["args"]["support_mode"] == "prefer"
+    assert "银灰" in plan_d.fact_card["friend_supports"]
+    assert plan_d.fact_card["stage_failures"]["2-3"]["fail_count"] == 2
 
 
 def test_kb_fixes_tier_lists_subprofession_balance_and_operator_specs() -> None:

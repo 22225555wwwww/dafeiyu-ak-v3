@@ -69,10 +69,12 @@ _MUTATING_TOOL_NAMES = frozenset(
         "maa_endgame",
         "fast_squad_fill",
         "fast_levelup_operator",
-        "enqueue_push_stages",
-        "enqueue_raise_operators",
-        "enqueue_daily_routine",
-        "enqueue_account_action",
+        "collect_rewards",
+        "farm_stage",
+        "push_stage",
+        "raise_operator",
+        "gacha",
+        "sync_state",
     }
 )
 
@@ -589,20 +591,22 @@ class DafeiyuReActAgent:
             "- 默认 `sleep_minutes=0`（仅在理智耗尽且无其他可做事项时才设置适当等待分钟数）。"
         )
 
-    def _build_strategic_prompt(
+    def _build_strategic_messages(
         self,
         *,
+        objective: str = "",
         current_scene: str = "",
         mission_report: dict[str, Any] | None = None,
         queue_status: dict[str, Any] | None = None,
-    ) -> str:
+    ) -> tuple[str, str]:
+        """Build (100% STATIC Prefix-Cache system prompt, dynamic Fact Card + auto-KB user message)."""
         read_ledger_fn = getattr(self.memory, "read_ledger_snapshot", None)
         ledger_snap = read_ledger_fn() if callable(read_ledger_fn) else None
         if ledger_snap is not None:
             snap = ledger_snap.to_account_snapshot()
             box = [dict(r) for r in ledger_snap.roster]
             cleared_stages = ledger_snap.cleared_stage_codes()
-            cleared_3star = ledger_snap.verified_3star_codes()
+            cleared_3star = ledger_snap.auto_deploy_codes()
             quarantined_fields = set(ledger_snap.quarantined_fields)
             stale_fields = set(ledger_snap.stale_fields)
             server = ledger_snap.server
@@ -639,17 +643,6 @@ class DafeiyuReActAgent:
             except Exception:
                 friend_supports = []
 
-        frontier_codes: list[str] = []
-        frontier_fn = getattr(self.gamedata, "campaign_frontier", None)
-        if callable(frontier_fn):
-            try:
-                for row in frontier_fn(cleared_stages, snap.current_main_stage, limit=3) or ():
-                    if isinstance(row, dict) and row.get("code"):
-                        frontier_codes.append(str(row["code"]))
-            except Exception:
-                pass
-        target_stage = frontier_codes[0] if frontier_codes else (snap.current_main_stage or "")
-
         guard_allow_gacha = True
         try:
             guard_allow_gacha = bool(getattr(self.guard.status(), "allow_orundum_gacha", True))
@@ -660,17 +653,23 @@ class DafeiyuReActAgent:
         sf_fn = getattr(getattr(self.tools, "maa_toolkit", None), "get_stage_failure_status", None)
         if callable(sf_fn):
             try:
-                stage_failures = sf_fn()
+                raw_sf = sf_fn()
+                if isinstance(raw_sf, dict):
+                    stage_failures = raw_sf
             except Exception:
                 stage_failures = None
 
         all_resources_open = False
+        active_events: list[dict[str, Any]] = []
         act_fn = getattr(getattr(self.tools, "maa_toolkit", None), "maa_activity", None)
         if callable(act_fn):
             try:
                 act_res = act_fn()
                 if getattr(act_res, "ok", False) and isinstance(getattr(act_res, "data", None), dict):
                     all_resources_open = bool(act_res.data.get("all_resources_open"))
+                    ev_list = act_res.data.get("active_events") or act_res.data.get("events") or []
+                    if isinstance(ev_list, list):
+                        active_events = [e for e in ev_list if isinstance(e, dict)][:3]
             except Exception:
                 all_resources_open = False
 
@@ -696,7 +695,18 @@ class DafeiyuReActAgent:
             except Exception:
                 gacha_summary = None
 
-        strategist_brief: dict[str, Any] | None = None
+        recent_actions: list[dict[str, Any]] = []
+        executor_obj = getattr(self.tools, "mission_enqueuer", None)
+        rec_act_fn = getattr(executor_obj, "recent_actions", None) if executor_obj is not None else None
+        if callable(rec_act_fn):
+            try:
+                raw_rec = rec_act_fn(limit=5)
+                if isinstance(raw_rec, list):
+                    recent_actions = [r for r in raw_rec if isinstance(r, dict)]
+            except Exception:
+                recent_actions = []
+
+        fact_card: dict[str, Any] = {}
         if self.strategist is not None:
             try:
                 plan = self.strategist.recommend(
@@ -704,6 +714,7 @@ class DafeiyuReActAgent:
                     box=box,
                     depot=depot,
                     cleared_stages=cleared_stages,
+                    cleared_3star=cleared_3star,
                     campaign_state=campaign_state,
                     friend_supports=friend_supports,
                     queue_status=queue_status,
@@ -720,9 +731,36 @@ class DafeiyuReActAgent:
                     gacha_max_pulls_per_banner=gacha_max_pulls_per_banner,
                     gacha_summary=gacha_summary,
                 )
-                strategist_brief = plan.to_compact_brief()
+                fact_card = dict(plan.fact_card) if isinstance(plan.fact_card, dict) else {}
+                fact_card["scene"] = current_scene or fact_card.get("scene") or "UNKNOWN"
+                if active_events:
+                    fact_card["active_events"] = active_events
+                if recent_actions:
+                    fact_card["recent_actions"] = recent_actions
+                if queue_status:
+                    fact_card["executor_status"] = queue_status
             except Exception:
-                strategist_brief = None
+                fact_card = {}
+
+        if not fact_card:
+            fact_card = {
+                "scene": current_scene or "UNKNOWN",
+                "snapshot": {
+                    "stage": snap.current_main_stage or "未知",
+                    "doctor_lv": snap.doctor_level,
+                    "sanity_cur": snap.sanity_cur,
+                    "sanity_max": snap.sanity_max,
+                    "sanity_overflow": bool(snap.sanity_max > 0 and snap.sanity_cur > snap.sanity_max),
+                    "lmd": snap.lmd,
+                    "orundum": snap.orundum,
+                },
+                "squad": {"box_count": len(box), "has_6star": any(int(r.get("rarity", 0) or 0) >= 6 for r in box if isinstance(r, dict))},
+                "last_mission_report": mission_report,
+                "recent_actions": recent_actions,
+            }
+
+        frontier_list = fact_card.get("frontier") if isinstance(fact_card.get("frontier"), list) else []
+        target_stage = str(frontier_list[0].get("code") or "") if frontier_list and isinstance(frontier_list[0], dict) else (snap.current_main_stage or "")
 
         relevant_lessons = select_relevant_lessons(
             self.memory.get_lessons(limit=12),
@@ -730,53 +768,37 @@ class DafeiyuReActAgent:
             cleared_3star=cleared_3star,
             limit=3,
         )
-        lessons = [f"[{item.stage or '通用'}] {item.lesson[:80]}" for item in relevant_lessons]
-        top_ops = [
-            f"{row.get('name', '?')}(精{row.get('elite', 0)}Lv{row.get('level', 1)})"
-            for row in box[:8]
-            if isinstance(row, dict)
-        ]
-        depot_summary: dict[str, Any] = (
-            {
-                "exp": int(getattr(depot, "total_exp", 0) or 0),
-                "permits": int(getattr(depot, "permits_single", 0) or 0),
-                "ten_permits": int(getattr(depot, "permits_ten", 0) or 0),
-                "selectors": list(getattr(depot, "selector_tickets", []) or []),
-                "scanned": bool(getattr(depot, "updated_at", "")),
-            }
-            if depot is not None
-            else {"scanned": False}
+        lessons = [f"[{item.stage or '通用'}] {item.lesson[:100]}" for item in relevant_lessons]
+
+        kb = getattr(self.tools, "knowledge_base", None)
+        if kb is None:
+            from .knowledge import ArknightsKnowledgeBase
+
+            kb = ArknightsKnowledgeBase()
+        static_sys = self.context_manager.build_strategic_system_prompt(kb.get_static_system_playbook())
+        auto_guides = kb.select_auto_guides(fact_card, max_guides=2)
+        user_msg = self.context_manager.build_strategic_user_message(
+            fact_card=fact_card,
+            auto_guides=auto_guides,
+            objective=objective,
+            lessons=lessons,
         )
-        ctx: dict[str, Any] = {
-            "snapshot": {
-                "stage": snap.current_main_stage or "未知",
-                "doctor_lv": snap.doctor_level,
-                "sanity": f"{snap.sanity_cur}/{snap.sanity_max}",
-                "lmd": snap.lmd,
-                "orundum": snap.orundum,
-            },
-            "frontier": frontier_codes,
-            "scene": current_scene or "UNKNOWN",
-            "box_count": len(box),
-            "box_top": top_ops,
-            "depot": depot_summary,
-            "friend_supports": [getattr(u, "name", "") for u in friend_supports[:6] if getattr(u, "name", "")],
-            "strategist_plan": strategist_brief,
-            "last_mission_report": mission_report,
-            "queue_status": queue_status or {"pending_total": 0},
-            "lessons": lessons,
-        }
-        mech_txt_fn = getattr(self.gamedata, "format_stage_mechanics_text", None)
-        if target_stage and callable(mech_txt_fn):
-            try:
-                mech_txt = str(mech_txt_fn(target_stage, max_chars=260) or "").strip()
-            except Exception:
-                mech_txt = ""
-            if mech_txt:
-                ctx["stage_mechanics"] = mech_txt
-        if campaign_state is not None and getattr(campaign_state, "active_milestone_id", ""):
-            ctx["campaign_milestone"] = campaign_state.active_milestone_id
-        return self.context_manager.build_strategic_system_prompt(ctx)
+        return static_sys, user_msg
+
+    def _build_strategic_prompt(
+        self,
+        *,
+        current_scene: str = "",
+        mission_report: dict[str, Any] | None = None,
+        queue_status: dict[str, Any] | None = None,
+    ) -> str:
+        """Compatibility helper returning static system prompt + dynamic fact card text."""
+        sys_p, usr_p = self._build_strategic_messages(
+            current_scene=current_scene,
+            mission_report=mission_report,
+            queue_status=queue_status,
+        )
+        return f"{sys_p}\n\n{usr_p}"
 
     def _prune_visual_history(self, messages: list[dict[str, Any]]) -> None:
         """Keep only the latest ``self.max_visual_turns`` image blocks in messages."""
@@ -1064,15 +1086,11 @@ class DafeiyuReActAgent:
                 pass
 
         if mode == "strategic":
-            system_prompt = self._build_strategic_prompt(
+            system_prompt, user_prompt = self._build_strategic_messages(
+                objective=clean_objective,
                 current_scene=current_scene,
                 mission_report=mission_report,
                 queue_status=queue_status,
-            )
-            user_prompt = (
-                f"本轮战略目标：{clean_objective}\n请根据当前战略上下文决定下发哪些批量任务或结束汇报。"
-                if clean_objective
-                else "当前无指定插队目标，请根据账号状态与战报决定下发推进/养成/日常任务队列。"
             )
         elif mode == "rescue":
             snap = self.memory.get_snapshot()
@@ -1534,7 +1552,15 @@ class DafeiyuReActAgent:
                     {"step": step_idx, "tool": tool_name, "arguments": raw_args[:300]},
                 )
 
-                result = self.tools.dispatch(tool_name, raw_args)
+                try:
+                    result = self.tools.dispatch(
+                        tool_name,
+                        raw_args,
+                        stop_event=stop_event,
+                        emit_event=emit_event,
+                    )
+                except TypeError:
+                    result = self.tools.dispatch(tool_name, raw_args)
                 steps_executed += 1
 
                 # Cache latest annotated JPEG for Web live vision stream if attached.
@@ -1622,8 +1648,8 @@ class DafeiyuReActAgent:
                         deep_think_used=deep_think_used,
                     )
 
-                # 3. Clean cycle finish via finish_cycle tool (blocked mid-battle!).
-                if tool_name == "finish_cycle" and result.ok and result.data.get("finished"):
+                # 3. Clean cycle finish via finish_cycle or sleep_until_next tool (blocked mid-battle!).
+                if tool_name in ("finish_cycle", "sleep_until_next") and result.ok and result.data.get("finished"):
                     summary = str(result.data.get("summary") or "本轮执行完毕。").strip()
                     outcome = str(result.data.get("outcome") or "progress").strip()
                     sleep_minutes = int(result.data.get("sleep_minutes", 0) or 0)
@@ -1740,9 +1766,17 @@ class DafeiyuReActAgent:
                         deep_think_used=deep_think_used,
                     )
 
-                # 3a. Strategic -> Rescue escalation
-                if tool_name == "enter_rescue_mode" and result.ok:
-                    reason = str((result.data or {}).get("reason") or "需要视觉救援").strip()
+                # 3a. Operational Brain -> Visual Rescue escalation (explicit tool call or unknown UI block)
+                if (tool_name in ("visual_rescue", "enter_rescue_mode") and result.ok) or (
+                    mode == "strategic"
+                    and isinstance(result.data, dict)
+                    and str(result.data.get("mission_status") or "") == "need_rescue"
+                ):
+                    reason = str(
+                        (result.data or {}).get("reason")
+                        or result.error
+                        or "遇到未知界面阻塞，需视觉救场"
+                    ).strip()
                     ev_id = _new_event_id("phase")
                     summary = f"切入 Rescue Mode 查看画面：{reason}"
                     self._emit(emit_event, "phase", summary, {"event_id": ev_id, "rescue_reason": reason})
@@ -1847,32 +1881,10 @@ class DafeiyuReActAgent:
                     last_ui_result = result
                 elif tool_name in _MUTATING_TOOL_NAMES or tool_name.startswith(("battle_", "maa_", "fast_")):
                     last_ui_result = None
-                if tool_name.startswith("enqueue_") and result.ok:
-                    enqueued_in_step = True
 
             if pending_user_messages:
                 messages.extend(pending_user_messages)
                 self._prune_visual_history(messages)
-
-            if mode == "strategic" and enqueued_in_step:
-                ev_id = _new_event_id("diary")
-                summary = content or "已向本地任务编排器批量下发任务包，交由宿主机本地执行。"
-                self.memory.append_diary(
-                    summary=summary,
-                    objective=clean_objective,
-                    event_id=ev_id,
-                    phase=AutonomyPhase.IDLE.value,
-                )
-                self._emit(emit_event, "diary", summary, {"event_id": ev_id, "outcome": "progress"})
-                return CycleResult(
-                    phase=AutonomyPhase.IDLE,
-                    outcome="progress",
-                    summary=summary,
-                    sleep_minutes=0,
-                    steps=steps_executed,
-                    event_id=ev_id,
-                    deep_think_used=deep_think_used,
-                )
 
             # Hook Point B: Post-UI-Tool System 1 local zero-token burst (after full tool loop; skipped in strategic mode)
             if (

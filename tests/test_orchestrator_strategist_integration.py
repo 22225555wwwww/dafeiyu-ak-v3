@@ -53,16 +53,12 @@ def test_orchestrator_account_action_and_friend_support_push(tmp_path: Path) -> 
         lock=threading.RLock(),
     )
 
-    assert orch.enqueue_account_action("scan_depot").ok
-    assert orch.enqueue_account_action("gacha_ten").ok
-    assert orch.enqueue_push_stages(["1-6"], support_mode="prefer").ok
-
-    r1 = orch.run_next_mission()
-    r2 = orch.run_next_mission()
-    r3 = orch.run_next_mission()
-    assert r1 and r1.status == "completed"
-    assert r2 and r2.status == "completed"
-    assert r3 and r3.status == "completed"
+    res1, r1 = orch.execute_sync_state(scope="depot")
+    res2, r2 = orch.execute_gacha(mode="ten")
+    res3, r3 = orch.execute_push_stage(stage="1-6", support_mode="prefer")
+    assert res1.ok and r1.status == "completed"
+    assert res2.ok and r2.status == "completed"
+    assert res3.ok and r3.status == "completed"
 
     maa.maa_scan_depot.assert_called_once()
     maa.maa_utility.assert_called_once_with(action="gacha_ten")
@@ -98,14 +94,30 @@ def test_strategic_prompt_stays_under_budget_with_strategist_plan(tmp_path: Path
     agent = DafeiyuReActAgent(MagicMock(), registry, mem, guard, gd, strategist=strat)
 
     strategic_tools = {t["function"]["name"] for t in registry.openai_tools(mode="strategic")}
-    assert "enqueue_account_action" in strategic_tools
+    assert strategic_tools == {
+        "collect_rewards",
+        "farm_stage",
+        "push_stage",
+        "raise_operator",
+        "gacha",
+        "sync_state",
+        "query_knowledge",
+        "visual_rescue",
+        "save_lesson",
+        "sleep_until_next",
+    }
 
-    prompt = agent._build_strategic_prompt(current_scene="HOME")
-    assert "strategist_plan" in prompt
-    assert len(prompt) <= 4200
-    assert '"milestone": "盘点仓库经验书与寻访凭证"' in prompt
+    sys1, usr1 = agent._build_strategic_messages(current_scene="HOME")
+    mem.update_snapshot(current_main_stage="1-2", doctor_level=5, sanity_cur=80, sanity_max=90, lmd=50000, orundum=6000)
+    sys2, usr2 = agent._build_strategic_messages(current_scene="TERMINAL_MAIN")
+    # System prompt MUST be 100% static across turns for LLM Prefix Caching!
+    assert sys1 == sys2
+    assert "老博士" in sys1
+    assert '"scanned":false' in usr1
+    assert "自动挂载的深度专题知识" in usr1
+    assert usr1 != usr2
     loaded = mem.load_campaign_state()
-    assert loaded.active_milestone_id == "scan_depot"
+    assert loaded.target_stage != ""
 
 
 def test_maa_daily_startup_includes_official_client_type(tmp_path: Path) -> None:

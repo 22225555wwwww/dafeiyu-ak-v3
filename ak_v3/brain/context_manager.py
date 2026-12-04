@@ -17,7 +17,7 @@ import re
 from typing import Any, Literal
 
 _DEFAULT_BUDGETS: dict[str, int] = {
-    "strategic": 4200,
+    "strategic": 28000,
     "rescue": 12000,
     "full": 16000,
 }
@@ -336,15 +336,61 @@ class ContextManager:
         return "\n".join(lines)
 
     @staticmethod
-    def build_strategic_system_prompt(context_payload: dict[str, Any]) -> str:
-        """Build concise Strategic Mode prompt with Strategist briefing (< 3,500 chars)."""
-        payload_json = json.dumps(context_payload, ensure_ascii=False)
+    def build_strategic_system_prompt(static_playbook: str | dict[str, Any] = "") -> str:
+        """Build 100% STATIC Strategic Mode System Prompt for maximum LLM Prefix Cache hit rate.
+
+        Dynamic account facts & stage-attached guides MUST go into ``build_strategic_user_message``
+        so the system prefix stays byte-identical across turns.
+        """
+        if isinstance(static_playbook, str) and static_playbook.strip():
+            playbook = static_playbook.strip()
+        else:
+            from .knowledge import ArknightsKnowledgeBase
+
+            playbook = ArknightsKnowledgeBase().get_static_system_playbook()
         return (
-            "你是「大肥鱼」，《明日方舟》L4 纯文本战略大脑（Strategic Mode · 0截图）。\n"
-            "【决策原则】\n"
-            "1. 下方 `strategist_plan` 是 0-Token 开荒军师根据精确 EXP/龙门币账本、Box 梯度与解锁链算出的最优方案；常规巡航请直接按 `recommended_actions` 一次性批量下发 `enqueue_*` 任务包（不要给 2★ 干员浪费经验书！），随后等待本地队列执行或 `finish_cycle`。\n"
-            "2. 若有群友特定临时指令且与军师建议冲突，以群友指令为准；需要亲眼看图（未知弹窗、邮件/仓库细节、好友申请、强聚光灯手动引导）时调用 `enter_rescue_mode(reason=...)`。\n"
-            "3. 若 `last_mission_report` 显示失败归因或 `queue_status.operator_resource_shortage` 存在，严禁死磕或盲目重发 `enqueue_raise_operators`，优先下发日常领奖/刷 `LS`/`CE` 或开启助战。\n"
-            "4. 若 `strategist_plan.pending_user_decisions` 含仓库自选券待确认事项，不要擅自替博士开自选券，在 `finish_cycle` 汇报里顺带问博士选谁即可。绝不消耗或兑换至纯源石，禁编造未核实通关记录。\n\n"
-            f"战略上下文JSON：{payload_json}"
+            "你是「大肥鱼」，《明日方舟》自主运营大脑（知识驱动 · 单步原子执行 · 0截图巡航）。\n"
+            "【工作方式】\n"
+            "1. 你拥有完全自主的运营思考权：根据下方《明日方舟老博士运营总纲》、User 消息中的「当前账号事实卡」与「自动挂载专题知识」，自己判断下一步最高价值行动。\n"
+            "2. 每次调用一个原子工具（collect_rewards / farm_stage / push_stage / raise_operator / gacha / sync_state / query_knowledge / visual_rescue / save_lesson），立刻观察真实返回结果后再决定下一步；无需臆测多步队列。\n"
+            "3. 遇到陌生关卡/活动/机制时先用 `query_knowledge` 查专题知识库或官方离线数据；遇到未知弹窗/教学聚光灯/卡界面时调用 `visual_rescue` 看图解围；本轮事毕或理智不足时调用 `sleep_until_next` 汇报并休眠。\n"
+            "4. 绝对红线：严禁充值/买礼包/消耗至纯源石；严禁擅自开自选券；绝不对未 3★ 关卡调用 `farm_stage`；绝不给 1★/2★ 喂经验书；同一动作连败 ≥ 2 次必须换路。\n\n"
+            f"{playbook}"
         )
+
+    @staticmethod
+    def build_strategic_user_message(
+        *,
+        fact_card: dict[str, Any],
+        auto_guides: Sequence[dict[str, str]] = (),
+        objective: str = "",
+        lessons: Sequence[str] = (),
+    ) -> str:
+        """Build dynamic per-turn User Message carrying live Fact Card + stage-attached KB guides."""
+        parts: list[str] = []
+        if objective:
+            parts.append(f"【本轮指令目标】\n{objective}")
+        else:
+            parts.append("【本轮模式】全权自主托管巡航（请根据当前账号事实与明日方舟运营知识自主决策下一步行动）。")
+
+        card_json = json.dumps(fact_card, ensure_ascii=False, separators=(",", ":"), default=str)
+        parts.append(f"【当前账号事实卡（权威账本，纯客观事实）】\n{card_json}")
+
+        if lessons:
+            parts.append("【近期相关实战经验】\n" + "\n".join(f"- {ln}" for ln in lessons))
+
+        if auto_guides:
+            guide_blocks = []
+            for g in auto_guides:
+                title = g.get("title") or g.get("name") or "专题"
+                content = str(g.get("content") or "").strip()
+                if content:
+                    guide_blocks.append(f"### {title} (`{g.get('name', '')}`)\n{content}")
+            if guide_blocks:
+                parts.append(
+                    "【系统按当前账号阶段自动挂载的深度专题知识（可直接参考，其余专题随时用 query_knowledge(kind='kb', ...) 查阅）】\n"
+                    + "\n\n".join(guide_blocks)
+                )
+
+        parts.append("请先简短分析当前核心矛盾（缺6★/体力溢出/练度缺口/卡关原因/活动优先级），再调用最合适的单个原子工具推进；无事可做则调用 sleep_until_next。")
+        return "\n\n".join(parts)

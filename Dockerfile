@@ -40,6 +40,7 @@ RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple \
         openvino
 
 COPY ak_v3/ /app/ak_v3/
+COPY kb/ /app/kb/
 COPY skills/ /app/skills/
 COPY data/ /app/gamedata/
 COPY scripts/ /app/scripts/

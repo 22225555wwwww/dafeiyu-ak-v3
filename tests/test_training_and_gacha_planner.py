@@ -27,7 +27,14 @@ def test_repo_contains_no_private_nas_or_hardware_references() -> None:
             assert not pat.search(txt), f"Unexpected host-specific reference in {f}"
 
 
-def test_infrast_gated_until_0_11_cleared() -> None:
+def test_infrast_gated_until_0_11_cleared(tmp_path: Path) -> None:
+    import threading
+    from unittest.mock import MagicMock
+    from ak_v3.brain.memory import CoalaMemory
+    from ak_v3.brain.orchestrator import FixedActionExecutor
+    from ak_v3.contracts import ErrorCode, RuntimeState, ToolResult
+    from ak_v3.guard import SafetyGuard
+
     assert _is_infrast_unlocked({"0-1", "0-8", "0-10"}) is False
     assert _is_infrast_unlocked({"0-11"}) is True
     assert _is_infrast_unlocked({"1-1"}) is True
@@ -50,22 +57,39 @@ def test_infrast_gated_until_0_11_cleared() -> None:
     ]
     depot = DepotSnapshot(updated_at="2026-12-03T10:00:00+08:00", total_exp=200)
     pre_011 = {"0-1", "0-2", "0-3", "0-4", "0-5", "0-6", "0-7", "0-8", "0-9"}
-    shortage_qs = {"operator_resource_shortage": {"operator": "阿米娅"}}
-    plan = strat.recommend(snapshot=snap, box=box, depot=depot, cleared_stages=pre_011, queue_status=shortage_qs)
-    daily_act = next((a for a in plan.recommended_actions if a["tool"] == "enqueue_daily_routine"), None)
-    assert daily_act is not None
-    assert "infrast" not in daily_act["args"]["modules"]
+    plan = strat.recommend(snapshot=snap, box=box, depot=depot, cleared_stages=pre_011)
+    assert plan.fact_card["unlocks"]["infrast_unlocked"] is False
 
-    plan_unlocked = strat.recommend(
-        snapshot=snap,
-        box=box,
-        depot=depot,
-        cleared_stages=pre_011 | {"0-10", "0-11"},
-        queue_status=shortage_qs,
+    plan_unlocked = strat.recommend(snapshot=snap, box=box, depot=depot, cleared_stages=pre_011 | {"0-10", "0-11"})
+    assert plan_unlocked.fact_card["unlocks"]["infrast_unlocked"] is True
+
+    # Hard P0 #3 guardrail: FixedActionExecutor strips infrast/mall before 0-11 and enables them after 0-11.
+    mem = CoalaMemory(tmp_path / "mem_011", gamedata=gd)
+    maa = MagicMock()
+    maa.maa_daily.return_value = ToolResult(ok=True, code=ErrorCode.OK, data={})
+    st_box = [RuntimeState()]
+    exe = FixedActionExecutor(
+        maa_toolkit=maa,
+        fast_skills=None,
+        ui_toolkit=MagicMock(),
+        system1_reflex=None,
+        memory=mem,
+        guard=SafetyGuard(tmp_path / "g.json"),
+        gamedata=gd,
+        state_getter=lambda: st_box[0],
+        state_saver=lambda s: st_box.__setitem__(0, s),
+        lock=threading.RLock(),
     )
-    daily_act2 = next((a for a in plan_unlocked.recommended_actions if a["tool"] == "enqueue_daily_routine"), None)
-    assert daily_act2 is not None
-    assert "infrast" in daily_act2["args"]["modules"]
+    res_pre, _ = exe.execute_collect_rewards(include_infrast=True, include_recruit=True, include_mall=True)
+    assert res_pre.ok
+    assert "infrast" not in maa.maa_daily.call_args.kwargs["modules"]
+    assert "infrast_skipped_reason" in res_pre.data
+
+    mem.ledger.commit_stage_result(stage_code="0-11", victory=True, stars=3, used_support=False, source="test")
+    maa.maa_daily.reset_mock()
+    res_post, _ = exe.execute_collect_rewards(include_infrast=True, include_recruit=True, include_mall=True)
+    assert res_post.ok
+    assert "infrast" in maa.maa_daily.call_args.kwargs["modules"]
 
 
 def test_four_stage_training_roadmap_skills_and_first_e2() -> None:
@@ -173,5 +197,5 @@ def test_gacha_ledger_pity_and_three_policies(tmp_path: Path) -> None:
         gacha_reserve_orundum=18000,
     )
     assert p_fill.gacha_plan["recommendation"] == "gacha_ten"
-    assert p_fill.recommended_actions[0] == {"tool": "enqueue_account_action", "args": {"action": "gacha_ten"}}
+    assert p_fill.recommended_actions == []
     assert len(str(p_fill.to_compact_brief())) <= 950
