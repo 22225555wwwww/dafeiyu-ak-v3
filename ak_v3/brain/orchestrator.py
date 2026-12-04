@@ -526,7 +526,7 @@ class FixedActionExecutor:
             return None
         return None
 
-    def _should_try_friend_support(self, stage: str, support_mode: str) -> bool:
+    def _can_use_friend_support(self, stage: str, support_mode: str) -> bool:
         mode = str(support_mode or "auto").strip().lower()
         if mode == "off" or not stage or stage.upper().startswith("TR-"):
             return False
@@ -537,8 +537,14 @@ class FixedActionExecutor:
         if mode == "prefer":
             return True
         # In "auto" mode, avoid support on farmable resource stages where support blocks auto-deploy unlock.
-        if _RESOURCE_STAGE_PREFIX_RE.match(stage.strip().upper()):
+        return not bool(_RESOURCE_STAGE_PREFIX_RE.match(stage.strip().upper()))
+
+    def _should_try_friend_support(self, stage: str, support_mode: str) -> bool:
+        if not self._can_use_friend_support(stage, support_mode):
             return False
+        mode = str(support_mode or "auto").strip().lower()
+        if mode == "prefer":
+            return True
         sf_fn = getattr(self.maa_toolkit, "get_stage_failure_status", None)
         if callable(sf_fn):
             try:
@@ -576,6 +582,79 @@ class FixedActionExecutor:
                 return [cand]
         return []
 
+    def _try_support_candidates(
+        self,
+        stage: str,
+        *,
+        extra_user_add: list[dict[str, Any]],
+        max_candidates: int = 2,
+    ) -> tuple[ToolResult | None, list[dict[str, Any]]]:
+        """Try up to ``max_candidates`` ranked support-carry copilots for ``stage``."""
+        candidates = self._find_support_candidates(stage, max_candidates=max_candidates)
+        support_attempts: list[dict[str, Any]] = []
+        last_sup_res: ToolResult | None = None
+        if not candidates:
+            return None, support_attempts
+
+        copilot_fn = self.maa_toolkit.maa_copilot
+        supports_named_kw = False
+        supports_user_add_kw = False
+        try:
+            sig = inspect.signature(copilot_fn)
+            supports_named_kw = "support_unit_name" in sig.parameters
+            supports_user_add_kw = "user_additional" in sig.parameters
+        except (TypeError, ValueError):
+            supports_named_kw = False
+            supports_user_add_kw = False
+
+        for cand in candidates:
+            uri = str(cand["uri"])
+            borrowed_op = str(cand.get("borrowed_operator") or "").strip()
+            if not borrowed_op:
+                missing_ops = cand.get("missing_opers")
+                if isinstance(missing_ops, list) and len(missing_ops) == 1:
+                    m0 = str(missing_ops[0] or "").strip()
+                    if m0 and not m0.startswith("组·"):
+                        borrowed_op = m0
+            copilot_kwargs: dict[str, Any] = {
+                "target": uri,
+                "formation": True,
+                "support_usage": 2,
+                "auto_navigate": True,
+            }
+            if borrowed_op and supports_named_kw:
+                copilot_kwargs["support_unit_name"] = borrowed_op
+            if extra_user_add and supports_user_add_kw:
+                copilot_kwargs["user_additional"] = [
+                    row for row in extra_user_add if row["name"] != borrowed_op
+                ]
+            sup_res = copilot_fn(**copilot_kwargs)
+            last_sup_res = sup_res
+            sup_outcome = str((sup_res.data or {}).get("battle_outcome") or "") if isinstance(sup_res.data, dict) else ""
+            support_attempts.append(
+                {
+                    "uri": uri,
+                    "title": str(cand.get("title") or "")[:60],
+                    "borrowed_operator": borrowed_op,
+                    "ok": sup_res.ok,
+                    "code": sup_res.code.value,
+                    "battle_outcome": sup_outcome,
+                    "error": sup_res.error,
+                }
+            )
+            if (
+                sup_res.ok
+                or sup_res.code in (
+                    ErrorCode.STAGE_ALREADY_CLEARED,
+                    ErrorCode.GUARD_HALTED,
+                    ErrorCode.CANCELLED,
+                )
+                or sup_outcome in ("in_battle_running", "in_battle_paused")
+            ):
+                return sup_res, support_attempts
+
+        return last_sup_res, support_attempts
+
     def _run_push_once(
         self,
         stage: str,
@@ -602,84 +681,40 @@ class FixedActionExecutor:
                 except Exception:
                     need_auto_deploy_replay = False
 
+        extra_names: list[str] = []
         extra_user_add: list[dict[str, Any]] = []
         seen_extra: set[str] = set()
         for raw_op in extra_operators or ():
             name = str(raw_op or "").strip()
             if name and name not in seen_extra:
                 seen_extra.add(name)
+                extra_names.append(name)
                 extra_user_add.append({"name": name, "skill": 0})
 
         support_attempts: list[dict[str, Any]] = []
         last_sup_res: ToolResult | None = None
         if self._should_try_friend_support(stage, norm_mode):
-            candidates = self._find_support_candidates(stage, max_candidates=2)
-            copilot_fn = self.maa_toolkit.maa_copilot
-            supports_named_kw = False
-            supports_user_add_kw = False
-            try:
-                sig = inspect.signature(copilot_fn)
-                supports_named_kw = "support_unit_name" in sig.parameters
-                supports_user_add_kw = "user_additional" in sig.parameters
-            except (TypeError, ValueError):
-                supports_named_kw = False
-                supports_user_add_kw = False
-            for cand in candidates:
-                uri = str(cand["uri"])
-                borrowed_op = str(cand.get("borrowed_operator") or "").strip()
-                if not borrowed_op:
-                    missing_ops = cand.get("missing_opers")
-                    if isinstance(missing_ops, list) and len(missing_ops) == 1:
-                        m0 = str(missing_ops[0] or "").strip()
-                        if m0 and not m0.startswith("组·"):
-                            borrowed_op = m0
-                copilot_kwargs: dict[str, Any] = {
-                    "target": uri,
-                    "formation": True,
-                    "support_usage": 2,
-                    "auto_navigate": True,
-                }
-                if borrowed_op and supports_named_kw:
-                    copilot_kwargs["support_unit_name"] = borrowed_op
-                if extra_user_add and supports_user_add_kw:
-                    copilot_kwargs["user_additional"] = [
-                        row for row in extra_user_add if row["name"] != borrowed_op
-                    ]
-                sup_res = copilot_fn(**copilot_kwargs)
-                last_sup_res = sup_res
-                sup_outcome = str((sup_res.data or {}).get("battle_outcome") or "") if isinstance(sup_res.data, dict) else ""
-                support_attempts.append(
-                    {
-                        "uri": uri,
-                        "title": str(cand.get("title") or "")[:60],
-                        "borrowed_operator": borrowed_op,
-                        "ok": sup_res.ok,
-                        "code": sup_res.code.value,
-                        "battle_outcome": sup_outcome,
-                        "error": sup_res.error,
-                    }
-                )
+            last_sup_res, support_attempts = self._try_support_candidates(
+                stage,
+                extra_user_add=extra_user_add,
+                max_candidates=2,
+            )
+            if last_sup_res is not None:
+                sup_outcome = str((last_sup_res.data or {}).get("battle_outcome") or "") if isinstance(last_sup_res.data, dict) else ""
                 if (
-                    sup_res.ok
-                    or sup_res.code in (
+                    last_sup_res.ok
+                    or last_sup_res.code in (
                         ErrorCode.STAGE_ALREADY_CLEARED,
                         ErrorCode.GUARD_HALTED,
                         ErrorCode.CANCELLED,
                     )
                     or sup_outcome in ("in_battle_running", "in_battle_paused")
+                    or norm_mode == "prefer"
                 ):
-                    if isinstance(sup_res.data, dict):
-                        sup_res.data.setdefault("execution_source", "support_copilot")
-                        sup_res.data["support_attempts"] = support_attempts
-                    return sup_res
-
-        # When support_mode=="prefer" and support copilots were actually attempted, return the honest
-        # support result instead of silently falling through to 0-support auto_battle and masking it.
-        if norm_mode == "prefer" and last_sup_res is not None:
-            if isinstance(last_sup_res.data, dict):
-                last_sup_res.data.setdefault("execution_source", "support_copilot")
-                last_sup_res.data["support_attempts"] = support_attempts
-            return last_sup_res
+                    if isinstance(last_sup_res.data, dict):
+                        last_sup_res.data.setdefault("execution_source", "support_copilot")
+                        last_sup_res.data["support_attempts"] = support_attempts
+                    return last_sup_res
 
         if allow_auto_planner:
             auto_kwargs: dict[str, Any] = {
@@ -689,9 +724,58 @@ class FixedActionExecutor:
             }
             if need_auto_deploy_replay:
                 auto_kwargs["force_replay"] = True
+            if extra_names:
+                try:
+                    sig = inspect.signature(self.maa_toolkit.maa_auto_battle)
+                    if "extra_operators" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        auto_kwargs["extra_operators"] = extra_names
+                except (TypeError, ValueError):
+                    auto_kwargs["extra_operators"] = extra_names
             auto_res = self.maa_toolkit.maa_auto_battle(**auto_kwargs)
+            auto_outcome = str((auto_res.data or {}).get("battle_outcome") or "") if isinstance(auto_res.data, dict) else ""
+
+            # Auto-escalate to friend support when local auto-battle cannot clear the stage!
+            if (
+                not auto_res.ok
+                and auto_res.code not in (ErrorCode.STAGE_ALREADY_CLEARED, ErrorCode.GUARD_HALTED, ErrorCode.CANCELLED)
+                and auto_outcome not in ("in_battle_running", "in_battle_paused")
+                and not support_attempts
+                and self._can_use_friend_support(stage, norm_mode)
+            ):
+                esc_res, esc_attempts = self._try_support_candidates(
+                    stage,
+                    extra_user_add=extra_user_add,
+                    max_candidates=2,
+                )
+                if esc_attempts:
+                    support_attempts = esc_attempts
+                    if esc_res is not None:
+                        esc_outcome = str((esc_res.data or {}).get("battle_outcome") or "") if isinstance(esc_res.data, dict) else ""
+                        if (
+                            esc_res.ok
+                            or esc_res.code in (
+                                ErrorCode.STAGE_ALREADY_CLEARED,
+                                ErrorCode.GUARD_HALTED,
+                                ErrorCode.CANCELLED,
+                            )
+                            or esc_outcome in ("in_battle_running", "in_battle_paused")
+                        ):
+                            if isinstance(esc_res.data, dict):
+                                esc_res.data["execution_source"] = "support_copilot_after_auto_defeat"
+                                esc_res.data["support_attempts"] = esc_attempts
+                                esc_res.data["auto_battle_before_support"] = {
+                                    "code": auto_res.code.value,
+                                    "error": auto_res.error,
+                                }
+                            return esc_res
+                        if isinstance(auto_res.data, dict):
+                            auto_res.data["support_attempts"] = esc_attempts
+                            auto_res.data["support_escalation_attempted"] = True
+
             if isinstance(auto_res.data, dict):
-                if support_attempts:
+                if support_attempts and "support_escalation_attempted" not in auto_res.data:
                     auto_res.data["execution_source"] = "auto_planner_after_support_fallback"
                     auto_res.data["support_attempts"] = support_attempts
                     last_sup = support_attempts[-1]

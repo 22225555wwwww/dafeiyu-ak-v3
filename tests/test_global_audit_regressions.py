@@ -1702,3 +1702,164 @@ def test_copilot_waits_for_live_battle_settle_and_never_falls_through_mid_battle
     assert r_push3.data.get("consecutive_fail_count") == 3
     assert not r_push3.data.get("consecutive_failure_limit")
 
+
+def test_stage_driven_dynamic_planner_and_support_escalation_chain(tmp_path: Path) -> None:
+    gd = GameDataIndex(DATA_DIR)
+    planner = TacticalAutoPlanner(gd)
+    realistic_box = [
+        {"name": "银灰", "rarity": 6, "elite": 0, "level": 38, "own": True},
+        {"name": "阿米娅", "rarity": 5, "elite": 0, "level": 45, "own": True},
+        {"name": "白面鸮", "rarity": 5, "elite": 0, "level": 28, "own": True},
+        {"name": "羽毛笔", "rarity": 5, "elite": 0, "level": 1, "own": True},
+        {"name": "杰西卡", "rarity": 4, "elite": 0, "level": 37, "own": True},
+        {"name": "流星", "rarity": 4, "elite": 0, "level": 35, "own": True},
+        {"name": "远山", "rarity": 4, "elite": 0, "level": 30, "own": True},
+        {"name": "角峰", "rarity": 4, "elite": 0, "level": 11, "own": True},
+        {"name": "米格鲁", "rarity": 3, "elite": 0, "level": 32, "own": True},
+        {"name": "芬", "rarity": 3, "elite": 0, "level": 27, "own": True},
+        {"name": "翎羽", "rarity": 3, "elite": 0, "level": 24, "own": True},
+        {"name": "炎熔", "rarity": 3, "elite": 0, "level": 21, "own": True},
+        {"name": "玫兰莎", "rarity": 3, "elite": 0, "level": 21, "own": True},
+        {"name": "芙蓉", "rarity": 3, "elite": 0, "level": 18, "own": True},
+        {"name": "12F", "rarity": 2, "elite": 0, "level": 24, "own": True},
+        {"name": "夜刀", "rarity": 2, "elite": 0, "level": 11, "own": True},
+        {"name": "巡林者", "rarity": 2, "elite": 0, "level": 10, "own": True},
+        {"name": "黑角", "rarity": 2, "elite": 0, "level": 10, "own": True},
+    ]
+
+    # 1) S2-4 (0 flying, 4 high-DEF, merged choke): 6★ 银灰 & 4★ 远山 are included; 2★ 黑角/夜刀 excluded.
+    p_s24 = planner.plan_variant("S2-4", realistic_box, "variant_a_pocket")
+    assert p_s24.solve_ms < 50.0
+    s24_names = {d.name for d in p_s24.placements if not d.is_token}
+    assert "银灰" in s24_names
+    assert "远山" in s24_names
+    assert "黑角" not in s24_names and "夜刀" not in s24_names
+
+    # 2) CA-3 (36 flying, 0 melee tiles): 0 ground operators deployed, all ranged anti-air/casters/medics.
+    p_ca3 = planner.plan_variant("CA-3", realistic_box, "variant_a_pocket")
+    assert p_ca3.solve_ms < 50.0
+    assert all(d.position == "高台" for d in p_ca3.placements if not d.is_token)
+
+    # 3) SK-3 (22 high-DEF, 0 flying): Casters dominate over physical Snipers, and strong frontline includes 银灰.
+    p_sk3 = planner.plan_variant("SK-3", realistic_box, "variant_a_pocket")
+    assert p_sk3.solve_ms < 50.0
+    sk3_profs = p_sk3.diagnostics["stage_demand"]["squad_professions"]
+    assert sk3_profs.get("术师", 0) > sk3_profs.get("狙击", 0)
+    assert any(d.name == "银灰" for d in p_sk3.placements)
+
+    # 4) LS-3 (kill-DP + 4 flying): Charger Vanguard 翎羽 leads/enters alongside 银灰.
+    p_ls3 = planner.plan_variant("LS-3", realistic_box, "variant_a_pocket")
+    assert p_ls3.solve_ms < 50.0
+    ls3_names = {d.name for d in p_ls3.placements if not d.is_token}
+    assert "翎羽" in ls3_names and "银灰" in ls3_names
+
+    # 5) extra_operators=["羽毛笔"] forces 羽毛笔 into auto_planner deployment.
+    p_extra = planner.plan_variant("S2-4", realistic_box, "variant_a_pocket", extra_operators=["羽毛笔"])
+    assert any(d.name == "羽毛笔" for d in p_extra.placements)
+
+    # 6) find_support_carry_copilots skips unborrowable low-star missing ops (卡缇/蛇屠箱) and picks 6★ carry!
+    mem = CoalaMemory(tmp_path / "mem_sup", gamedata=gd)
+    mem.save_box(realistic_box)
+    guard = SafetyGuard(tmp_path / "guard_sup.json")
+    tk = MaaToolkit(
+        ctrl=MagicMock(),
+        runner=MagicMock(),
+        memory=mem,
+        guard=guard,
+        gamedata=gd,
+        device_lock=DeviceLock(tmp_path / "dev_sup.lock"),
+        maa_config_dir=tmp_path / "maa_cfg",
+        sleep_fn=lambda _: None,
+    )
+    tk._query_prts = MagicMock(  # type: ignore[method-assign]
+        return_value=[
+            {
+                "id": "38488",
+                "views": 50000,
+                "rating_ratio": 0.99,
+                "content": json.dumps(
+                    {
+                        "stage_name": "sub_02-04",
+                        "opers": [{"name": "阿米娅"}, {"name": "卡缇"}],
+                        "actions": [],
+                        "doc": {"title": "低配借卡缇"},
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+            {
+                "id": "72116",
+                "views": 40000,
+                "rating_ratio": 0.98,
+                "content": json.dumps(
+                    {
+                        "stage_name": "sub_02-04",
+                        "opers": [{"name": "阿米娅"}, {"name": "蛇屠箱"}],
+                        "actions": [],
+                        "doc": {"title": "借蛇屠箱"},
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+            {
+                "id": "50614",
+                "views": 12000,
+                "rating_ratio": 0.95,
+                "content": json.dumps(
+                    {
+                        "stage_name": "sub_02-04",
+                        "opers": [{"name": "娜仁图亚", "skill": 1}],
+                        "actions": [],
+                        "doc": {"title": "娜仁图亚单人"},
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ]
+    )
+    picks = tk.find_support_carry_copilots("S2-4", max_candidates=2)
+    assert len(picks) == 1
+    assert picks[0]["uri"] == "prts://50614"
+    assert picks[0]["borrowed_operator"] == "娜仁图亚"
+    assert picks[0]["borrowed_rarity"] == 6
+
+    # 7) FixedActionExecutor: when auto_battle loses in support_mode="auto", auto-escalate to friend support!
+    maa_esc = MagicMock()
+    maa_esc.get_stage_failure_status.return_value = {"fail_count": 0, "tripped": False}
+    maa_esc.maa_auto_battle.return_value = ToolResult(
+        ok=False,
+        code=ErrorCode.VERIFICATION_FAILED,
+        error="defeat",
+        data={"battle_outcome": "defeat"},
+    )
+    maa_esc.find_support_carry_copilots.return_value = [
+        {"uri": "prts://50614", "title": "娜仁图亚单人", "borrowed_operator": "娜仁图亚"},
+    ]
+    maa_esc.maa_copilot.return_value = ToolResult(
+        ok=True,
+        code=ErrorCode.OK,
+        data={"stage_code": "2-4", "stars": 3, "used_support": True},
+    )
+    mem2 = CoalaMemory(tmp_path / "mem_esc", gamedata=gd)
+    mem2.save_box(realistic_box)
+    state = RuntimeState()
+    orch = FixedActionExecutor(
+        maa_toolkit=maa_esc,
+        fast_skills=None,
+        ui_toolkit=MagicMock(),
+        system1_reflex=None,
+        memory=mem2,
+        guard=guard,
+        gamedata=gd,
+        state_getter=lambda: state,
+        state_saver=lambda s: None,
+        lock=threading.RLock(),
+    )
+    res_esc, _ = orch.execute_push_stage(stage="2-4", support_mode="auto", extra_operators=["银灰"])
+    assert res_esc.ok is True
+    assert maa_esc.maa_auto_battle.call_count == 1
+    assert maa_esc.maa_auto_battle.call_args.kwargs.get("extra_operators") == ["银灰"]
+    assert maa_esc.maa_copilot.call_count == 1
+    assert res_esc.data["execution_source"] == "support_copilot_after_auto_defeat"
+    assert res_esc.data["support_attempts"][0]["borrowed_operator"] == "娜仁图亚"
+

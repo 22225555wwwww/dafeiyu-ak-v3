@@ -32,59 +32,80 @@ _WALKABLE_CHARS = frozenset({"S", "E", ".", "+", "_"})
 
 @dataclass(frozen=True, slots=True)
 class VariantProfile:
-    """Tuning weights for a tactical plan variant."""
+    """Tactical tendency weights (no fixed profession quotas — squad is driven by stage intel)."""
 
     variant_id: str
     label: str
     ideal_dist_end: float
     prefer_dual_medic: bool
-    vanguard_target: int
-    defender_target: int
-    sniper_target: int
-    caster_target: int
-    medic_target: int
-    guard_target: int
+    dps_bias: float = 1.0
+    defense_bias: float = 1.0
+    arts_bias: float = 1.0
+    tempo_bias: float = 1.0
 
 
 VARIANTS: tuple[VariantProfile, ...] = (
     VariantProfile(
         variant_id="variant_a_pocket",
-        label="A · 标准口袋防线",
+        label="A · 关卡均衡最优",
         ideal_dist_end=3.5,
         prefer_dual_medic=True,
-        vanguard_target=2,
-        defender_target=3,
-        sniper_target=2,
-        caster_target=2,
-        medic_target=2,
-        guard_target=1,
+        dps_bias=1.05,
+        defense_bias=1.0,
+        arts_bias=1.05,
+        tempo_bias=1.0,
     ),
     VariantProfile(
         variant_id="variant_b_early_rush",
-        label="B · 速费防漏前压",
+        label="B · 速展高压输出",
         ideal_dist_end=5.0,
         prefer_dual_medic=False,
-        vanguard_target=3,
-        defender_target=2,
-        sniper_target=3,
-        caster_target=2,
-        medic_target=1,
-        guard_target=1,
+        dps_bias=1.22,
+        defense_bias=0.85,
+        arts_bias=1.0,
+        tempo_bias=1.25,
     ),
     VariantProfile(
         variant_id="variant_c_heavy_defense",
-        label="C · 重装双奶法伤",
+        label="C · 稳守破甲双奶",
         ideal_dist_end=2.5,
         prefer_dual_medic=True,
-        vanguard_target=1,
-        defender_target=3,
-        sniper_target=2,
-        caster_target=3,
-        medic_target=2,
-        guard_target=1,
+        dps_bias=0.95,
+        defense_bias=1.25,
+        arts_bias=1.25,
+        tempo_bias=0.85,
     ),
 )
 _VARIANTS_BY_ID: dict[str, VariantProfile] = {v.variant_id: v for v in VARIANTS}
+
+
+@dataclass(frozen=True, slots=True)
+class StageDemandProfile:
+    """Dynamic stage tactical intelligence derived from map geometry, routes, enemies & mechanics."""
+
+    melee_tiles_count: int
+    ranged_tiles_count: int
+    walk_lanes: int
+    fly_lanes: int
+    flying_count: int
+    air_ratio: float
+    high_def_count: int
+    armor_ratio: float
+    arts_enemy_count: int
+    enemy_count: int
+    initial_cost: int
+    first_spawn_sec: float
+    no_auto_dp: bool
+    kill_dp_stage: bool
+    slow_dp: bool
+    any_position_stage: bool
+    has_hole: bool
+    has_push_pull_spot: bool
+    has_roadblocks: bool
+    need_ground: bool
+    need_ranged: bool
+    high_dp_pressure: bool
+    swarm_stage: bool
 
 
 @dataclass(slots=True)
@@ -188,6 +209,8 @@ class _CandidateOp:
     def_val: float
     range_id: str
     power_score: float
+    stage_score: float = 0.0
+    is_extra_requested: bool = False
     activate_sec: float = 0.0
 
 
@@ -211,15 +234,17 @@ class _MapGrid:
     predefined_cards: list[dict[str, Any]]
     route_source: str
     enemy_count: int = 0
+    flying_count: int = 0
     crate_tiles: list[tuple[int, int]] = field(default_factory=list)
     token_cards: list[dict[str, Any]] = field(default_factory=list)
     map_devices: list[dict[str, Any]] = field(default_factory=list)
     special_tiles: dict[str, list[list[int]]] = field(default_factory=dict)
     wave_kill_milestones: list[int] = field(default_factory=list)
+    tactical_notes: list[str] = field(default_factory=list)
 
 
 class TacticalAutoPlanner:
-    """Pure local deterministic tactical auto-planner (<50ms per stage)."""
+    """Pure local deterministic stage-driven tactical auto-planner (<50ms per stage)."""
 
     def __init__(self, gamedata: GameDataIndex) -> None:
         self.gamedata = gamedata
@@ -230,10 +255,17 @@ class TacticalAutoPlanner:
         box_ops: Sequence[dict[str, Any]],
         *,
         geom: StageMapGeometry | None = None,
+        extra_operators: Sequence[str] | None = None,
     ) -> list[AutoPlanResult]:
-        """Generate up to 3 tactical variant plans for ``stage_code``."""
+        """Generate up to 3 stage-driven tactical variant plans for ``stage_code``."""
         return [
-            self.plan_variant(stage_code, box_ops, vp.variant_id, geom=geom)
+            self.plan_variant(
+                stage_code,
+                box_ops,
+                vp.variant_id,
+                geom=geom,
+                extra_operators=extra_operators,
+            )
             for vp in VARIANTS
         ]
 
@@ -244,19 +276,47 @@ class TacticalAutoPlanner:
         variant_id: str = "variant_a_pocket",
         *,
         geom: StageMapGeometry | None = None,
+        extra_operators: Sequence[str] | None = None,
     ) -> AutoPlanResult:
-        """Solve a single tactical variant plan for ``stage_code`` in <50ms."""
+        """Solve a single stage-driven tactical variant plan for ``stage_code`` in <50ms."""
         t0 = time.perf_counter()
         profile = _VARIANTS_BY_ID.get(variant_id, VARIANTS[0])
         grid = self._build_map_grid(stage_code, geom=geom)
         stage_meta = self.gamedata.lookup_stage(stage_code) or {}
         is_predefined = bool(stage_meta.get("is_predefined") and grid.predefined_cards)
 
-        candidates = self._prepare_candidates(grid, box_ops, is_predefined=is_predefined)
-        squad = self._select_squad(grid, candidates, profile, is_predefined=is_predefined)
+        # Plan roadblocks FIRST so merged post-roadblock lanes drive stage demand & selection.
         crate_decisions, effective_routes, blocked_crates = self._plan_roadblocks(grid)
         grid.routes = effective_routes
-        placements = self._solve_placements(grid, squad, profile, blocked_tiles=blocked_crates)
+        demand = self._analyze_stage_demand(
+            grid,
+            blocked_tiles=blocked_crates,
+            has_roadblocks=bool(crate_decisions),
+        )
+
+        candidates = self._prepare_candidates(
+            grid,
+            box_ops,
+            is_predefined=is_predefined,
+            demand=demand,
+            profile=profile,
+            extra_operators=extra_operators,
+        )
+        squad = self._select_squad(
+            grid,
+            candidates,
+            profile,
+            is_predefined=is_predefined,
+            demand=demand,
+        )
+        placements = self._solve_placements(
+            grid,
+            squad,
+            profile,
+            demand=demand,
+            is_predefined=is_predefined,
+            blocked_tiles=blocked_crates,
+        )
         if crate_decisions:
             placements.extend(crate_decisions)
         ordered = self._order_deployments(grid, placements)
@@ -272,7 +332,7 @@ class TacticalAutoPlanner:
         self._self_validate(grid, ordered, copilot_json)
 
         solve_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        diag = self._compute_diagnostics(grid, ordered)
+        diag = self._compute_diagnostics(grid, ordered, demand=demand)
 
         return AutoPlanResult(
             stage_code=grid.stage_code,
@@ -323,9 +383,13 @@ class TacticalAutoPlanner:
             character_limit = int(route_doc.get("character_limit", 8))
             has_hole = bool(route_doc.get("has_hole", False))
             has_flying = bool(route_doc.get("has_flying", False))
+            flying_count = int(route_doc.get("flying_count", 0) or 0)
+            if flying_count > 0:
+                has_flying = True
             high_def_count = int(route_doc.get("high_def_count", 0))
             arts_enemy_count = int(route_doc.get("arts_enemy_count", 0))
             enemy_count = int(route_doc.get("enemy_count", 0) or 0)
+            tactical_notes = [str(n) for n in (route_doc.get("tactical_notes") or []) if str(n).strip()]
             predefined_placed = [dict(x) for x in (route_doc.get("predefined_placed") or [])]
             predefined_cards = [dict(x) for x in (route_doc.get("predefined_cards") or [])]
             crate_tiles = [
@@ -354,9 +418,11 @@ class TacticalAutoPlanner:
             character_limit = 8
             has_hole = any("O" in row for row in terrain)
             has_flying = False
+            flying_count = 0
             high_def_count = 0
             arts_enemy_count = 0
             enemy_count = 0
+            tactical_notes = []
             predefined_placed = []
             predefined_cards = []
             crate_tiles = []
@@ -411,11 +477,13 @@ class TacticalAutoPlanner:
             predefined_cards=predefined_cards,
             route_source=route_source,
             enemy_count=enemy_count,
+            flying_count=flying_count,
             crate_tiles=crate_tiles,
             token_cards=token_cards,
             map_devices=map_devices,
             special_tiles=special_tiles,
             wave_kill_milestones=wave_kill_milestones,
+            tactical_notes=tactical_notes,
         )
 
     @staticmethod
@@ -496,15 +564,209 @@ class TacticalAutoPlanner:
                 })
         return routes
 
+    @staticmethod
+    def _analyze_stage_demand(
+        grid: _MapGrid,
+        *,
+        blocked_tiles: set[tuple[int, int]] | None = None,
+        has_roadblocks: bool = False,
+    ) -> StageDemandProfile:
+        """Extract dynamic stage tactical demand from map geometry, post-roadblock routes & enemies."""
+        blocked = set(blocked_tiles or ())
+        for dev in grid.map_devices:
+            dloc = dev.get("location")
+            if isinstance(dloc, (list, tuple)) and len(dloc) == 2:
+                blocked.add((int(dloc[0]), int(dloc[1])))
+
+        walk_routes = [r for r in grid.routes if r.get("motion") == "WALK" and r.get("tiles")]
+        fly_routes = [r for r in grid.routes if r.get("motion") == "FLY" and r.get("tiles")]
+        walk_lanes = len({
+            (tuple(r["start"]), tuple(tuple(w) for w in r.get("waypoints", [])), tuple(r["end"]))
+            for r in walk_routes
+        })
+        fly_lanes = len(fly_routes)
+
+        melee_tiles = [
+            xy for xy, bt in grid.buildable.items()
+            if bt in (1, 3) and xy in grid.passable and xy not in blocked and grid.terrain[xy[1]][xy[0]] not in ("S", "E")
+        ]
+        if not melee_tiles:
+            melee_tiles = [
+                xy for xy, bt in grid.buildable.items()
+                if bt in (1, 3) and xy not in blocked and grid.terrain[xy[1]][xy[0]] not in ("S", "E")
+            ]
+        ranged_tiles = [
+            xy for xy, bt in grid.buildable.items()
+            if bt in (2, 3) and xy not in blocked
+        ]
+
+        notes_blob = " ".join(grid.tactical_notes)
+        no_auto_dp = "不自动回复部署费用" in notes_blob
+        kill_dp_stage = "击杀" in notes_blob and "回复部署费用" in notes_blob
+        slow_dp = "部署费用回复缓慢" in notes_blob or "费用回复缓慢" in notes_blob
+        any_position_stage = "不受近远程限制" in notes_blob or (
+            len(melee_tiles) > 0 and all(grid.buildable.get(xy) == 3 for xy in melee_tiles)
+        )
+
+        flying_count = int(grid.flying_count or 0)
+        if flying_count <= 0 and (grid.has_flying or fly_routes):
+            flying_count = sum(max(1, int(r.get("count", 1) or 1)) for r in fly_routes)
+        enemy_denom = max(1, int(grid.enemy_count or 0), flying_count)
+        air_ratio = min(1.0, float(flying_count) / float(enemy_denom)) if flying_count > 0 else 0.0
+        armor_ratio = min(1.0, float(grid.high_def_count) / float(max(1, grid.enemy_count or grid.high_def_count))) if grid.high_def_count > 0 else 0.0
+        first_spawn_sec = min((float(r.get("first_spawn_sec", 0.0) or 0.0) for r in grid.routes), default=0.0)
+
+        has_push_pull_spot = bool(
+            grid.has_hole
+            and any(
+                0 <= xy[0] + dx < grid.width
+                and 0 <= xy[1] + dy < grid.height
+                and grid.terrain[xy[1] + dy][xy[0] + dx] == "O"
+                for xy in melee_tiles
+                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))
+            )
+        )
+        need_ground = len(melee_tiles) > 0 and len(walk_routes) > 0
+        need_ranged = len(ranged_tiles) > 0
+        high_dp_pressure = grid.initial_cost < 18 and not no_auto_dp
+        swarm_stage = grid.enemy_count >= 35 or has_roadblocks
+
+        return StageDemandProfile(
+            melee_tiles_count=len(melee_tiles),
+            ranged_tiles_count=len(ranged_tiles),
+            walk_lanes=walk_lanes,
+            fly_lanes=fly_lanes,
+            flying_count=flying_count,
+            air_ratio=air_ratio,
+            high_def_count=int(grid.high_def_count or 0),
+            armor_ratio=armor_ratio,
+            arts_enemy_count=int(grid.arts_enemy_count or 0),
+            enemy_count=int(grid.enemy_count or 0),
+            initial_cost=int(grid.initial_cost or 0),
+            first_spawn_sec=first_spawn_sec,
+            no_auto_dp=no_auto_dp,
+            kill_dp_stage=kill_dp_stage,
+            slow_dp=slow_dp,
+            any_position_stage=any_position_stage,
+            has_hole=grid.has_hole,
+            has_push_pull_spot=has_push_pull_spot,
+            has_roadblocks=has_roadblocks,
+            need_ground=need_ground,
+            need_ranged=need_ranged,
+            high_dp_pressure=high_dp_pressure,
+            swarm_stage=swarm_stage,
+        )
+
+    @staticmethod
+    def _stage_fit_score(
+        op: _CandidateOp,
+        demand: StageDemandProfile | None,
+        profile: VariantProfile,
+    ) -> float:
+        """Compute stage-adapted tactical value for an operator (no fixed class quotas)."""
+        if demand is None:
+            return op.power_score
+
+        s = op.power_score
+        if op.is_extra_requested:
+            s += 180.0
+
+        # Terrain feasibility
+        if (demand.melee_tiles_count == 0 and op.position == "地面") or (
+            demand.ranged_tiles_count == 0 and op.position == "高台"
+        ):
+            return s - 999.0
+
+        # Flying pressure: only reward anti-air when stage actually has air enemies
+        rarity_scale = 0.55 if op.rarity <= 2 else 1.0
+        if demand.flying_count > 0:
+            air_w = min(95.0, 28.0 + demand.flying_count * 3.0 + demand.air_ratio * 65.0) * rarity_scale
+            if op.sub_profession == "fastshot":
+                s += air_w
+            elif op.profession == "狙击":
+                s += air_w * 0.65
+            elif op.sub_profession == "lord":
+                s += air_w * 0.75
+            elif op.profession in ("术师", "辅助"):
+                s += air_w * 0.25
+
+        # Armor / high-DEF pressure
+        if demand.high_def_count > 0:
+            armor_w = min(115.0, 26.0 + demand.high_def_count * 5.0 + demand.armor_ratio * 85.0) * profile.arts_bias * rarity_scale
+            if op.profession == "术师":
+                s += armor_w + ((18.0 * rarity_scale) if (op.sub_profession == "splashcaster" and (demand.enemy_count >= 20 or demand.has_roadblocks)) else 0.0)
+            elif op.sub_profession == "artsfghter":
+                s += armor_w * 0.85
+            elif op.sub_profession == "fastshot" and demand.armor_ratio >= 0.45:
+                s -= 38.0
+
+        # DP economy
+        if demand.kill_dp_stage:
+            if op.sub_profession == "charger":
+                s += 55.0
+            elif op.sub_profession == "pioneer":
+                s -= 15.0
+        elif demand.initial_cost >= 25:
+            if op.sub_profession == "pioneer":
+                s -= 25.0
+        elif demand.high_dp_pressure:
+            if op.sub_profession == "pioneer":
+                s += 20.0 * profile.tempo_bias
+            elif op.sub_profession == "charger":
+                s += 12.0 * profile.tempo_bias
+
+        if demand.slow_dp and op.cost >= 25:
+            s -= 12.0
+
+        # Arts enemies & survival pressure
+        if demand.arts_enemy_count > 0 or demand.enemy_count >= 25:
+            if op.sub_profession == "ringhealer":
+                s += (28.0 + demand.arts_enemy_count * 5.0) * profile.defense_bias
+            elif op.profession == "医疗":
+                s += (14.0 + demand.arts_enemy_count * 3.0) * profile.defense_bias
+            elif op.profession == "重装":
+                s += 16.0 * profile.defense_bias
+
+        # Swarm / merged choke
+        if demand.swarm_stage and op.sub_profession in ("splashcaster", "lord", "centurion", "reaper", "ringhealer"):
+            s += 20.0 * profile.dps_bias
+
+        # Hole + push/pull spot
+        if demand.has_push_pull_spot and op.sub_profession in ("pusher", "hookmaster"):
+            s += 45.0
+
+        # Variant tactical bias (differentiates A/B/C without forcing 2★ filler)
+        if op.profession in ("近卫", "术师", "狙击", "辅助"):
+            s += 18.0 * (profile.dps_bias - 1.0) * (1.0 + float(op.rarity) / 6.0)
+        elif op.profession in ("重装", "医疗"):
+            s += 22.0 * (profile.defense_bias - 1.0)
+
+        if abs(profile.tempo_bias - 1.0) > 1e-6:
+            s -= float(op.cost) * 1.4 * (profile.tempo_bias - 1.0)
+
+        return s
+
     def _prepare_candidates(
         self,
         grid: _MapGrid,
         box_ops: Sequence[dict[str, Any]],
         *,
         is_predefined: bool,
+        demand: StageDemandProfile | None = None,
+        profile: VariantProfile | None = None,
+        extra_operators: Sequence[str] | None = None,
     ) -> list[_CandidateOp]:
         raw_items = grid.predefined_cards if is_predefined else box_ops
         by_name: dict[str, _CandidateOp] = {}
+        eff_profile = profile or VARIANTS[0]
+
+        extra_set: set[str] = set()
+        for raw_op in extra_operators or ():
+            clean = str(raw_op or "").strip()
+            if not clean:
+                continue
+            gd_op = self.gamedata.lookup_operator(clean)
+            extra_set.add(str(gd_op["name"]) if isinstance(gd_op, dict) and gd_op.get("name") else clean)
 
         for item in raw_items:
             if not isinstance(item, dict):
@@ -535,8 +797,8 @@ class TacticalAutoPlanner:
             power = rarity * 12.0 + elite * 55.0 + level * 4.5
             if sub_prof in ("hookmaster", "pusher") and not grid.has_hole:
                 power -= 70.0
-            if sub_prof == "pioneer":
-                power += 12.0  # reliable 2-block DP pioneer slightly favored over 1-block charger unless needed
+            if sub_prof == "pioneer" and (demand is None or demand.high_dp_pressure):
+                power += 12.0  # reliable 2-block DP pioneer slightly favored on tight-DP stages
 
             cand = _CandidateOp(
                 name=canon_name,
@@ -553,13 +815,19 @@ class TacticalAutoPlanner:
                 def_val=float(op_meta.get("def_e0") or 100),
                 range_id=rid,
                 power_score=power,
+                is_extra_requested=(canon_name in extra_set),
                 activate_sec=float(item.get("activate_sec", 0.0) or 0.0),
             )
+            cand.stage_score = (
+                cand.power_score
+                if is_predefined
+                else self._stage_fit_score(cand, demand, eff_profile)
+            )
             prev = by_name.get(canon_name)
-            if prev is None or cand.power_score > prev.power_score:
+            if prev is None or (cand.stage_score, cand.power_score) > (prev.stage_score, prev.power_score):
                 by_name[canon_name] = cand
 
-        return sorted(by_name.values(), key=lambda c: (-c.power_score, c.cost, c.name))
+        return sorted(by_name.values(), key=lambda c: (-c.stage_score, -c.power_score, c.cost, c.name))
 
     @staticmethod
     def _select_squad(
@@ -568,81 +836,133 @@ class TacticalAutoPlanner:
         profile: VariantProfile,
         *,
         is_predefined: bool,
+        demand: StageDemandProfile | None = None,
     ) -> list[_CandidateOp]:
         if is_predefined:
             return list(candidates)
 
-        walk_lanes = len({
-            (tuple(r["start"]), tuple(tuple(w) for w in r.get("waypoints", [])), tuple(r["end"]))
-            for r in grid.routes
-            if r.get("motion") == "WALK"
-        })
-        if profile.variant_id == "variant_c_heavy_defense":
-            vg_quota = profile.vanguard_target
-        elif profile.variant_id == "variant_a_pocket":
-            vg_quota = max(profile.vanguard_target, min(2, walk_lanes)) if walk_lanes else profile.vanguard_target
-        else:
-            vg_quota = max(profile.vanguard_target, min(3, walk_lanes)) if walk_lanes else profile.vanguard_target
-        quotas: dict[str, int] = {
-            "先锋": vg_quota,
-            "重装": profile.defender_target,
-            "狙击": profile.sniper_target + (1 if grid.has_flying and profile.variant_id == "variant_a_pocket" else 0),
-            "术师": profile.caster_target + (1 if grid.high_def_count >= 5 else 0),
-            "医疗": profile.medic_target,
-            "近卫": profile.guard_target,
-            "特种": 1 if grid.has_hole else 0,
-            "辅助": 1,
-        }
+        if demand is None:
+            walk_lanes = len({
+                (tuple(r["start"]), tuple(tuple(w) for w in r.get("waypoints", [])), tuple(r["end"]))
+                for r in grid.routes
+                if r.get("motion") == "WALK"
+            })
+            demand = StageDemandProfile(
+                melee_tiles_count=1,
+                ranged_tiles_count=1,
+                walk_lanes=walk_lanes,
+                fly_lanes=1 if grid.has_flying else 0,
+                flying_count=1 if grid.has_flying else 0,
+                air_ratio=0.1 if grid.has_flying else 0.0,
+                high_def_count=int(grid.high_def_count or 0),
+                armor_ratio=0.1 if grid.high_def_count > 0 else 0.0,
+                arts_enemy_count=int(grid.arts_enemy_count or 0),
+                enemy_count=int(grid.enemy_count or 0),
+                initial_cost=int(grid.initial_cost or 0),
+                first_spawn_sec=0.0,
+                no_auto_dp=False,
+                kill_dp_stage=False,
+                slow_dp=False,
+                any_position_stage=False,
+                has_hole=grid.has_hole,
+                has_push_pull_spot=grid.has_hole,
+                has_roadblocks=bool(grid.crate_tiles),
+                need_ground=True,
+                need_ranged=True,
+                high_dp_pressure=grid.initial_cost < 18,
+                swarm_stage=grid.enemy_count >= 35,
+            )
 
         chosen: list[_CandidateOp] = []
         used: set[str] = set()
         squad_cap = 12
 
-        role_order = (
-            ("先锋", "狙击", "医疗", "重装", "术师", "近卫", "特种", "辅助")
-            if profile.variant_id != "variant_c_heavy_defense"
-            else ("重装", "医疗", "术师", "先锋", "狙击", "近卫", "特种", "辅助")
-        )
-
-        # Round 1: guarantee core multi-class backbone (never starve Medics/Casters behind 3 Vanguards/Tanks)
-        round1_cap: dict[str, int] = {
-            "先锋": min(2, quotas.get("先锋", 0)),
-            "重装": min(2, quotas.get("重装", 0)),
-            "狙击": min(2, quotas.get("狙击", 0)),
-            "医疗": min(2, quotas.get("医疗", 0)),
-            "术师": min(2, quotas.get("术师", 0)),
-            "近卫": min(1, quotas.get("近卫", 0)),
-            "特种": min(1, quotas.get("特种", 0)),
-            "辅助": min(1, quotas.get("辅助", 0)),
-        }
-
-        def _pick_role(prof: str, limit: int) -> None:
-            if limit <= 0 or len(chosen) >= squad_cap:
-                return
-            pool = [c for c in candidates if c.profession == prof and c.name not in used]
-            if prof == "狙击" and grid.has_flying:
-                pool.sort(key=lambda c: (c.sub_profession != "fastshot", -c.power_score))
-            if prof == "先锋" and profile.variant_id == "variant_b_early_rush":
-                pool.sort(key=lambda c: (c.cost, -c.power_score))
-            already = sum(1 for c in chosen if c.profession == prof)
-            need = max(0, limit - already)
-            for op in pool[:need]:
-                if len(chosen) >= squad_cap:
-                    break
+        def _add_op(op: _CandidateOp) -> None:
+            if len(chosen) < squad_cap and op.name not in used:
                 chosen.append(op)
                 used.add(op.name)
 
-        for prof in role_order:
-            _pick_role(prof, round1_cap.get(prof, 0))
-        for prof in role_order:
-            _pick_role(prof, quotas.get(prof, 0))
+        # 1. Caller-requested extra operators first (when terrain-compatible)
+        for op in candidates:
+            if op.is_extra_requested and op.stage_score > -500.0:
+                _add_op(op)
 
+        # 2. Minimal stage-driven essential capabilities (1 each only when demanded)
+        if demand.need_ground and (demand.high_dp_pressure or demand.kill_dp_stage):
+            vg_pool = [
+                c for c in candidates
+                if c.profession == "先锋" and c.stage_score > -500.0 and c.name not in used
+            ]
+            if demand.kill_dp_stage:
+                vg_pool.sort(key=lambda c: (c.sub_profession != "charger", -c.stage_score))
+            if vg_pool:
+                _add_op(vg_pool[0])
+
+        if demand.need_ground:
+            min_ground = max(1, min(demand.walk_lanes, 4))
+            blockers = [
+                c for c in candidates
+                if c.position == "地面" and c.stage_score > -500.0 and c.name not in used
+            ]
+            blockers.sort(
+                key=lambda c: (
+                    0 if c.block >= 2 else 1,
+                    -c.stage_score,
+                    -c.block,
+                    c.cost,
+                )
+            )
+            for b_op in blockers:
+                ground_now = sum(1 for c in chosen if c.position == "地面")
+                if ground_now >= min_ground:
+                    break
+                _add_op(b_op)
+
+        if demand.flying_count > 0:
+            aa_pool = [
+                c for c in candidates
+                if (c.profession == "狙击" or c.sub_profession == "lord")
+                and c.stage_score > -500.0
+                and c.name not in used
+            ]
+            aa_pool.sort(
+                key=lambda c: (
+                    0 if c.sub_profession == "fastshot" else (1 if c.profession == "狙击" else 2),
+                    -c.stage_score,
+                )
+            )
+            if aa_pool:
+                _add_op(aa_pool[0])
+
+        if demand.high_def_count > 0 and demand.need_ranged:
+            casters = [
+                c for c in candidates
+                if c.profession == "术师" and c.stage_score > -500.0 and c.name not in used
+            ]
+            if casters:
+                _add_op(casters[0])
+
+        if demand.need_ranged and (demand.need_ground or demand.arts_enemy_count > 0 or demand.enemy_count >= 12):
+            medics = [
+                c for c in candidates
+                if c.profession == "医疗" and c.stage_score > -500.0 and c.name not in used
+            ]
+            if medics:
+                _add_op(medics[0])
+                if len(medics) > 1 and (
+                    demand.enemy_count >= 25 or demand.arts_enemy_count > 0 or profile.prefer_dual_medic
+                ):
+                    _add_op(medics[1])
+
+        # 3. Open free-market fill by stage_score (let best stage-matched carries enter freely)
         for op in candidates:
             if len(chosen) >= squad_cap:
                 break
-            if op.name not in used and not (op.sub_profession in ("hookmaster", "pusher") and not grid.has_hole):
-                chosen.append(op)
-                used.add(op.name)
+            if op.name in used or op.stage_score <= -500.0:
+                continue
+            if op.sub_profession in ("hookmaster", "pusher") and not demand.has_push_pull_spot:
+                continue
+            _add_op(op)
 
         return chosen
 
@@ -792,11 +1112,15 @@ class TacticalAutoPlanner:
         squad: list[_CandidateOp],
         profile: VariantProfile,
         *,
+        demand: StageDemandProfile | None = None,
+        is_predefined: bool = False,
         blocked_tiles: set[tuple[int, int]] | None = None,
     ) -> list[PlacementDecision]:
         deploy_cap = max(0, min(grid.character_limit - len(grid.predefined_placed), len(squad)))
         if deploy_cap == 0:
             return []
+        if demand is None:
+            demand = self._analyze_stage_demand(grid, blocked_tiles=blocked_tiles)
 
         walk_routes = [r for r in grid.routes if r.get("motion") == "WALK" and r.get("tiles")]
         fly_routes = [r for r in grid.routes if r.get("motion") == "FLY" and r.get("tiles")]
@@ -968,7 +1292,7 @@ class TacticalAutoPlanner:
 
                 score += sup * 6.5
                 if routes_here:
-                    score -= abs(d_end - profile.ideal_dist_end) * 4.5
+                    score -= abs(d_end - profile.ideal_dist_end) * 6.0
                     if d_start == 0:
                         score -= 40.0
                     elif d_start == 1:
@@ -990,13 +1314,17 @@ class TacticalAutoPlanner:
                             score += 1.5
 
                 # Choose melee direction facing upstream along the blocker's own route(s)
+                # (with extra reward for ranged lords covering air lanes / adjacent lanes).
                 hint_dir = upstream_dir_hint.get(xy, "Right")
                 cand_dir = hint_dir
                 best_dir_score = -1.0
+                is_lord = op.sub_profession == "lord"
                 for d in DIRECTIONS:
                     cov = project_range(offs, xy[0], xy[1], d, grid.width, grid.height)
                     ds = 0.0
                     for p in cov:
+                        if is_lord and p in fly_flow:
+                            ds += fly_flow.get(p, 1.0) * 2.0
                         if p == xy:
                             continue
                         p_routes = walk_routes_at.get(p, set())
@@ -1007,13 +1335,15 @@ class TacticalAutoPlanner:
                         elif same_lane:
                             ds += walk_flow.get(p, 1.0) * 0.5
                         else:
-                            ds += walk_flow.get(p, 0.0) * 0.4
+                            ds += walk_flow.get(p, 0.0) * (1.2 if is_lord else 0.4)
                     if d == hint_dir:
                         ds += 5.0
                     if ds > best_dir_score:
                         best_dir_score = ds
                         cand_dir = d
                 best_dir = cand_dir
+                if is_lord and best_dir_score > 0:
+                    score += min(35.0, best_dir_score * 0.35)
 
                 if best is None or score > best[0]:
                     reason = (
@@ -1044,6 +1374,9 @@ class TacticalAutoPlanner:
                 covered_walk_routes.update(walk_routes_at.get(xy, ()))
                 blocker_coords.append(xy)
                 heal_count_on.setdefault(xy, 0)
+                if op.sub_profession == "lord" or len(cov) > 2:
+                    for p in cov:
+                        dps_cover_count[p] = dps_cover_count.get(p, 0) + 1
             elif op.profession in ("狙击", "术师", "辅助"):
                 for p in cov:
                     dps_cover_count[p] = dps_cover_count.get(p, 0) + 1
@@ -1114,9 +1447,15 @@ class TacticalAutoPlanner:
                                     break
                         hit_walk_lanes.update(walk_routes_at.get(pt, ()))
 
-                        if pt in fly_flow and op.profession == "狙击":
+                        if pt in fly_flow:
                             fly_dim = 1.0 / (1.0 + 0.85 * prior)
-                            fly_score += (36.0 if is_fastshot else 18.0) * fly_dim
+                            fly_mult = (40.0 if is_fastshot else (24.0 if op.profession == "狙击" else 16.0))
+                            fly_score += fly_mult * fly_dim
+
+                    if demand.high_def_count > 0 and op.profession == "术师":
+                        walk_score *= 1.30
+                    elif demand.flying_count == 0 and demand.armor_ratio >= 0.45 and is_fastshot:
+                        walk_score *= 0.75
 
                     # Prefer lanes not yet covered by any DPS
                     uncovered_lane_bonus = sum(
@@ -1186,158 +1525,196 @@ class TacticalAutoPlanner:
                 return None
             return best[1], best[2], best[0], best[3]
 
-        # Step 1: Lane-cut melee blockers (1 per uncovered WALK route)
-        vanguards = [c for c in squad if c.profession == "先锋"]
-        defenders_guards = [c for c in squad if c.profession in ("重装", "近卫", "特种")]
-        # Prefer 2-block Vanguards first when lanes have multi-enemy pressure, keeping 1-block for low-cost/fast lanes
-        lane_blockers = sorted(
-            vanguards,
-            key=lambda c: (0 if profile.variant_id == "variant_b_early_rush" else -c.block, -c.power_score, c.cost),
-        ) + sorted(defenders_guards, key=lambda c: (-c.block, -c.power_score, c.cost))
-
-        for op in lane_blockers:
-            if len(decisions) >= deploy_cap or len(covered_walk_routes) >= len(walk_routes):
-                break
-            if op.name in used_ops:
-                continue
-            cand = _best_melee_spot(op, require_uncovered=True)
-            if cand is not None:
-                _commit(op, cand[0], cand[1], cand[3])
-
-        # Step 1b: Choke-anchor Defender BEFORE Medic so Primary Medic heals both frontline & 2nd-line blockers
-        frontline_block = sum(d.block for d in decisions if d.position == "地面" and not d.is_token)
-        max_routes_per_blocker = max((len(walk_routes_at.get(bxy, ())) for bxy in blocker_coords), default=0)
-        if (
-            len(decisions) < deploy_cap
-            and blocker_coords
-            and frontline_block < 5
-            and (
-                max_routes_per_blocker >= 2
-                or grid.enemy_count >= 25
-                or (profile.variant_id == "variant_c_heavy_defense" and grid.enemy_count >= 10)
-            )
-        ):
-            anchor_cands = [
-                c
-                for c in squad
-                if c.position == "地面"
-                and c.name not in used_ops
-                and (c.profession == "重装" or c.block >= 2)
-            ]
-            if not anchor_cands:
-                anchor_cands = [c for c in squad if c.position == "地面" and c.name not in used_ops]
-            if profile.variant_id == "variant_b_early_rush":
-                anchor_cands.sort(
-                    key=lambda c: (0 if (c.level >= 5 or c.profession in ("重装", "先锋")) else 1, c.cost, -c.block, -c.power_score)
-                )
-            else:
-                anchor_cands.sort(key=lambda c: (c.profession != "重装", -c.block, -c.power_score, c.cost))
-            for op in anchor_cands[:1]:
-                cand = _best_melee_spot(op, require_uncovered=False)
-                if cand is not None and cand[2] >= 15.0:
-                    _commit(op, cand[0], cand[1], cand[3], is_reinforcement=True, is_choke_anchor=True)
-
-        # Step 2: Early Anti-Air Sniper if flying enemies exist
-        snipers = [c for c in squad if c.profession == "狙击" and c.name not in used_ops]
-        if grid.has_flying and snipers and len(decisions) < deploy_cap:
-            aa = sorted(snipers, key=lambda c: (c.sub_profession != "fastshot", -c.power_score))
-            cand = _best_dps_spot(aa[0])
-            if cand is not None:
-                _commit(aa[0], cand[0], cand[1], cand[3])
-
-        # Step 3: Reserve Primary Medic #1 BEFORE DPS fills prime central highground
-        medics = sorted(
-            [c for c in squad if c.profession == "医疗" and c.name not in used_ops],
-            key=lambda c: (0 if c.sub_profession == "ringhealer" else 1, -c.power_score),
-        )
-        if medics and len(decisions) < deploy_cap:
-            cand = _best_medic_spot(medics[0])
-            if cand is not None:
-                _commit(medics[0], cand[0], cand[1], cand[3])
-
-        # Step 4: Primary Ranged DPS (once Step 2 has covered anti-air, let highest power carry e.g. 阿米娅 lead)
-        has_placed_aa = any(d.profession == "狙击" for d in decisions)
-        core_dps_target = 3 if profile.variant_id != "variant_c_heavy_defense" else 2
-        dps_pool = [c for c in squad if c.profession in ("狙击", "术师", "辅助") and c.name not in used_ops]
-        if profile.variant_id == "variant_b_early_rush":
-            dps_pool.sort(
+        # Phase 1: Stage-driven Ground Lane Coverage (only if stage needs ground blockers)
+        if demand.need_ground:
+            lead_vg: list[_CandidateOp] = []
+            if (demand.high_dp_pressure or demand.kill_dp_stage) and profile.variant_id != "variant_c_heavy_defense":
+                vg_cands = [c for c in squad if c.profession == "先锋" and c.stage_score > -500.0]
+                if demand.kill_dp_stage:
+                    vg_cands.sort(key=lambda c: (c.sub_profession != "charger", -c.stage_score))
+                if vg_cands:
+                    vg_lead_cap = 2 if (profile.variant_id == "variant_b_early_rush" and demand.walk_lanes >= 2) else 1
+                    lead_vg = vg_cands[:vg_lead_cap]
+            other_ground = sorted(
+                [
+                    c for c in squad
+                    if c.position == "地面" and c.stage_score > -500.0 and c not in lead_vg
+                ],
                 key=lambda c: (
-                    1 if (c.cost >= 20 and c.level <= 3) else 0,
-                    0 if (grid.has_flying and not has_placed_aa and c.profession == "狙击") else (
-                        0 if c.profession in ("狙击", "术师") else 1
+                    0 if (profile.variant_id == "variant_c_heavy_defense" and c.block >= 3) else (
+                        1 if (demand.enemy_count >= 15 and c.block >= 2) else (2 if c.block >= 2 else 3)
                     ),
+                    -c.stage_score,
+                    -c.block,
                     c.cost,
-                    -c.power_score,
-                )
+                ),
             )
-        else:
-            dps_pool.sort(
-                key=lambda c: (
-                    0 if (grid.has_flying and not has_placed_aa and c.profession == "狙击") else (
-                        0 if c.profession in ("术师", "狙击") else 1
-                    ),
-                    -c.power_score,
-                )
-            )
-        rem_medics = [c for c in squad if c.profession == "医疗" and c.name not in used_ops]
-        unhealed_after_first = sum(1 for b in blocker_coords if heal_count_on.get(b, 0) == 0)
-        if rem_medics and unhealed_after_first > 0:
-            max_dps_before_second_medic = 1
-        else:
-            reserve_second = 1 if (profile.prefer_dual_medic and len(rem_medics) > 0) else 0
-            max_dps_before_second_medic = min(core_dps_target, max(1, deploy_cap - len(decisions) - reserve_second))
-        dps_placed_now = 0
-        for op in dps_pool:
-            if len(decisions) >= deploy_cap or dps_placed_now >= max_dps_before_second_medic:
-                break
-            cand = _best_dps_spot(op)
-            if cand is not None:
-                _commit(op, cand[0], cand[1], cand[3])
-                dps_placed_now += 1
+            for op in [*lead_vg, *other_ground]:
+                if len(decisions) >= deploy_cap or len(covered_walk_routes) >= len(walk_routes):
+                    break
+                if op.name in used_ops:
+                    continue
+                cand = _best_melee_spot(op, require_uncovered=True)
+                if cand is not None:
+                    _commit(op, cand[0], cand[1], cand[3])
 
-        # Step 5: Secondary Medic if unhealed blockers remain or dual-medic variant active
+            # Phase 1b: Choke-anchor ground tank/lord BEFORE Medic on high-pressure merged chokes
+            frontline_block = sum(d.block for d in decisions if d.position == "地面" and not d.is_token)
+            max_routes_per_blocker = max((len(walk_routes_at.get(bxy, ())) for bxy in blocker_coords), default=0)
+            if (
+                len(decisions) < deploy_cap
+                and blocker_coords
+                and frontline_block < 5
+                and (
+                    max_routes_per_blocker >= 2
+                    or grid.enemy_count >= 25
+                    or (not is_predefined and profile.variant_id == "variant_c_heavy_defense" and grid.enemy_count >= 10)
+                )
+            ):
+                anchor_cands = [
+                    c for c in squad
+                    if c.position == "地面"
+                    and c.name not in used_ops
+                    and c.stage_score > -500.0
+                    and c.block >= 2
+                ]
+                if not anchor_cands:
+                    anchor_cands = [
+                        c for c in squad
+                        if c.position == "地面" and c.name not in used_ops and c.stage_score > -500.0
+                    ]
+                anchor_cands.sort(key=lambda c: (-c.stage_score, -c.block, c.cost))
+                for op in anchor_cands[:1]:
+                    cand = _best_melee_spot(op, require_uncovered=False)
+                    if cand is not None and cand[2] >= 15.0:
+                        _commit(op, cand[0], cand[1], cand[3], is_reinforcement=True, is_choke_anchor=True)
+
+        # Phase 2: Essential Anti-Air (ONLY if stage actually has flying enemies)
+        if demand.flying_count > 0 and len(decisions) < deploy_cap:
+            aa_cands = [
+                c for c in squad
+                if c.name not in used_ops
+                and c.stage_score > -500.0
+                and (c.profession == "狙击" or (not ranged_tiles and c.sub_profession == "lord"))
+            ]
+            aa_cands.sort(key=lambda c: (0 if c.sub_profession == "fastshot" else 1, -c.stage_score))
+            if aa_cands:
+                aa_op = aa_cands[0]
+                cand = (
+                    _best_dps_spot(aa_op)
+                    if aa_op.position == "高台"
+                    else _best_melee_spot(aa_op, require_uncovered=False)
+                )
+                if cand is not None:
+                    _commit(aa_op, cand[0], cand[1], cand[3])
+
+        # Phase 3: Essential Primary Medic (guaranteed before highground is filled)
+        if (
+            demand.need_ranged
+            and len(decisions) < deploy_cap
+            and (blocker_coords or demand.arts_enemy_count > 0 or demand.enemy_count >= 12)
+        ):
+            medics = sorted(
+                [c for c in squad if c.profession == "医疗" and c.name not in used_ops and c.stage_score > -500.0],
+                key=lambda c: (0 if c.sub_profession == "ringhealer" else 1, -c.stage_score),
+            )
+            if medics:
+                cand = _best_medic_spot(medics[0])
+                if cand is not None:
+                    _commit(medics[0], cand[0], cand[1], cand[3])
+
+        # Phase 4: Essential Anti-Armor Caster (ONLY when high-DEF enemies exist)
+        if (
+            demand.high_def_count > 0
+            and demand.need_ranged
+            and len(decisions) < deploy_cap
+            and not any(d.profession == "术师" for d in decisions)
+        ):
+            casters = sorted(
+                [c for c in squad if c.profession == "术师" and c.name not in used_ops and c.stage_score > -500.0],
+                key=lambda c: -c.stage_score,
+            )
+            if casters:
+                cand = _best_dps_spot(casters[0])
+                if cand is not None:
+                    _commit(casters[0], cand[0], cand[1], cand[3])
+
+        # Phase 5: Secondary Medic ONLY if unhealed blockers remain or heavy pressure dual-medic needed
+        rem_medics = sorted(
+            [c for c in squad if c.profession == "医疗" and c.name not in used_ops and c.stage_score > -500.0],
+            key=lambda c: -c.stage_score,
+        )
         unhealed_count = sum(1 for b in blocker_coords if heal_count_on.get(b, 0) == 0)
-        if rem_medics and len(decisions) < deploy_cap and (unhealed_count > 0 or (profile.prefer_dual_medic and len(blocker_coords) >= 2)):
+        need_second_medic = unhealed_count > 0 or (
+            profile.prefer_dual_medic
+            and (
+                demand.arts_enemy_count >= 3
+                or demand.enemy_count >= 40
+                or (len(blocker_coords) >= 2 and demand.enemy_count >= 28)
+            )
+        )
+        if rem_medics and len(decisions) < deploy_cap and need_second_medic:
             cand = _best_medic_spot(rem_medics[0])
             if cand is not None and cand[2] >= 18.0:
                 _commit(rem_medics[0], cand[0], cand[1], cand[3])
 
-        # Step 5b: Deploy Core Caster/Sniper carry (e.g. 阿米娅) before stacking 2nd-line backup melee
-        cur_dps_count = sum(1 for dec in decisions if dec.profession in ("狙击", "术师", "辅助"))
-        for op in dps_pool:
-            if len(decisions) >= deploy_cap or cur_dps_count >= core_dps_target:
-                break
-            if op.name in used_ops:
-                continue
-            cand = _best_dps_spot(op)
-            if cand is not None:
-                _commit(op, cand[0], cand[1], cand[3])
-                cur_dps_count += 1
+        # Phase 6: Open Free-Market Competition for ALL remaining slots up to deploy_cap
+        # (Every remaining operator competes by stage_score + real map spot utility; no fixed quotas!)
+        while len(decisions) < deploy_cap:
+            heal_cov = {pt for dec in decisions if dec.profession == "医疗" for pt in dec.covered_tiles}
+            prof_counts: dict[str, int] = {}
+            for dec in decisions:
+                if not dec.is_token:
+                    prof_counts[dec.profession] = prof_counts.get(dec.profession, 0) + 1
+            unhealed_now = sum(1 for b in blocker_coords if heal_count_on.get(b, 0) == 0)
 
-        # Step 6: Reinforce frontline (Defenders / Guards behind early blockers or secondary choke)
-        rem_melee = sorted(
-            [c for c in squad if c.position == "地面" and c.name not in used_ops],
-            key=lambda c: (0 if c.profession == "重装" else (1 if c.profession == "近卫" else 2), -c.power_score),
-        )
-        heal_cov = {pt for dec in decisions if dec.profession == "医疗" for pt in dec.covered_tiles}
-        for op in rem_melee:
-            if len(decisions) >= deploy_cap:
-                break
-            cand = _best_melee_spot(op, require_uncovered=False, heal_cov=heal_cov)
-            if cand is not None and cand[2] >= 15.0:
-                if profile.variant_id == "variant_a_pocket" and heal_cov and cand[0] not in heal_cov:
+            best_choice: tuple[float, _CandidateOp, tuple[tuple[int, int], str, float, str]] | None = None
+            for op in squad:
+                if op.name in used_ops or op.stage_score <= -500.0:
                     continue
-                _commit(op, cand[0], cand[1], cand[3], is_reinforcement=True)
+                if op.profession == "医疗":
+                    spot = _best_medic_spot(op)
+                    if spot is None or spot[2] < 25.0:
+                        continue
+                    dim_adj = 0.0 if unhealed_now > 0 else -140.0 * prof_counts.get("医疗", 0)
+                elif op.position == "地面":
+                    spot = _best_melee_spot(op, require_uncovered=False, heal_cov=heal_cov)
+                    if spot is None or spot[2] < 15.0:
+                        continue
+                    dim_adj = 0.0
+                    if profile.variant_id == "variant_a_pocket" and heal_cov and spot[0] not in heal_cov and not op.is_extra_requested:
+                        dim_adj -= 120.0
+                    if op.profession == "先锋" and prof_counts.get("先锋", 0) >= max(1, demand.walk_lanes):
+                        dim_adj -= 55.0 * prof_counts.get("先锋", 0)
+                    elif op.profession == "重装" and prof_counts.get("重装", 0) >= max(1, demand.walk_lanes):
+                        dim_adj -= 40.0 * prof_counts.get("重装", 0)
+                else:
+                    spot = _best_dps_spot(op)
+                    if spot is None:
+                        continue
+                    dim_adj = 0.0
+                    if op.profession == "狙击" and demand.flying_count == 0 and prof_counts.get("狙击", 0) >= 1:
+                        dim_adj -= 45.0 * prof_counts.get("狙击", 0)
 
-        # Step 7: Fill any remaining capacity with leftover DPS
-        for op in dps_pool:
-            if len(decisions) >= deploy_cap:
+                total_val = (
+                    op.stage_score * 1.15
+                    + spot[2] * 0.85
+                    + (120.0 if op.is_extra_requested else 0.0)
+                    + dim_adj
+                )
+                if best_choice is None or total_val > best_choice[0]:
+                    best_choice = (total_val, op, spot)
+
+            if best_choice is None:
                 break
-            if op.name in used_ops:
-                continue
-            cand = _best_dps_spot(op)
-            if cand is not None:
-                _commit(op, cand[0], cand[1], cand[3])
+            _, chosen_op, chosen_spot = best_choice
+            _commit(
+                chosen_op,
+                chosen_spot[0],
+                chosen_spot[1],
+                chosen_spot[3],
+                is_reinforcement=(chosen_op.position == "地面"),
+            )
 
         return decisions
 
@@ -1615,7 +1992,12 @@ class TacticalAutoPlanner:
             raise AssertionError(f"{grid.stage_code}: missing trailing SkillDaemon")
 
     @staticmethod
-    def _compute_diagnostics(grid: _MapGrid, ordered: list[PlacementDecision]) -> dict[str, Any]:
+    def _compute_diagnostics(
+        grid: _MapGrid,
+        ordered: list[PlacementDecision],
+        *,
+        demand: StageDemandProfile | None = None,
+    ) -> dict[str, Any]:
         walk_routes = [r for r in grid.routes if r.get("motion") == "WALK" and r.get("tiles")]
         fly_routes = [r for r in grid.routes if r.get("motion") == "FLY" and r.get("tiles")]
         blocker_locs = {d.location for d in ordered if d.position == "地面" and not d.is_token} | {
@@ -1632,7 +2014,7 @@ class TacticalAutoPlanner:
         sniper_caster_cov = {
             pt
             for d in ordered
-            if d.profession in ("狙击", "术师")
+            if d.profession in ("狙击", "术师") or d.sub_profession == "lord"
             for pt in d.covered_tiles
         }
         heal_cov = {pt for d in ordered if d.profession == "医疗" for pt in d.covered_tiles}
@@ -1646,8 +2028,12 @@ class TacticalAutoPlanner:
             if any((int(pt[0]), int(pt[1])) in sniper_caster_cov for pt in rt["tiles"])
         )
         healed_blockers = sum(1 for loc in blocker_locs if loc in heal_cov)
+        prof_counts: dict[str, int] = {}
+        for d in ordered:
+            if not d.is_token:
+                prof_counts[d.profession] = prof_counts.get(d.profession, 0) + 1
 
-        return {
+        out: dict[str, Any] = {
             "walk_routes_total": len(walk_routes),
             "walk_routes_blocked": blocked_walk,
             "fly_routes_total": len(fly_routes),
@@ -1658,6 +2044,18 @@ class TacticalAutoPlanner:
             "deployed_count": len(ordered),
             "crates_placed": sum(1 for d in ordered if d.is_token),
         }
+        if demand is not None:
+            out["stage_demand"] = {
+                "walk_lanes": demand.walk_lanes,
+                "flying_count": demand.flying_count,
+                "high_def_count": demand.high_def_count,
+                "arts_enemy_count": demand.arts_enemy_count,
+                "initial_cost": demand.initial_cost,
+                "kill_dp_stage": demand.kill_dp_stage,
+                "any_position_stage": demand.any_position_stage,
+                "squad_professions": prof_counts,
+            }
+        return out
 
 
 def render_ascii_plan(plan: AutoPlanResult) -> str:

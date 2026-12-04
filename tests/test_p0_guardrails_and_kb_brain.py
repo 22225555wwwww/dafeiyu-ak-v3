@@ -109,11 +109,13 @@ def test_p0_guardrails_end_to_end(tmp_path: Path) -> None:
     assert fast.fast_levelup_operator.call_count == 0
 
     # P0 #5b: Exact official EXP/LMD pre-check blocks empty-handed leveling at 0ms.
+    from datetime import datetime, timezone
+
     mem.update_snapshot(lmd=500, sanity_cur=80, sanity_max=100)
     mem.save_depot(
         DepotSnapshot(
             items=[DepotItem(id="2001", name="基础作战记录", count=1)],
-            updated_at="2026-12-04T13:00:00+08:00",
+            updated_at=datetime.now(timezone.utc).isoformat(),
             total_exp=200,
         )
     )

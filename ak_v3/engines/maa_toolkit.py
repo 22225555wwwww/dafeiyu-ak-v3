@@ -4450,20 +4450,42 @@ class MaaToolkit:
                 is_raid = str(stage_name).endswith("#f#") or _safe_float(content.get("difficulty")) == 2
                 missing_list = fit["missing"]
                 borrowed_op = ""
+                borrowed_rarity = 0
                 matches_friend = False
-                if friend_names:
-                    if len(missing_list) == 1 and missing_list[0] in friend_names and fit["support"]:
-                        matches_friend = True
-                        borrowed_op = missing_list[0]
-                    elif not missing_list:
-                        for op_row in content.get("opers") or ():
-                            oname = str(op_row.get("name") or "").strip() if isinstance(op_row, dict) else ""
-                            if oname and oname in friend_names:
-                                gd_op = self.gamedata.lookup_operator(oname)
-                                if gd_op and int(gd_op.get("rarity", 0) or 0) >= 6:
-                                    matches_friend = True
-                                    borrowed_op = oname
-                                    break
+                if len(missing_list) == 1 and fit["support"]:
+                    m0 = str(missing_list[0] or "").strip()
+                    if m0 and not m0.startswith("组·"):
+                        borrowed_op = m0
+                        gd_op = self.gamedata.lookup_operator(borrowed_op)
+                        if isinstance(gd_op, dict):
+                            borrowed_rarity = int(gd_op.get("rarity", 0) or 0)
+                        if friend_names and borrowed_op in friend_names:
+                            matches_friend = True
+                elif not missing_list and friend_names:
+                    for op_row in content.get("opers") or ():
+                        oname = str(op_row.get("name") or "").strip() if isinstance(op_row, dict) else ""
+                        if oname and oname in friend_names:
+                            gd_op = self.gamedata.lookup_operator(oname)
+                            rr = int(gd_op.get("rarity", 0) or 0) if isinstance(gd_op, dict) else 0
+                            if rr >= 6:
+                                matches_friend = True
+                                borrowed_op = oname
+                                borrowed_rarity = rr
+                                break
+
+                if matches_friend:
+                    support_borrowable = True
+                elif len(missing_list) == 1 and fit["support"]:
+                    # Never waste 70s polling friend lists for 1★-4★ low-star operators (e.g. 卡缇/蛇屠箱)
+                    # that nobody shares as support units; allow 6★ carries and compact-5★ <=4-op carries.
+                    support_borrowable = bool(
+                        borrowed_rarity >= 6
+                        or (borrowed_rarity == 5 and fit["count"] <= 4)
+                        or borrowed_rarity == 0
+                    )
+                else:
+                    support_borrowable = False
+
                 candidates.append({
                     "id": item["id"],
                     "uri": f"prts://{item['id']}",
@@ -4476,6 +4498,8 @@ class MaaToolkit:
                     "support_eligible": fit["support"],
                     "matches_friend_support": matches_friend,
                     "borrowed_operator": borrowed_op,
+                    "borrowed_rarity": borrowed_rarity,
+                    "support_borrowable": support_borrowable,
                     "fit_tier": fit["fit_tier"],
                     "fit_label": fit["fit_label"],
                     "is_low_end_tag": fit["is_low_end_tag"],
@@ -4490,7 +4514,10 @@ class MaaToolkit:
                         r["oper_count"] == 0,
                         r["failed_recently"],
                         not r["matches_friend_support"],
-                        not (r["support_eligible"] and r["missing_count"] <= 1),
+                        not r["support_borrowable"],
+                        not (r["support_eligible"] and r["missing_count"] == 1),
+                        0 if (r["borrowed_rarity"] >= 6 or r["borrowed_rarity"] == 0) else 1,
+                        0 if r["oper_count"] <= 4 else 1,
                         r["fit_tier"],
                         r["missing_count"],
                         r["is_raid"],
@@ -4567,7 +4594,7 @@ class MaaToolkit:
         )
 
     def find_support_carry_copilots(self, stage: str, *, max_candidates: int = 2) -> list[dict[str, Any]]:
-        """Find ranked non-failed PRTS copilots matching a friend support carry or 1-missing support run."""
+        """Find ranked non-failed PRTS copilots matching a borrowable friend support carry."""
         cap = max(1, int(max_candidates))
         res = self.prts_search(stage=stage, limit=max(8, cap * 4), mode="normal", prefer_support=True)
         if not res.ok or not isinstance(res.data, dict):
@@ -4582,7 +4609,11 @@ class MaaToolkit:
             uri = str(cand.get("uri") or "").strip()
             if not uri or uri in seen_uris:
                 continue
-            if cand.get("matches_friend_support") or (cand.get("support_eligible") and int(cand.get("missing_count", 0) or 0) <= 1):
+            matches_friend = bool(cand.get("matches_friend_support"))
+            missing_cnt = int(cand.get("missing_count", 0) or 0)
+            borrowable = bool(cand.get("support_borrowable"))
+            # Never pick 0-missing copilots (unless matched to a friend 6★) or unborrowable low-star supports.
+            if matches_friend or (cand.get("support_eligible") and missing_cnt == 1 and borrowable):
                 seen_uris.add(uri)
                 out.append(cand)
                 if len(out) >= cap:
@@ -5148,8 +5179,9 @@ class MaaToolkit:
         preferred_variant: str = "",
         auto_navigate: bool = True,
         force_replay: bool = False,
+        extra_operators: Sequence[str] | None = None,
     ) -> ToolResult:
-        """Locally auto-plan up to 3 tactical variants (<5ms) and execute via MAA with defeat attribution."""
+        """Locally auto-plan up to 3 stage-driven tactical variants (<5ms) and execute via MAA."""
         t0 = time.perf_counter()
         clean_stage = str(stage_code or "").strip()
         if not clean_stage:
@@ -5171,7 +5203,11 @@ class MaaToolkit:
         attempts_budget = max(1, min(3, int(max_attempts)))
         planner = TacticalAutoPlanner(self.gamedata)
         try:
-            raw_variants = planner.generate_variants(code, self.memory.get_box())
+            raw_variants = planner.generate_variants(
+                code,
+                self.memory.get_box(),
+                extra_operators=extra_operators,
+            )
         except Exception as exc:
             return _err(
                 ErrorCode.BAD_ARGS,
