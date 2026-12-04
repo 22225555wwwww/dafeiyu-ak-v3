@@ -251,23 +251,46 @@ class TestFastLevelupOperator:
     def test_blocks_originite_prompt_via_guard_halt(self, tmp_path: Path) -> None:
         ctrl = MagicMock()
         ctrl.screencap_bgr.return_value = _blank_frame(100)
-        skills = FastOperatorSkills(
+        guard = SafetyGuard(tmp_path / "guard.json")
+
+        # Originite & Credit Store "购买物品" prompts MUST NOT trigger a rogue SafetyGuard halt!
+        skills_safe = FastOperatorSkills(
             ctrl=ctrl,
             perception=SimpleNamespace(
                 observe=lambda f, **kw: _make_obs(
                     "OPERATOR_LEVELUP",
                     marks=[_mark(2, "exp_card_slot", (700, 450, 780, 530))],
-                    ocr_lines=["消耗至纯源石补充", "LV 10 / 50"],
+                    ocr_lines=["消耗至纯源石补充", "购买物品", "LV 10 / 50"],
                 )
             ),
             ocr=MagicMock(),
             gamedata=GameDataIndex(DATA_DIR),
-            guard=SafetyGuard(tmp_path / "guard.json"),
-            memory=CoalaMemory(tmp_path / "mem"),
-            device_lock=DeviceLock(tmp_path / "dev.lock"),
+            guard=guard,
+            memory=CoalaMemory(tmp_path / "mem_safe"),
+            device_lock=DeviceLock(tmp_path / "dev_safe.lock"),
             sleep_fn=lambda _: None,
         )
-        res = skills.fast_levelup_operator("阿米娅", target_level=20)
+        assert skills_safe._safety_block_reason(["消耗至纯源石补充", "购买物品", "LV 10 / 50"]) == ""
+        assert guard.is_halted() is False
+
+        # Genuine anti-bot CAPTCHA screens still delegate to SafetyGuard and halt cleanly.
+        skills_cap = FastOperatorSkills(
+            ctrl=ctrl,
+            perception=SimpleNamespace(
+                observe=lambda f, **kw: _make_obs(
+                    "OPERATOR_LEVELUP",
+                    marks=[_mark(2, "exp_card_slot", (700, 450, 780, 530))],
+                    ocr_lines=["请完成人机验证", "LV 10 / 50"],
+                )
+            ),
+            ocr=MagicMock(),
+            gamedata=GameDataIndex(DATA_DIR),
+            guard=guard,
+            memory=CoalaMemory(tmp_path / "mem_cap"),
+            device_lock=DeviceLock(tmp_path / "dev_cap.lock"),
+            sleep_fn=lambda _: None,
+        )
+        res = skills_cap.fast_levelup_operator("阿米娅", target_level=20)
         assert res.ok is False
         assert res.code == ErrorCode.GUARD_HALTED
         ctrl.tap.assert_not_called()

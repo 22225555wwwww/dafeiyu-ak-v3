@@ -83,11 +83,13 @@ def test_p0_guardrails_end_to_end(tmp_path: Path) -> None:
     assert r_halted.ok is False and r_halted.code == ErrorCode.GUARD_HALTED
     guard.reset()
 
-    # P0 #1b: allow_orundum_gacha=False blocks gacha.
+    # P0 #1b: when guard is enabled, allow_orundum_gacha=False blocks gacha; when disabled (default), gacha is allowed.
+    guard.set_enabled(True)
     guard.set_allow_orundum_gacha(False)
     r_gacha_blocked = reg.dispatch("gacha", {"mode": "ten"})
     assert r_gacha_blocked.ok is False and r_gacha_blocked.code == ErrorCode.SAFETY_BLOCKED
     guard.set_allow_orundum_gacha(True)
+    guard.set_enabled(False)
 
     # P0 #3: Base (infrast) is auto-stripped before 0-11 is cleared.
     r_daily = reg.dispatch("collect_rewards", {"include_infrast": True, "include_recruit": True, "include_mall": True})

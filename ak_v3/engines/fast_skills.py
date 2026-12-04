@@ -19,7 +19,6 @@ _CLEAR_SQUAD_RE = re.compile(r"清空")
 _CONFIRM_RE = re.compile(r"^(?:确认|确定|提升等级)$|确认|确定|提升等级")
 _LEVELUP_CONFIRM_RE = re.compile(r"提升等级")
 _LEVELUP_ENTRY_RE = re.compile(r"干员培养|EXP")
-_FORBIDDEN_SPEND_RE = re.compile(r"(至纯源石|源石|购买|充值)")
 _LMD_SHORTAGE_RE = re.compile(r"龙门币不足")
 _EXP_SHORTAGE_RE = re.compile(r"(作战记录不足|经验不足|无可用作战记录)")
 _LV_CAP_RE = re.compile(r"(?:LV\.?\s*)?(\d{1,2})\s*/\s*(\d{2,3})", re.IGNORECASE)
@@ -452,10 +451,6 @@ class FastOperatorSkills:
 
     def _safety_block_reason(self, obs: Any) -> str:
         ocr_lines = [str(line) for line in getattr(obs, "ocr_lines", []) or []]
-        for line in ocr_lines:
-            m = _FORBIDDEN_SPEND_RE.search(line)
-            if m:
-                return f"安全拦截：界面出现高风险付费/源石词「{m.group(0)}」"
         if self.guard is not None:
             res = self.guard.check_screen_safety(ocr_lines)
             if not getattr(res, "safe", True):

@@ -1501,3 +1501,62 @@ def test_support_chain_6_dafeiyu_nav_json_has_squad_prep_stuck_fast_exit() -> No
         assert "Dafeiyu@SquadPrepStillVisible" in nxt
         assert nxt.index("Dafeiyu@SquadPrepStillVisible") < nxt.index("Dafeiyu@WaitBattleLoad")
 
+
+def test_safety_guard_disabled_by_default_and_mall_cleanup_returns_home(tmp_path: Path) -> None:
+    from ak_v3.contracts import GuardStatus, RuntimeConfig
+    from ak_v3.engines.fast_skills import FastOperatorSkills
+
+    assert GuardStatus().enabled is False
+    assert RuntimeConfig().guard_enabled is False
+
+    guard = SafetyGuard(tmp_path / "guard.json")
+    assert guard.status().enabled is False
+
+    # Credit Store free LMD popup ("购买物品") and Originite prompts never halt SafetyGuard or FastOperatorSkills.
+    credit_popup = ["采购中心", "信用交易所", "龙门币", "售价 50 信用", "购买物品"]
+    originite_popup = ["理智不足", "消耗至纯源石恢复理智", "确认购买"]
+    for enabled in (False, True):
+        guard.set_enabled(enabled)
+        assert guard.check_screen_safety(credit_popup).safe is True
+        assert guard.check_screen_safety(originite_popup).safe is True
+        assert guard.check_action_safety("购买物品").safe is True
+        assert guard.check_action_safety("消耗至纯源石").safe is True
+    guard.set_enabled(False)
+
+    fast = FastOperatorSkills(
+        ctrl=MagicMock(),
+        perception=MagicMock(),
+        ocr=MagicMock(),
+        gamedata=GameDataIndex(DATA_DIR),
+        guard=guard,
+        memory=CoalaMemory(tmp_path / "mem_fast"),
+        device_lock=DeviceLock(tmp_path / "dev_fast.lock"),
+        sleep_fn=lambda _: None,
+    )
+    assert fast._safety_block_reason(credit_popup) == ""
+    assert fast._safety_block_reason(originite_popup) == ""
+    assert guard.is_halted() is False
+
+    # Post-mall cleanup in maa_daily navigates back to Home so Credit Store modals cannot leak to next task.
+    from unittest.mock import create_autospec
+    from ak_v3.contracts import DeviceControllerProtocol, MaaRunnerProtocol
+
+    ctrl = create_autospec(DeviceControllerProtocol, instance=True)
+    ctrl.external_maa_busy = False
+    runner = create_autospec(MaaRunnerProtocol, instance=True)
+    runner.run_cli.return_value = (0, "AllTasksCompleted", "")
+    ui_nav = MagicMock()
+    toolkit = MaaToolkit(
+        ctrl,
+        runner,
+        CoalaMemory(tmp_path / "mem_daily"),
+        guard,
+        GameDataIndex(DATA_DIR),
+        DeviceLock(tmp_path / "dev_daily.lock"),
+        maa_config_dir=tmp_path / "maa_cfg",
+        ui_navigator=ui_nav,
+    )
+    res_daily = toolkit.maa_daily(["award", "mall"])
+    assert res_daily.ok is True
+    ui_nav.navigate.assert_called_once_with("home")
+

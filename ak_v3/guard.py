@@ -243,7 +243,6 @@ _PAYMENT_TERMS = (
     "组合包购买",
     "购买月卡",
     "购买组合包",
-    "确认购买",
     "确认支付",
     "立即支付",
     "前往充值",
@@ -253,7 +252,6 @@ _PAYMENT_TERMS = (
     "recharge",
     "first purchase",
     "monthly card",
-    "confirm purchase",
     "confirm payment",
     "buy bundle",
     "purchase bundle",
@@ -263,13 +261,11 @@ _HARD_CHECKOUT_TERMS = (
     "组合包购买",
     "购买月卡",
     "购买组合包",
-    "确认购买",
     "确认支付",
     "立即支付",
     "前往充值",
     "微信支付",
     "支付宝",
-    "confirm purchase",
     "confirm payment",
     "buy bundle",
     "purchase bundle",
@@ -534,10 +530,6 @@ class SafetyGuard(SafetyGuardProtocol):
         if is_auth:
             return SafetyCheckResult(safe=False, reason=auth_reason, category="auth")
 
-        originite_reason = _match_originite(texts, block_bare_target=False)
-        if originite_reason:
-            return SafetyCheckResult(safe=False, reason=originite_reason, category="originite")
-
         payment_reason = _match_payment(
             texts,
             hard_only=_is_home_lobby(texts) or _is_benign_shop_browse(texts),
@@ -559,32 +551,17 @@ class SafetyGuard(SafetyGuardProtocol):
                 reason=current.halt_reason or "安全保护已停机",
                 category="auth" if "登录" in current.halt_reason or "验证" in current.halt_reason else "payment",
             )
-        gacha_allowed = current.allow_orundum_gacha if allow_orundum_gacha is None else bool(allow_orundum_gacha)
         if not current.enabled:
-            # Permanent hard redlines remain active even when soft screen OCR guard is relaxed:
-            # 1) CAPTCHA gates, 2) Originite Prime spending, 3) real-money checkout/top-up, 4) unauthorized gacha.
+            # Guard disabled by default: only pause for genuine anti-bot CAPTCHA gates.
             is_cap, cap_reason = is_captcha_screen([text])
             if is_cap:
                 return SafetyCheckResult(safe=False, reason=cap_reason, category="auth")
-            originite_reason = _match_originite([text], block_bare_target=True)
-            if originite_reason:
-                return SafetyCheckResult(safe=False, reason=originite_reason, category="originite")
-            payment_reason = _match_payment([text], hard_only=True, include_topup=True)
-            if payment_reason:
-                return SafetyCheckResult(safe=False, reason=payment_reason, category="payment")
-            if not gacha_allowed:
-                gacha_reason = _match_gacha(text)
-                if gacha_reason:
-                    return SafetyCheckResult(safe=False, reason=gacha_reason, category="gacha")
             return SafetyCheckResult(safe=True, reason="", category="ok")
 
+        gacha_allowed = current.allow_orundum_gacha if allow_orundum_gacha is None else bool(allow_orundum_gacha)
         is_auth, auth_reason = is_login_or_auth_screen([text])
         if is_auth:
             return SafetyCheckResult(safe=False, reason=auth_reason, category="auth")
-
-        originite_reason = _match_originite([text], block_bare_target=True)
-        if originite_reason:
-            return SafetyCheckResult(safe=False, reason=originite_reason, category="originite")
 
         payment_reason = _match_payment([text])
         if payment_reason:

@@ -3166,6 +3166,11 @@ class MaaToolkit:
                 if err is not None:
                     return err
                 _finalize_daily_ledger(dedup, out_text)
+                if dedup and dedup[-1] == "mall" and self._ui_navigator is not None:
+                    try:
+                        self._ui_navigator.navigate("home")
+                    except Exception:
+                        pass
                 return ToolResult(
                     ok=True, code=ErrorCode.OK,
                     data={
@@ -3237,6 +3242,11 @@ class MaaToolkit:
             finally:
                 if executed_mods:
                     _finalize_daily_ledger(executed_mods, "\n".join(captured_out))
+                    if executed_mods[-1] == "mall" and self._ui_navigator is not None:
+                        try:
+                            self._ui_navigator.navigate("home")
+                        except Exception:
+                            pass
             return ToolResult(
                 ok=True, code=ErrorCode.OK,
                 data={
@@ -4398,7 +4408,7 @@ class MaaToolkit:
         guard_status = self.guard.status()
         if (
             norm_action in _GACHA_UTILITY_ACTIONS
-            and bool(getattr(guard_status, "enabled", True))
+            and bool(getattr(guard_status, "enabled", False))
             and not guard_status.allow_orundum_gacha
         ):
             return _err(

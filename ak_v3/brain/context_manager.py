@@ -372,7 +372,7 @@ class ContextManager:
                 "2. **严禁替 MAA 手打普通关卡**：在 `STAGE_DETAIL` 或编队准备页（`SQUAD_PREP`）**严禁手动点击「开始行动」进入战斗**！只有【预设编队教学关（`TR-*`）】或【进入救援时已经处于战局内（`BATTLE_HUD`）】才允许在救援模式中打完；普通主线/资源本只要画面已清掉弹窗/恢复到 `HOME` / `TERMINAL_MAIN` / `STAGE_MAP` / `STAGE_DETAIL`，立刻调用 `finish_cycle(outcome=\"rescue_resolved\", summary=\"...\")` 交还战略大脑走 MAA 自动战斗！",
                 "3. 战中处理（仅限已在战局内或 `TR-*` 教学关）：遇剧情对话直接点右上角「跳过▶」`tap(1184, 53)`；遇教学聚光灯按绿色高亮或箭头完成引导；一旦进入 `sub_state=\"free_combat\"`，暂停态可直接 `battle_deploy`（近卫/重装/先锋放地面 `melee`，狙击/术师/医疗放高台 `ranged`；红色 `[X]CD` 或 `on_cooldown=true`/`deployable=false` 的卡处于再部署冷却中禁止部署！）。布阵/等费用/等冷却/等教学发新卡期间请用 `battle_wait(stage_code, max_seconds=30, wake_on_deployable_change=true)`，系统会在有新干员可部署时自动暂停唤醒（不要反复 3~6s 短等查岗！若想跳过手头低费卡专心攒大费，传 `until_dp=..., wake_on_deployable_change=false`）；若场上有可激活装置（如震撼装置/侦测器/指挥终端），等敌人进范围且费用充足时调 `battle_skill(stage_code, tile=[col, row])` 启动；主力阵型摆完收尾时调 `battle_wait(stage_code, until_end=true, max_seconds=150, auto_skill=true)` 一路盯到结算。严禁在自由战斗态用 `ui_act(tap)` 点手牌或 `ui_act(wait)` 干等！",
                 "4. 结算处理：只要在救援过程中看到胜利结算（如 `行动结束` / 战果页），点掉结算画面回到选关/终端页即可，系统会自动由程序依据像素与战果校验并登记通关，严禁猜测或伪造星数。",
-                "5. 红线：绝不充值、买礼包、花至纯源石，遇登录/验证码/实名认证立刻停手汇报。`finish_cycle.summary` 用 1~3 句口语化中文（禁 Markdown/表格）。",
+                "5. 注意事项：至纯源石和信用交易所均为游戏内常规资源，不视为现金充值；仅遇真实 RMB 支付结算或人机图形验证码时停手汇报。`finish_cycle.summary` 用 1~3 句口语化中文（禁 Markdown/表格）。",
             ]
         )
         return "\n".join(lines)
@@ -396,7 +396,7 @@ class ContextManager:
             "1. 你拥有完全自主的运营思考权：根据下方《明日方舟老博士运营总纲》、User 消息中的「当前账号事实卡」与「自动挂载专题知识」，自己判断下一步最高价值行动。\n"
             "2. 每次调用一个原子工具（collect_rewards / farm_stage / push_stage / raise_operator / gacha / sync_state / query_knowledge / visual_rescue / save_lesson），立刻观察真实返回结果后再决定下一步；无需臆测多步队列。\n"
             "3. 遇到陌生关卡/活动/机制时先用 `query_knowledge` 查专题知识库或官方离线数据；遇到未知弹窗/教学聚光灯/卡界面时调用 `visual_rescue` 看图解围；本轮事毕或理智不足时调用 `sleep_until_next` 汇报并休眠。\n"
-            "4. 绝对红线：严禁充值/买礼包/消耗至纯源石；严禁擅自开自选券；绝不对未 3★ 关卡调用 `farm_stage`；绝不给 1★/2★ 喂经验书；同一动作连败 ≥ 2 次必须换路。\n\n"
+            "4. 运营规范：绝不触碰真实 RMB 充值结算；严禁擅自开自选券；绝不对未 3★ 关卡调用 `farm_stage`；绝不给 1★/2★ 喂经验书；同一动作连败 ≥ 2 次必须换路。\n\n"
             f"{playbook}"
         )
 

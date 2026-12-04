@@ -38,18 +38,18 @@ DATA_DIR = REPO_ROOT / "data"
 def test_guard_benign_originite_lore_and_crossline_refill_block(tmp_path: Path) -> None:
     guard = SafetyGuard(tmp_path / "guard.json")
 
-    # Benign combat/story mentions of 源石虫/活性源石/源石病 must NOT trigger originite halt.
-    lore = guard.check_screen_safety(["使用干员拦截源石虫", "活性源石地板会造成伤害", "源石病感染者"])
-    assert lore.safe is True
-
-    # Cross-line split sanity refill modal ("至纯源石" on one line, "恢复理智" on another) MUST block!
-    refill = guard.check_screen_safety(["理智不足", "是否消耗 1", "至纯源石", "恢复理智 135"])
-    assert refill.safe is False
-    assert refill.category == "originite"
-
-    # Normal lobby/depot showing "至纯源石" without spend/refill verbs stays safe.
-    depot = guard.check_screen_safety(["仓库", "至纯源石", "12", "合成玉", "6000"])
-    assert depot.safe is True
+    # Originite Prime is a renewable in-game resource (not cash) and must never trigger a false halt
+    # under either default disabled mode or opt-in enabled mode.
+    for enabled in (False, True):
+        guard.set_enabled(enabled)
+        lore = guard.check_screen_safety(["使用干员拦截源石虫", "活性源石地板会造成伤害", "源石病感染者"])
+        assert lore.safe is True
+        refill = guard.check_screen_safety(["理智不足", "是否消耗 1", "至纯源石", "恢复理智 135"])
+        assert refill.safe is True
+        depot = guard.check_screen_safety(["仓库", "至纯源石", "12", "合成玉", "6000"])
+        assert depot.safe is True
+        credit_buy = guard.check_screen_safety(["信用交易所", "龙门币", "售价 50 信用", "购买物品"])
+        assert credit_buy.safe is True
 
 
 def test_ui_toolkit_raw_tap_blocked_on_unsafe_mark(tmp_path: Path) -> None:
@@ -58,10 +58,11 @@ def test_ui_toolkit_raw_tap_blocked_on_unsafe_mark(tmp_path: Path) -> None:
     guard = SafetyGuard(tmp_path / "guard.json")
     ui = UIToolkit(ctrl, perc, guard, DeviceLock(tmp_path / "ui.lock"), sleep_fn=lambda _: None)
 
-    unsafe_mark = UIMark(
+    # 1) Even with default guard disabled, genuine anti-bot CAPTCHA marks block raw taps.
+    captcha_mark = UIMark(
         id=1,
         kind="button",
-        text="确认使用至纯源石",
+        text="请完成人机验证",
         box=(500, 400, 760, 480),
         cx=630,
         cy=440,
@@ -70,8 +71,8 @@ def test_ui_toolkit_raw_tap_blocked_on_unsafe_mark(tmp_path: Path) -> None:
     )
     obs = PerceptionObservation(
         timestamp=0.0,
-        marks=[unsafe_mark],
-        ocr_lines=["确认使用至纯源石"],
+        marks=[captcha_mark],
+        ocr_lines=["请完成人机验证"],
         signature=PageSignature(dhash="0" * 16),
     )
     ui.publish_external_observation(obs, np.full((720, 1280, 3), 80, dtype=np.uint8))
@@ -79,6 +80,30 @@ def test_ui_toolkit_raw_tap_blocked_on_unsafe_mark(tmp_path: Path) -> None:
     res = ui.ui_act([{"type": "tap", "x": 620, "y": 440}])
     assert res.ok is False
     assert res.code == ErrorCode.SAFETY_BLOCKED
+    ctrl.tap.assert_not_called()
+
+    # 2) When opt-in guard is enabled, real-money payment checkout marks also block raw taps.
+    guard.set_enabled(True)
+    pay_mark = UIMark(
+        id=2,
+        kind="button",
+        text="微信支付",
+        box=(500, 400, 760, 480),
+        cx=630,
+        cy=440,
+        confidence=0.99,
+        source="ocr",
+    )
+    obs_pay = PerceptionObservation(
+        timestamp=1.0,
+        marks=[pay_mark],
+        ocr_lines=["微信支付"],
+        signature=PageSignature(dhash="1" * 16),
+    )
+    ui.publish_external_observation(obs_pay, np.full((720, 1280, 3), 80, dtype=np.uint8))
+    res_pay = ui.ui_act([{"type": "tap", "x": 620, "y": 440}])
+    assert res_pay.ok is False
+    assert res_pay.code == ErrorCode.SAFETY_BLOCKED
     ctrl.tap.assert_not_called()
 
 

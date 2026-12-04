@@ -883,10 +883,10 @@ class ArknightsStrategist:
         selector_recs = self.recommend_selector_candidates(squad, box) if depot.selector_tickets else []
 
         action = "hold"
-        reason = "先攒资源等高价值卡池，绝不消耗至纯源石。"
+        reason = "先攒资源等高价值卡池，按预算统筹合成玉与凭证。"
         if not allow_orundum_gacha:
             action = "free_only"
-            reason = "未开启合成玉抽卡授权，仅限领取免费寻访，不碰合成玉与源石。"
+            reason = "未开启合成玉抽卡授权，优先领取免费寻访。"
         elif not squad.has_six_star and (depot.permits_ten >= 1 or orundum_cur >= 3800 or depot.permits_single >= 1):
             action = "gacha_ten" if (depot.permits_ten >= 1 or orundum_cur >= 3800) else "gacha_once"
             reason = "尚无 6★ 核心且持有凭证/≥3800玉，建议优先抽新人特惠寻访拿首个 6★。"
@@ -930,7 +930,7 @@ class ArknightsStrategist:
             "recommendation": action,
             "reason": reason,
             "selector_recommendations": selector_recs,
-            "forbid_originite": True,
+            "forbid_originite": False,
         }
 
     def build_fact_card(

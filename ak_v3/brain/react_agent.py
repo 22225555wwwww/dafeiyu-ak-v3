@@ -288,7 +288,7 @@ def _extract_texts_for_auth(result: ToolResult) -> list[str]:
     return texts
 
 
-def _detect_auth_screen(result: ToolResult, *, guard_enabled: bool = True) -> tuple[bool, str]:
+def _detect_auth_screen(result: ToolResult, *, guard_enabled: bool = False) -> tuple[bool, str]:
     data = result.data if isinstance(result.data, dict) else {}
     if data.get("auth_required") is True:
         reason = str(data.get("auth_reason") or result.error or "检测到需要人工登录或安全验证").strip()
@@ -689,8 +689,8 @@ class DafeiyuReActAgent:
             "严禁在战斗未结算前调用 finish_cycle 休息或提前结束本轮，也严禁在自由战斗态调用 ui_act(wait) 干等——等费用或挂机收尾一律使用 battle_wait！\n"
             "4. 遇到弹窗/对话/教程遮挡时无缝切换：仅当 `sub_state=\"modal_obstructed\"`（或出现教学聚光灯/剧情对话框/引导箭头）时，用 `ui_act` 处理；"
             "若右上角出现「跳过▶」按钮，直接 `ui_act` 点击该按钮（对应 `[id]` 或 `tap(1184, 53)`）一次性跳过连续教学对话，随后立刻切回 `battle_observe(auto_pause=true)` 暂停部署，禁止在对话间反复 wait/瞎点；若遇到强制点击某高亮区域的教学聚光灯，再按绿色聚光灯或箭头完成引导。\n"
-            "5. 账号自治与安全红线：本账号为大肥鱼专属自主运营账号，绿票/黄票/红票商店兑换、自动升潜能、加工站合成、免费抽卡、以及配置开启 `allow_orundum_gacha=True` 后的合成玉寻访均可自主决策使用；"
-            "但**真钱充值/付费礼包、消耗或兑换至纯源石、切换账号、以及登录/验证码/实名认证/防沉迷界面仍是绝对硬停红线**，遇到立刻停手汇报。\n\n"
+            "5. 账号自治与边界：本账号为大肥鱼专属自主运营账号，信用商店/绿票/黄票/红票商店兑换、至纯源石等游戏内可再生资源、自动升潜能、加工站合成、免费抽卡及合成玉寻访均可按规划自主执行；"
+            "仅在遇到**真钱支付平台（微信支付/支付宝/真实充值）或图形/滑块人机验证码**时暂停汇报。\n\n"
             "【finish_cycle 汇报规范】\n"
             "- `summary` 必须用 1～3 句自然口语化的中文、以「大肥鱼」口吻向博士聊天式汇报实际进展与下一步。\n"
             "- 严禁使用 Markdown 标题（#）、项目符号列表（- / 1.）、竖线表格（|）或代码/报错堆栈！\n"
@@ -1109,7 +1109,7 @@ class DafeiyuReActAgent:
         deep_think_used: bool,
         emit_event: Callable[[RuntimeEvent], None] | None,
     ) -> CycleResult | None:
-        guard_enabled = bool(getattr(self.guard.status(), "enabled", True))
+        guard_enabled = bool(getattr(self.guard.status(), "enabled", False))
         is_auth = bool(getattr(report, "auth_detected", False))
         auth_reason = str(getattr(report, "auth_reason", "") or "")
         last_res = getattr(report, "last_result", None)
@@ -1826,7 +1826,7 @@ class DafeiyuReActAgent:
                 )
 
                 # 1. Immediate Login / Auth / Captcha / Real-name detection!
-                guard_enabled = bool(getattr(self.guard.status(), "enabled", True))
+                guard_enabled = bool(getattr(self.guard.status(), "enabled", False))
                 is_auth, auth_reason = _detect_auth_screen(result, guard_enabled=guard_enabled)
                 if is_auth:
                     event_id = f"PAUSED_LOGIN|{auth_reason}"

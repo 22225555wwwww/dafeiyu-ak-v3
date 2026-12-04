@@ -670,7 +670,7 @@ class System1Reflex:
         if guard is not None and guard.is_halted():
             return ReflexBurstReport((), initial_result, "guard_halted", False, guard_halted=True, initial_result=initial_result)
 
-        guard_enabled = bool(getattr(guard.status(), "enabled", True)) if guard is not None else True
+        guard_enabled = bool(getattr(guard.status(), "enabled", False)) if guard is not None else False
 
         current_result = initial_result
         observed_initial = initial_result

@@ -304,7 +304,7 @@ class AutonomousRuntime:
         if callable(set_gacha) and bool(getattr(self.guard.status(), "allow_orundum_gacha", False)) != bool(self._config.allow_orundum_gacha):
             set_gacha(self._config.allow_orundum_gacha)
         set_en = getattr(self.guard, "set_enabled", None)
-        if callable(set_en) and bool(getattr(self.guard.status(), "enabled", True)) != bool(self._config.guard_enabled):
+        if callable(set_en) and bool(getattr(self.guard.status(), "enabled", False)) != bool(self._config.guard_enabled):
             set_en(self._config.guard_enabled)
 
         self._stop_event = threading.Event()

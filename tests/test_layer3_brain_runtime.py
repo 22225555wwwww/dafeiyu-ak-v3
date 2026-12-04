@@ -73,17 +73,17 @@ def _make_llm_response(
     return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason=finish_reason)])
 
 
-def _make_guard_mock(*, halted: bool = False, halt_reason: str = "") -> MagicMock:
+def _make_guard_mock(*, halted: bool = False, halt_reason: str = "", enabled: bool = False) -> MagicMock:
     guard = create_autospec(SafetyGuardProtocol, instance=True)
-    status = GuardStatus(halted=halted, halt_reason=halt_reason)
+    status = GuardStatus(enabled=enabled, halted=halted, halt_reason=halt_reason)
     guard.is_halted.return_value = halted
     guard.status.return_value = status
-    guard.reset.return_value = GuardStatus(halted=False)
-    guard.set_enabled.side_effect = lambda enabled: GuardStatus(
-        enabled=bool(enabled), halted=(halted and bool(enabled)), halt_reason=(halt_reason if enabled else "")
+    guard.reset.return_value = GuardStatus(enabled=enabled, halted=False)
+    guard.set_enabled.side_effect = lambda val: GuardStatus(
+        enabled=bool(val), halted=(halted and bool(val)), halt_reason=(halt_reason if val else "")
     )
     guard.set_allow_orundum_gacha.side_effect = lambda allowed: GuardStatus(
-        halted=halted, halt_reason=halt_reason, allow_orundum_gacha=bool(allowed)
+        enabled=enabled, halted=halted, halt_reason=halt_reason, allow_orundum_gacha=bool(allowed)
     )
     return guard
 
@@ -942,24 +942,37 @@ class TestDafeiyuReActAgent:
 
     def test_paused_login_emission_on_auth_screen(self, tmp_path: Path) -> None:
         ui, battle, maa = _make_tool_mocks()
-        guard = _make_guard_mock(halted=False)
         mem = CoalaMemory(tmp_path / "mem")
         gamedata = GameDataIndex(DATA_DIR)
 
+        # 1) With default guard disabled, genuine anti-bot CAPTCHA still pauses as PAUSED_LOGIN.
+        guard_off = _make_guard_mock(halted=False, enabled=False)
+        ui.ui_observe.return_value = ToolResult(
+            ok=True,
+            data={"ocr_lines": ["安全检查", "请完成人机验证"]},
+        )
+        llm = MagicMock()
+        llm.secrets_for_redaction.return_value = ()
+        llm.complete.return_value = _make_llm_response("先看屏", [("ui_observe", {})])
+        registry_off = ToolRegistry(
+            ui_toolkit=ui, battle_engine=battle, maa_toolkit=maa, gamedata=gamedata, memory=mem, guard=guard_off, skills_dir=SKILLS_DIR
+        )
+        res_cap = DafeiyuReActAgent(llm, registry_off, mem, guard_off, gamedata).run_cycle(objective="巡航")
+        assert res_cap.phase == AutonomyPhase.PAUSED_LOGIN
+        assert res_cap.outcome == "paused_login"
+        assert res_cap.auth_required is True
+        assert res_cap.event_id.startswith("PAUSED_LOGIN|")
+
+        # 2) With opt-in guard enabled, login / SMS auth screens also emit PAUSED_LOGIN.
+        guard_on = _make_guard_mock(halted=False, enabled=True)
         ui.ui_observe.return_value = ToolResult(
             ok=True,
             data={"ocr_lines": ["账号登录", "请输入短信验证码"]},
         )
-
-        llm = MagicMock()
-        llm.secrets_for_redaction.return_value = ()
-        llm.complete.return_value = _make_llm_response("先看屏", [("ui_observe", {})])
-
-        registry = ToolRegistry(
-            ui_toolkit=ui, battle_engine=battle, maa_toolkit=maa, gamedata=gamedata, memory=mem, guard=guard, skills_dir=SKILLS_DIR
+        registry_on = ToolRegistry(
+            ui_toolkit=ui, battle_engine=battle, maa_toolkit=maa, gamedata=gamedata, memory=mem, guard=guard_on, skills_dir=SKILLS_DIR
         )
-        agent = DafeiyuReActAgent(llm, registry, mem, guard, gamedata)
-        result = agent.run_cycle(objective="巡航")
+        result = DafeiyuReActAgent(llm, registry_on, mem, guard_on, gamedata).run_cycle(objective="巡航")
 
         assert result.phase == AutonomyPhase.PAUSED_LOGIN
         assert result.outcome == "paused_login"

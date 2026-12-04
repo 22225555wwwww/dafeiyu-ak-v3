@@ -1519,8 +1519,12 @@ class FixedActionExecutor:
         clean_mode = str(mode or "ten").strip().lower()
         action = "gacha_once" if clean_mode in ("once", "single", "1", "gacha_once") else "gacha_ten"
 
-        if self.guard is not None and not bool(getattr(self.guard.status(), "allow_orundum_gacha", True)):
-            err = "安全设置未开启合成玉抽卡授权（allow_orundum_gacha=false），禁止寻访，严禁触碰至纯源石。"
+        if (
+            self.guard is not None
+            and bool(getattr(self.guard.status(), "enabled", False))
+            and not bool(getattr(self.guard.status(), "allow_orundum_gacha", True))
+        ):
+            err = "安全设置未开启合成玉抽卡授权（allow_orundum_gacha=false），已跳过自动寻访。"
             res = ToolResult(ok=False, code=ErrorCode.SAFETY_BLOCKED, error=err, data={"failure_category": FailureCategory.AUTH_OR_GUARD_HALTED.value})
             rep = MissionReport(
                 mission_id=_new_mission_id(),

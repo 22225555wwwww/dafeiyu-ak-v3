@@ -830,7 +830,8 @@ def test_maa_toolkit_daily_stone_lock_cleanup_and_runtime_safety_halt(tmp_path: 
     memory.is_stage_3star_cleared.return_value = True
     assert toolkit.maa_copilot(str(local_job)).code == ErrorCode.STAGE_ALREADY_CLEARED
 
-    # Real runtime auth/payment event inside MAA logs MUST halt SafetyGuard!
+    # Real runtime auth/payment event inside MAA logs MUST halt SafetyGuard when enabled!
+    guard.set_enabled(True)
     memory.is_stage_3star_cleared.return_value = False
     runner.run_cli.side_effect = None
     runner.run_cli.return_value = (0, 'SubTaskExtraInfo {"what": "OCR", "details": {"text": "请完成实名认证"}}', "")
@@ -2013,13 +2014,15 @@ def test_expanded_maacore_backend_and_maa_toolkit_suite(tmp_path: Path) -> None:
     assert [t["params"]["task_names"] for t in captured_tomls[-1]["tasks"]] == [
         ["Dafeiyu@GoOperBox"], ["MiniGame@AutoRaisePotential@Begin"]
     ]
-    # 2. ticket store & switch_theme work; gacha blocked until allow_orundum_gacha=True; unsafe minigame rejected!
+    # 2. ticket store & switch_theme work; when guard is enabled, gacha blocked until allow_orundum_gacha=True; unsafe minigame rejected!
     assert toolkit.maa_utility("green_ticket_store").ok is True
     assert toolkit.maa_utility("switch_theme", theme="日间").ok is True
     assert captured_tomls[-1]["tasks"][0]["type"] == "SwitchTheme"
+    guard.set_enabled(True)
     assert toolkit.maa_utility("gacha_once").code == ErrorCode.SAFETY_BLOCKED
     guard.set_allow_orundum_gacha(True)
     assert toolkit.maa_utility("gacha_once").ok is True
+    guard.set_enabled(False)
     assert toolkit.maa_utility("minigame", custom_task="SwitchAccount@StartUpBegin").code == ErrorCode.BAD_ARGS
     assert toolkit.maa_utility("minigame", custom_task="MiniGame@OS@Begin").ok is True
 

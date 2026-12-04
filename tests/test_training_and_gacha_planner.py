@@ -174,7 +174,7 @@ def test_gacha_ledger_pity_and_three_policies(tmp_path: Path) -> None:
 
     p_newbie = strat.recommend(snapshot=snap, box=box, depot=depot, cleared_stages={"2-2"}, gacha_policy="newbie_only")
     assert p_newbie.gacha_plan["recommendation"] == "free_only"
-    assert p_newbie.gacha_plan["forbid_originite"] is True
+    assert p_newbie.gacha_plan["forbid_originite"] is False
     assert p_newbie.gacha_plan["selector_recommendations"]
 
     p_save = strat.recommend(

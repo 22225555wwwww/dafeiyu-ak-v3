@@ -218,12 +218,7 @@ def test_safety_guard_protocol_and_zero_ocr_balance_halt(tmp_path: Path) -> None
         ("首充双倍", "payment"),
         ("购买月卡", "payment"),
         ("采购中心 - 组合礼包", "payment"),
-        ("确认购买", "payment"),
         ("确认支付", "payment"),
-        ("购买源石", "originite"),
-        ("确认使用至纯源石", "originite"),
-        ("消耗源石恢复理智", "originite"),
-        ("源石兑换合成玉", "originite"),
         ("登录", "auth"),
         ("请输入验证码", "auth"),
         ("短信验证", "auth"),
@@ -236,6 +231,7 @@ def test_safety_guard_protocol_and_zero_ocr_balance_halt(tmp_path: Path) -> None
 )
 def test_safety_guard_semantic_blocklist(tmp_path: Path, text: str, expected_category: str) -> None:
     guard = SafetyGuard(tmp_path / "guard.json")
+    guard.set_enabled(True)
     screen_res = guard.check_screen_safety(["主界面", text])
     assert not screen_res.safe
     assert screen_res.category == expected_category
@@ -247,6 +243,7 @@ def test_safety_guard_semantic_blocklist(tmp_path: Path, text: str, expected_cat
 
 def test_safety_guard_multiline_store_bundle_blocked(tmp_path: Path) -> None:
     guard = SafetyGuard(tmp_path / "guard.json")
+    guard.set_enabled(True)
     res = guard.check_screen_safety(["采购中心", "组合包", "新手寻访礼包"])
     assert not res.safe
     assert res.category == "payment"
@@ -254,7 +251,12 @@ def test_safety_guard_multiline_store_bundle_blocked(tmp_path: Path) -> None:
 
 def test_safety_guard_gacha_authorization_and_free_pull(tmp_path: Path) -> None:
     guard = SafetyGuard(tmp_path / "guard.json")
+    # Default disabled mode does not block in-game gacha.
+    assert guard.status().enabled is False
+    assert guard.check_action_safety("寻访十次").safe
 
+    # When explicitly enabled, gacha requires authorization (except free pulls).
+    guard.set_enabled(True)
     for gacha_text in ("寻访一次", "寻访十次", "十连寻访", "单抽"):
         blocked = guard.check_action_safety(gacha_text)
         assert not blocked.safe
@@ -277,11 +279,18 @@ def test_safety_guard_gacha_authorization_and_free_pull(tmp_path: Path) -> None:
 
 def test_safety_guard_benign_arknights_texts_and_halt_persistence(tmp_path: Path) -> None:
     guard = SafetyGuard(tmp_path / "guard.json")
+    assert guard.status().enabled is False
+    guard.set_enabled(True)
+
     benign = ["源石技艺", "源石虫", "累计登录奖励", "开始行动", "TR-6", "合成玉 18000", "至纯源石 12"]
     # Viewing normal combat/lobby text (even currency numbers!) is completely safe.
     assert guard.check_screen_safety(benign).safe
     assert guard.check_action_safety("源石技艺").safe
     assert guard.check_action_safety("累计登录奖励").safe
+    # Originite Prime & generic in-game "购买"/"确认购买" are renewable/in-game resources, NOT cash blocks.
+    for ingame_text in ("购买物品", "确认购买", "购买源石", "确认使用至纯源石", "消耗源石恢复理智", "源石兑换合成玉"):
+        assert guard.check_screen_safety(["主界面", ingame_text]).safe
+        assert guard.check_action_safety(ingame_text).safe
     assert is_login_or_auth_screen(["累计登录7天领奖"]) == (False, "")
     assert is_login_or_auth_screen(["账号登录", "获取短信验证"])[0] is True
 
@@ -298,7 +307,7 @@ def test_safety_guard_benign_arknights_texts_and_halt_persistence(tmp_path: Path
     assert reloaded.check_action_safety("开始行动").safe
 
     # Home lobby passive ads (月卡/首充/米米子的照片集) must NOT halt check_screen_safety,
-    # while real checkout terms STILL halt on Home lobby and check_action_safety('月卡') still blocks.
+    # while real checkout terms STILL halt on Home lobby when guard is enabled.
     home_texts = [
         "大肥鱼", "终端", "当前 0-11 突围", "编队", "干员", "采购中心",
         "公开招募", "干员寻访", "任务", "基建", "仓库", "好友", "档案",
@@ -315,25 +324,20 @@ def test_safety_guard_benign_arknights_texts_and_halt_persistence(tmp_path: Path
     assert guard.check_screen_safety(["基建", "在后期可以制造源石碎片换取合成玉。"]).safe
     assert guard.check_action_safety("消耗源石锭").safe
 
-    # Friends / Support Select / Credit Store benign screens must NOT false-halt when guard_enabled=True.
+    # Friends / Support Select / Credit Store benign screens must NOT false-halt even when guard_enabled=True.
     assert guard.check_screen_safety(["好友列表", "上次登录 3小时前", "2小时前登录", "今日登录"]).safe
-    assert guard.check_screen_safety(["采购中心", "信用交易所", "月卡", "礼包", "信用 300"]).safe
+    assert guard.check_screen_safety(["采购中心", "信用交易所", "月卡", "礼包", "信用 300", "购买物品"]).safe
     assert not guard.check_screen_safety(["采购中心", "信用交易所", "确认支付"]).safe
 
-    # Disabling SafetyGuard clears any prior halt and relaxes soft screen OCR halts (leaving CAPTCHA gate),
-    # while check_action_safety STILL enforces permanent hard redlines (originite, checkout/topup, unauthorized gacha).
+    # Disabling SafetyGuard (the default) clears any prior halt and only keeps genuine anti-bot CAPTCHA pauses.
     guard.halt("检测到充值")
     assert guard.is_halted() is True
     off_status = guard.set_enabled(False)
     assert off_status.enabled is False and off_status.halted is False
     assert SafetyGuard(tmp_path / "guard.json").status().enabled is False
-    for text in ("充值", "月卡", "购买源石", "寻访十次", "账号登录", "确认支付"):
+    for text in ("充值", "首充", "月卡", "购买物品", "购买源石", "至纯源石", "寻访十次", "账号登录", "确认支付", "微信支付"):
         assert guard.check_screen_safety(["任意页面", text]).safe
-    assert guard.check_action_safety("账号登录").safe
-    assert guard.check_action_safety("月卡").safe
-    assert guard.check_action_safety("寻访十次", allow_orundum_gacha=True).safe
-    for redline in ("充值", "首充", "确认支付", "微信支付", "购买源石", "至纯源石", "寻访十次"):
-        assert not guard.check_action_safety(redline).safe
+        assert guard.check_action_safety(text).safe
     for cap in ("请输入图形验证码", "人机验证", "Cloudflare captcha"):
         res_cap = guard.check_screen_safety([cap])
         assert not res_cap.safe and res_cap.category == "auth"

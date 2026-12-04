@@ -262,7 +262,7 @@ class BattleObservation(BaseModel):
 
 
 class GuardStatus(BaseModel):
-    enabled: bool = True
+    enabled: bool = False
     halted: bool = False
     halt_reason: str = ""
     halted_at: str = ""
@@ -378,7 +378,7 @@ class MissionReport(BaseModel):
 class RuntimeConfig(BaseModel):
     enabled: bool = False
     continuous: bool = True
-    guard_enabled: bool = True
+    guard_enabled: bool = False
     allow_orundum_gacha: bool = False
     gacha_policy: Literal["newbie_only", "conservative_save", "role_gap_fill"] = "conservative_save"
     gacha_reserve_orundum: int = 18000
