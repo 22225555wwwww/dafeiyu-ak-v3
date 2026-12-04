@@ -1038,9 +1038,22 @@ class AccountLedgerService:
                     eff_max = None
                 elif eff_lv is not None:
                     if not self._is_valid_ap_pair(int(eff_lv), int(eff_max)):
-                        base_ap = self._expected_ap_max(int(eff_lv))
-                        rejected["sanity_max"] = f"sanity_max={eff_max} mismatches Lv.{eff_lv} base={base_ap}"
-                        eff_max = None
+                        # If sanity_max already matches the ledger's verified sanity_max (crisp white-on-black pill),
+                        # the contradictory doctor_level reading is the OCR glitch (e.g. background arch turning "6" -> "16").
+                        if (
+                            cur_max_rec is not None
+                            and cur_max_rec.status in ("verified", "estimated")
+                            and isinstance(cur_max_rec.value, int)
+                            and int(cur_max_rec.value) == int(eff_max)
+                        ):
+                            rejected["doctor_level"] = (
+                                f"doctor_level={eff_lv} mismatches verified sanity_max={eff_max}"
+                            )
+                            eff_lv = None
+                        else:
+                            base_ap = self._expected_ap_max(int(eff_lv))
+                            rejected["sanity_max"] = f"sanity_max={eff_max} mismatches Lv.{eff_lv} base={base_ap}"
+                            eff_max = None
                 elif (
                     cur_lv_rec is not None
                     and cur_lv_rec.status in ("verified", "estimated")

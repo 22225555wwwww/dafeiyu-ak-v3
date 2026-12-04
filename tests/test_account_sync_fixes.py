@@ -125,6 +125,45 @@ def test_doctor_level_single_digit_fallback_and_noise_isolation() -> None:
     r2 = AccountHUDReader(_MissedDetWithRecOCR()).read_frame(_bright_frame(), scene="HOME", frame_seq=2)
     assert r2.fields["doctor_level"] == 6
 
+    # Case 3: DBNet sees ONLY "LV" (misses "6") -> fallback MUST crop tight inner (72,282,152,338), NEVER full ROI!
+    seen_crop_shapes: list[tuple[int, int]] = []
+
+    class _OnlyLvDetOCR:
+        ready = True
+
+        def detect_and_recognize(self, frame, max_boxes=8, min_score=0.45, roi=None):
+            if roi == (50, 265, 175, 370):
+                return [{"text": "LV", "confidence": 0.99}]
+            if roi == (735, 222, 900, 275):
+                return [{"text": "/166", "confidence": 0.95}]
+            return []
+
+        def recognize_crop(self, crop, is_number=False):
+            seen_crop_shapes.append((crop.shape[0], crop.shape[1]))
+            # Full ROI (105x125) would read noisy "16"; inner ROI (56x80) reads crisp "6".
+            if crop.shape[:2] == (56, 80):
+                return ("6", 0.998)
+            return ("16", 0.77)
+
+    r3 = AccountHUDReader(_OnlyLvDetOCR()).read_frame(_bright_frame(), scene="HOME", frame_seq=3)
+    assert r3.fields["doctor_level"] == 6
+    assert (56, 80) in seen_crop_shapes
+    assert (105, 125) not in seen_crop_shapes
+
+
+def test_commit_telemetry_rejects_bogus_doctor_level_against_verified_sanity_max(tmp_path: Path) -> None:
+    """When ledger already has verified sanity_max=166, bogus OCR doctor_level=16 must be rejected, not accepted."""
+    gd = GameDataIndex(DATA_DIR)
+    mem = CoalaMemory(tmp_path / "mem", gamedata=gd)
+    mem.ledger.commit_telemetry(doctor_level=6, sanity_cur=214, sanity_max=166, source="hud_roi:home")
+
+    bad = mem.ledger.commit_telemetry(doctor_level=16, sanity_cur=214, sanity_max=166, source="hud_roi:home")
+    assert bad["ok"] is True
+    assert "doctor_level" in bad["rejected"]
+    assert "doctor_level" not in bad["accepted"]
+    assert bad["accepted"]["sanity_max"] == 166
+    assert mem.get_snapshot().doctor_level == 6
+
 
 def test_ledger_depot_roster_invalidation_ttl_and_precise_lmd_protection(tmp_path: Path) -> None:
     """Ledger tracks depot/roster staleness, TTL soft-decay, E1 level reset, and protects exact LMD from 万 rounding."""

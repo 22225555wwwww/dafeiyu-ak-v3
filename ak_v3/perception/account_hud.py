@@ -28,8 +28,8 @@ from ak_v3.perception.spotlight import analyze_frame_lighting
 
 logger = logging.getLogger(__name__)
 
-# Tighter inner digit sub-ROI inside HOME circular Doctor Level badge (excludes tiny "LV" & EXP ring).
-_HOME_DOCTOR_LV_INNER_ROI: tuple[int, int, int, int] = (68, 292, 156, 358)
+# Tighter inner digit sub-ROI inside HOME circular Doctor Level badge (excludes left background arch & "LV").
+_HOME_DOCTOR_LV_INNER_ROI: tuple[int, int, int, int] = (72, 282, 152, 338)
 _STAGE_DETAIL_HEADER_X_MIN = 720
 _STAGE_DETAIL_HEADER_Y_MAX = 260
 _STAGE_CODE_TOKEN_RE = re.compile(
@@ -264,16 +264,13 @@ class AccountHUDReader:
                     yield (" ".join(t for t, _ in valid), min(c for _, c in valid))
 
         # Lazy direct-crop fallback: only runs if DBNet returned nothing parseable.
+        # For doctor_level, use ONLY the tight inner digit ROI (72,282,152,338) so the Rhodes Island
+        # arch stripe on the left of (50,265,175,370) is NEVER misread as a leading "1" (e.g. "6" -> "16").
         if key == "doctor_level":
-            for sub_roi, num_flag in (
-                (roi, False),
-                (_HOME_DOCTOR_LV_INNER_ROI, True),
-                (roi, True),
-            ):
-                t, c = self._recognize_patch_direct(frame_720, sub_roi, is_number=num_flag)
-                if t:
-                    yielded_any = True
-                    yield (t, c)
+            t, c = self._recognize_patch_direct(frame_720, _HOME_DOCTOR_LV_INNER_ROI, is_number=True)
+            if t:
+                yielded_any = True
+                yield (t, c)
         else:
             is_num_key = key == "sanity_cur"
             t, c = self._recognize_patch_direct(frame_720, roi, is_number=is_num_key)
