@@ -1099,3 +1099,405 @@ def test_live_fix_6_daily_visit_friends_and_unbuilt_infrast_breaker(tmp_path: Pa
     assert "visit_friends = true" in captured_tomls[0]
     assert tk.maa_daily(["mall"]).ok is True
     assert "visit_friends = false" in captured_tomls[1]
+
+
+# ---------------------------------------------------------------------------
+# Full-Chain Friend Support Regressions (Solo Filler, Elite Cap Anchor,
+# SupportUnitUsage/Name, Failure Tracking, Breakthrough Breaker, Auto-Support)
+# ---------------------------------------------------------------------------
+
+
+def test_support_chain_1_maacore_backend_parses_support_name_user_additional_and_strips_on_cli_fallback(
+    tmp_path: Path,
+) -> None:
+    from ak_v3.engines.maacore_backend import (
+        _copilot_task,
+        _format_error_event,
+        _strip_native_only_copilot_args,
+    )
+
+    cop = tmp_path / "50613.json"
+    cop.write_text(
+        json.dumps(
+            {
+                "stage_name": "sub_02-03",
+                "opers": [{"name": "娜仁图亚", "skill": 1}],
+                "actions": [{"type": "Deploy", "name": "娜仁图亚", "location": [6, 2], "direction": "Right"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    args = [
+        "copilot",
+        str(cop),
+        "--batch",
+        "--raid",
+        "normal",
+        "--loop-times",
+        "1",
+        "--formation",
+        "--support-unit-usage",
+        "2",
+        "--support-unit-name",
+        "娜仁图亚",
+        "--user-additional",
+        json.dumps([{"name": "阿米娅", "skill": 0}], ensure_ascii=False),
+        "--auto-nav",
+    ]
+    tasks = _copilot_task(args)
+    assert tasks is not None and len(tasks) == 1
+    task_name, params = tasks[0]
+    assert task_name == "Copilot"
+    assert params["formation"] is True
+    assert params["support_unit_usage"] == 2
+    assert params["support_unit_name"] == "娜仁图亚"
+    assert params["user_additional"] == [{"name": "阿米娅", "skill": 0}]
+    assert params["use_sanity_potion"] is False
+
+    # CLI fallback MUST strip all MaaCore-native-only copilot flags cleanly.
+    stripped = _strip_native_only_copilot_args(args + ["--add-trust"])
+    assert "--auto-nav" not in stripped
+    assert "--add-trust" not in stripped
+    assert "--support-unit-name" not in stripped and "娜仁图亚" not in stripped
+    assert "--user-additional" not in stripped
+    assert "--support-unit-usage" in stripped and "2" in stripped
+
+    # _format_error_event MUST retain MaaCore's why="OperatorMissing" field.
+    formatted = _format_error_event(
+        "SubTaskError",
+        {"subtask": "BattleFormationTask", "taskchain": "Copilot", "why": "OperatorMissing"},
+    )
+    assert "why=OperatorMissing" in formatted
+    assert "subtask=BattleFormationTask" in formatted
+
+
+def test_support_chain_2_solo_support_filler_elite_anchor_12_cap_and_used_support_accuracy(
+    tmp_path: Path,
+) -> None:
+    gd = GameDataIndex(DATA_DIR)
+    mem = CoalaMemory(tmp_path / "mem", gamedata=gd)
+    guard = SafetyGuard(tmp_path / "guard.json")
+    cfg_dir = tmp_path / "maa_cfg"
+    (cfg_dir / "tasks").mkdir(parents=True)
+    cache_dir = tmp_path / "prts_cache"
+    cache_dir.mkdir(parents=True)
+
+    solo_json = {
+        "stage_name": "sub_02-03",
+        "opers": [{"name": "娜仁图亚", "skill": 1}],
+        "groups": [],
+        "actions": [{"type": "Deploy", "name": "娜仁图亚", "location": [6, 2], "direction": "Right"}],
+    }
+    (cache_dir / "50613.json").write_text(json.dumps(solo_json, ensure_ascii=False), encoding="utf-8")
+
+    # 1) E0 account running solo-support prts://50613 -> injects highest-level owned op (阿米娅) + support_unit_name!
+    mem.save_box(
+        [
+            {"name": "阿米娅", "rarity": 5, "elite": 0, "level": 39, "own": True},
+            {"name": "银灰", "rarity": 6, "elite": 0, "level": 36, "own": True},
+            {"name": "芬", "rarity": 3, "elite": 0, "level": 27, "own": True},
+        ]
+    )
+    captured_args: list[list[str]] = []
+    runner = MagicMock()
+    runner.prts_cache_dir = cache_dir
+
+    def _ok_cli(args: list[str], timeout_s: int = 300) -> tuple[int, str, str]:
+        captured_args.append(list(args))
+        return 0, "AllTasksCompleted", ""
+
+    runner.run_cli.side_effect = _ok_cli
+    tk = MaaToolkit(
+        ctrl=MagicMock(),
+        runner=runner,
+        memory=mem,
+        guard=guard,
+        gamedata=gd,
+        device_lock=DeviceLock(tmp_path / "dev.lock"),
+        maa_config_dir=cfg_dir,
+        prts_cache_dir=cache_dir,
+        sleep_fn=lambda _: None,
+    )
+
+    res = tk.maa_copilot("prts://50613", formation=True, support_usage=2, auto_navigate=False)
+    assert res.ok is True
+    assert res.data["used_support"] is True
+    assert res.data["support_unit_name"] == "娜仁图亚"
+    assert res.data["user_additional"] == [{"name": "阿米娅", "skill": 0}]
+    assert res.data["auto_filler_reason"] == "solo_support_min_own"
+    cli_call = captured_args[-1]
+    assert "--support-unit-name" in cli_call and cli_call[cli_call.index("--support-unit-name") + 1] == "娜仁图亚"
+    assert "--user-additional" in cli_call
+    assert json.loads(cli_call[cli_call.index("--user-additional") + 1]) == [{"name": "阿米娅", "skill": 0}]
+
+    # 2) E2 account running low-elite own squad + support -> injects E2 桃金娘 as elite-cap anchor!
+    low_with_sup = tmp_path / "low_with_sup.json"
+    low_with_sup.write_text(
+        json.dumps(
+            {
+                "stage_name": "main_02-03",
+                "opers": [{"name": "芬", "skill": 1}, {"name": "娜仁图亚", "skill": 1}],
+                "groups": [],
+                "actions": [{"type": "Deploy", "name": "娜仁图亚", "location": [6, 2], "direction": "Right"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    mem.save_box(
+        [
+            {"name": "芬", "rarity": 3, "elite": 0, "level": 30, "own": True},
+            {"name": "阿米娅", "rarity": 5, "elite": 0, "level": 40, "own": True},
+            {"name": "桃金娘", "rarity": 4, "elite": 2, "level": 1, "own": True},
+        ]
+    )
+    plan_e2 = tk._plan_copilot_support_and_fillers(str(low_with_sup), formation=True, support_usage=1)
+    assert plan_e2["user_additional"] == [{"name": "桃金娘", "skill": 0}]
+    assert plan_e2["auto_filler_reason"] == "support_elite_cap_anchor"
+
+    # 3) 12-operator full-squad copilot MUST NOT inject a 13th operator!
+    full12 = tmp_path / "full12.json"
+    own11 = ["芬", "米格鲁", "杰西卡", "流星", "芙蓉", "安赛尔", "克洛丝", "炎熔", "史都华德", "翎羽", "黑角"]
+    full12.write_text(
+        json.dumps(
+            {
+                "stage_name": "main_02-03",
+                "opers": [{"name": n, "skill": 1} for n in own11] + [{"name": "娜仁图亚", "skill": 1}],
+                "groups": [],
+                "actions": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    mem.save_box(
+        [{"name": n, "rarity": 3, "elite": 0, "level": 30, "own": True} for n in own11]
+        + [{"name": "桃金娘", "rarity": 4, "elite": 2, "level": 1, "own": True}]
+    )
+    plan_12 = tk._plan_copilot_support_and_fillers(str(full12), formation=True, support_usage=1)
+    assert plan_12["user_additional"] == []
+
+    # 4) Truly unscanned empty box solo-support copilot -> falls back to --add-trust!
+    mem_empty = CoalaMemory(tmp_path / "mem_empty", gamedata=gd)
+    tk_empty = MaaToolkit(
+        ctrl=MagicMock(),
+        runner=runner,
+        memory=mem_empty,
+        guard=guard,
+        gamedata=gd,
+        device_lock=DeviceLock(tmp_path / "dev_empty.lock"),
+        maa_config_dir=cfg_dir,
+        prts_cache_dir=cache_dir,
+        sleep_fn=lambda _: None,
+    )
+    plan_empty = tk_empty._plan_copilot_support_and_fillers("prts://50613", formation=True, support_usage=2)
+    assert plan_empty["add_trust"] is True
+    assert plan_empty["auto_filler_reason"] == "solo_support_add_trust_fallback"
+
+    # 5) support_usage=1 (WhenNeeded) with 0 missing operators -> will_use_support=False!
+    all_owned = tmp_path / "all_owned.json"
+    all_owned.write_text(
+        json.dumps(
+            {"stage_name": "main_02-03", "opers": [{"name": "芬", "skill": 1}], "groups": [], "actions": []},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    mem.save_box([{"name": "芬", "rarity": 3, "elite": 0, "level": 30, "own": True}])
+    plan_no_sup = tk._plan_copilot_support_and_fillers(str(all_owned), formation=True, support_usage=1)
+    assert plan_no_sup["will_use_support"] is False
+    assert plan_no_sup["user_additional"] == []
+
+
+def test_support_chain_3_battle_process_and_operator_missing_record_failed_copilots(tmp_path: Path) -> None:
+    gd = GameDataIndex(DATA_DIR)
+    mem = CoalaMemory(tmp_path / "mem", gamedata=gd)
+    mem.save_box([{"name": "阿米娅", "rarity": 5, "elite": 0, "level": 39, "own": True}])
+    guard = SafetyGuard(tmp_path / "guard.json")
+    cfg_dir = tmp_path / "maa_cfg"
+    (cfg_dir / "tasks").mkdir(parents=True)
+    cache_dir = tmp_path / "prts_cache"
+    cache_dir.mkdir(parents=True)
+
+    for pid, sid in (("50613", "sub_02-03"), ("50602", "main_02-03")):
+        (cache_dir / f"{pid}.json").write_text(
+            json.dumps({"stage_name": sid, "opers": [{"name": "娜仁图亚", "skill": 1}], "actions": []}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    runner = MagicMock()
+    runner.prts_cache_dir = cache_dir
+    hud_parser = MagicMock()
+    hud_parser.parse_hud.return_value = SimpleNamespace(
+        sub_state=BattleSubState.NON_BATTLE,
+        paused=False,
+        modal_reason="",
+        model_dump=lambda mode="json": {"sub_state": "non_battle"},
+    )
+    ctrl = MagicMock()
+    ctrl.screencap.return_value = np.full((720, 1280, 3), 120, dtype=np.uint8)
+
+    tk = MaaToolkit(
+        ctrl=ctrl,
+        runner=runner,
+        memory=mem,
+        guard=guard,
+        gamedata=gd,
+        device_lock=DeviceLock(tmp_path / "dev.lock"),
+        maa_config_dir=cfg_dir,
+        prts_cache_dir=cache_dir,
+        hud_parser=hud_parser,
+        sleep_fn=lambda _: None,
+    )
+
+    # Case A: BattleProcessTask error landing on NON_BATTLE MUST record failed_copilots["50613"]
+    # without falsely tripping stage_failures when max_kills is None.
+    runner.run_cli.return_value = (
+        1,
+        "SubTaskError BattleProcessTask",
+        "MaaCore 作业失败或已停止: SubTaskError(subtask=BattleProcessTask, taskchain=Copilot); TaskChainError(taskchain=Copilot)",
+    )
+    r1 = tk.maa_copilot("prts://50613", formation=True, support_usage=2, auto_navigate=False)
+    assert r1.ok is False
+    failed_map = tk._load_failed_copilots()
+    assert "50613" in failed_map and failed_map["50613"]["fail_count"] >= 1
+    assert tk.get_stage_failure_status("S2-3")["fail_count"] == 0
+
+    # Case B: BattleFormationTask OperatorMissing MUST record failed_copilots["50602"] and NOT emit pre-nav hint.
+    runner.run_cli.return_value = (
+        1,
+        "SubTaskError OperatorMissing",
+        "MaaCore 作业失败或已停止: SubTaskError(subtask=BattleFormationTask, taskchain=Copilot, why=OperatorMissing)",
+    )
+    r2 = tk.maa_copilot("prts://50602", formation=True, support_usage=2, auto_navigate=False)
+    assert r2.ok is False
+    failed_map2 = tk._load_failed_copilots()
+    assert "50602" in failed_map2 and failed_map2["50602"]["fail_count"] >= 1
+    assert "自动编队或助战" in (r2.hint or "")
+    assert tk.get_stage_failure_status("2-3")["fail_count"] == 0
+
+
+def test_support_chain_4_tripped_stage_allows_bounded_untried_support_breakthrough(tmp_path: Path) -> None:
+    gd = GameDataIndex(DATA_DIR)
+    mem = CoalaMemory(tmp_path / "mem", gamedata=gd)
+    mem.save_box([{"name": "阿米娅", "rarity": 5, "elite": 0, "level": 39, "own": True}])
+    guard = SafetyGuard(tmp_path / "guard.json")
+    cfg_dir = tmp_path / "maa_cfg"
+    (cfg_dir / "tasks").mkdir(parents=True)
+    cache_dir = tmp_path / "prts_cache"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "50613.json").write_text(
+        json.dumps({"stage_name": "sub_02-03", "opers": [{"name": "娜仁图亚", "skill": 1}], "actions": []}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    runner = MagicMock()
+    runner.prts_cache_dir = cache_dir
+    runner.run_cli.return_value = (0, "AllTasksCompleted", "")
+    tk = MaaToolkit(
+        ctrl=MagicMock(),
+        runner=runner,
+        memory=mem,
+        guard=guard,
+        gamedata=gd,
+        device_lock=DeviceLock(tmp_path / "dev.lock"),
+        maa_config_dir=cfg_dir,
+        prts_cache_dir=cache_dir,
+        sleep_fn=lambda _: None,
+    )
+
+    # Simulate S2-3 already failed twice with local 0-support auto_battle plans (tripping breaker!).
+    tk._record_stage_failure("S2-3", "/tmp/S2-3_variant_a.json", "作战失败/理智返还")
+    tk._record_stage_failure("S2-3", "/tmp/S2-3_variant_c.json", "作战失败/理智返还")
+    assert tk.get_stage_failure_status("S2-3")["tripped"] is True
+
+    # 0-support copilot MUST stay blocked.
+    r_no_sup = tk.maa_copilot("prts://50613", formation=True, support_usage=0, auto_navigate=False)
+    assert r_no_sup.ok is False and r_no_sup.data.get("stage_breaker_tripped") is True
+
+    # Untried support-carry copilot MUST be allowed through to attempt breakthrough!
+    r_sup = tk.maa_copilot("prts://50613", formation=True, support_usage=2, auto_navigate=False)
+    assert r_sup.ok is True
+
+    # If the support copilot itself is recorded as failed, a 2nd run on the same tripped stage MUST be blocked!
+    tk._record_stage_failure("S2-3", "/tmp/S2-3_variant_a.json", "作战失败/理智返还")
+    tk._record_stage_failure("S2-3", "/tmp/S2-3_variant_c.json", "作战失败/理智返还")
+    tk._record_copilot_failure("50613", "BattleProcessTask")
+    r_sup_repeat = tk.maa_copilot("prts://50613", formation=True, support_usage=2, auto_navigate=False)
+    assert r_sup_repeat.ok is False and r_sup_repeat.data.get("stage_breaker_tripped") is True
+
+
+def test_support_chain_5_orchestrator_auto_support_multi_candidate_and_breaker_scope(tmp_path: Path) -> None:
+    gd = GameDataIndex(DATA_DIR)
+    mem = CoalaMemory(tmp_path / "mem", gamedata=gd)
+    mem.save_box([{"name": "阿米娅", "rarity": 5, "elite": 0, "level": 20, "own": True}])
+    guard = SafetyGuard(tmp_path / "guard.json")
+    state = RuntimeState()
+
+    maa = MagicMock()
+    maa.get_stage_failure_status.return_value = {"fail_count": 1, "tripped": False}
+    orch = FixedActionExecutor(
+        maa_toolkit=maa,
+        fast_skills=None,
+        ui_toolkit=MagicMock(),
+        system1_reflex=None,
+        memory=mem,
+        guard=guard,
+        gamedata=gd,
+        state_getter=lambda: state,
+        state_saver=lambda s: None,
+        lock=threading.RLock(),
+    )
+
+    # 1) Empty friend_supports.json MUST NOT block support_mode="auto" on failed main stage S2-3,
+    #    and MUST stay off for resource stage LS-2 in "auto" mode (but True in "prefer").
+    assert mem.get_friend_supports() == []
+    assert orch._should_try_friend_support("S2-3", "auto") is True
+    assert orch._should_try_friend_support("LS-2", "auto") is False
+    assert orch._should_try_friend_support("LS-2", "prefer") is True
+
+    # 2) Multi-candidate fallback: candidate #1 fails -> tries candidate #2 and succeeds without wiping via maa_auto_battle!
+    maa.find_support_carry_copilots.return_value = [
+        {"uri": "prts://50613", "title": "娜仁图亚单人", "missing_opers": ["娜仁图亚"]},
+        {"uri": "prts://88888", "title": "维什戴尔单人", "missing_opers": ["维什戴尔"]},
+    ]
+    maa.maa_copilot.side_effect = [
+        ToolResult(ok=False, code=ErrorCode.MAA_FAILED, error="OperatorMissing"),
+        ToolResult(ok=True, code=ErrorCode.OK, data={"stage_code": "S2-3", "used_support": True}),
+    ]
+    res_ok, rep_ok = orch.execute_push_stage(stage="S2-3", support_mode="prefer")
+    assert res_ok.ok is True
+    assert maa.maa_copilot.call_count == 2
+    assert maa.maa_auto_battle.call_count == 0
+    assert res_ok.data["execution_source"] == "support_copilot"
+    assert len(res_ok.data["support_attempts"]) == 2
+    assert rep_ok.attempts[0]["source"] == "support_copilot"
+
+    # 3) Breaker scope: 2 failures on support_mode="auto" MUST NOT block switching to support_mode="prefer"!
+    orch._consecutive_fails["push_stage:S2-3"] = 2
+    maa.find_support_carry_copilots.return_value = [
+        {"uri": "prts://50613", "title": "娜仁图亚单人", "missing_opers": ["娜仁图亚"]},
+    ]
+    maa.maa_copilot.side_effect = [
+        ToolResult(ok=True, code=ErrorCode.OK, data={"stage_code": "S2-3", "used_support": True}),
+    ]
+    res_pref, _ = orch.execute_push_stage(stage="S2-3", support_mode="prefer")
+    assert res_pref.ok is True
+    assert "push_stage:S2-3" not in orch._consecutive_fails
+    assert "push_stage:S2-3:PREFER" not in orch._consecutive_fails
+
+
+def test_support_chain_6_dafeiyu_nav_json_has_squad_prep_stuck_fast_exit() -> None:
+    nav_path = Path(__file__).resolve().parent.parent / "ak_v3" / "maa_nav_tasks" / "resource" / "tasks" / "dafeiyu_nav.json"
+    doc = json.loads(nav_path.read_text(encoding="utf-8"))
+    assert "Dafeiyu@SquadPrepStillVisible" in doc
+    node = doc["Dafeiyu@SquadPrepStillVisible"]
+    assert node["template"] == "BattleStartNormal.png"
+    assert node["exceededNext"] == ["Stop"]
+    for parent in ("BattleStart", "BattleStartNormal"):
+        nxt = doc[parent]["next"]
+        assert "Dafeiyu@SquadPrepStillVisible" in nxt
+        assert nxt.index("Dafeiyu@SquadPrepStillVisible") < nxt.index("Dafeiyu@WaitBattleLoad")
+

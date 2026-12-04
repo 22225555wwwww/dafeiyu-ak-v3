@@ -293,6 +293,7 @@
       "SkipThePreBattlePlot",
       "Dafeiyu@SkipPlotOCR",
       "Dafeiyu@BattleBeginProbe",
+      "Dafeiyu@SquadPrepStillVisible",
       "Dafeiyu@WaitBattleLoad"
     ]
   },
@@ -305,8 +306,27 @@
       "SkipThePreBattlePlot",
       "Dafeiyu@SkipPlotOCR",
       "Dafeiyu@BattleBeginProbe",
+      "Dafeiyu@SquadPrepStillVisible",
       "Dafeiyu@WaitBattleLoad"
     ]
+  },
+  "Dafeiyu@SquadPrepStillVisible": {
+    "template": "BattleStartNormal.png",
+    "roi": [989, 318, 232, 374],
+    "templThreshold": 0.9,
+    "action": "DoNothing",
+    "postDelay": 1000,
+    "maxTimes": 4,
+    "next": [
+      "Dafeiyu@SkipPlotConfirmTpl",
+      "Dafeiyu@SkipPlotConfirmOCR",
+      "SkipThePreBattlePlot",
+      "Dafeiyu@SkipPlotOCR",
+      "Dafeiyu@BattleBeginProbe",
+      "Dafeiyu@SquadPrepStillVisible",
+      "Dafeiyu@WaitBattleLoad"
+    ],
+    "exceededNext": ["Stop"]
   },
   "Dafeiyu@WaitBattleLoad": {
     "algorithm": "JustReturn",

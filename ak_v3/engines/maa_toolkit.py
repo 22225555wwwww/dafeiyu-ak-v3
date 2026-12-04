@@ -81,7 +81,10 @@ _INLINE_TITLE_RE = re.compile(r'"(?:title|description)"\s*:\s*"(?:\\.|[^"\\])*"'
 _MAA_FAILURE_RE = re.compile(r"\b(?:TaskChainError|CopilotFailed|MissionFailed)\b|任务出错|作战失败")
 _COPILOT_START_ERROR_RE = re.compile(r"\b(?:BattleStartPre|BattleStartAll)\b")
 _COPILOT_IN_BATTLE_RE = re.compile(
-    r"\b(?:MissionFailed|BattleEnd|ActionStart|InBattle|CopilotDeploy|BattlePauseCancel)\b|作战失败|行动失败|部署干员"
+    r"\b(?:MissionFailed|BattleEnd|ActionStart|InBattle|CopilotDeploy|BattlePauseCancel|BattleProcessTask)\b|作战失败|行动失败|部署干员"
+)
+_COPILOT_FORMATION_FAILURE_RE = re.compile(
+    r"\b(?:OperatorMissing|BattleFormationParseFailed|BattleFormationTask|UserAdditionalOperInvalid)\b"
 )
 _HIGH_STAT_RE = re.compile(r"精[二2]|2[69]0|603|903|专[二三23]|模组|满练|高练|单核|双核|少人", re.IGNORECASE)
 _E2_TEXT_RE = re.compile(r"精[二2]|2[69]0|603|903|专[二三23]|模组", re.IGNORECASE)
@@ -363,6 +366,8 @@ def _is_nearly_black_frame(frame: np.ndarray | None) -> bool:
 
 
 def _is_copilot_pre_battle_failure(combined: str) -> bool:
+    if _COPILOT_FORMATION_FAILURE_RE.search(combined):
+        return False
     if _COPILOT_START_ERROR_RE.search(combined):
         return True
     return "SubTaskError" in combined and not _COPILOT_IN_BATTLE_RE.search(combined)
@@ -1611,7 +1616,12 @@ class MaaToolkit:
         filtered_text = "\n".join(filtered_lines)
         if rc != 0 or _MAA_FAILURE_RE.search(filtered_text):
             tail = [line[:200] for line in combined.splitlines()[-8:]]
-            hint = _COPILOT_PRE_NAV_HINT if (is_copilot and _is_copilot_pre_battle_failure(combined)) else ""
+            if is_copilot and _COPILOT_FORMATION_FAILURE_RE.search(combined):
+                hint = "自动编队或助战选择失败（缺少干员/未刷出助战），建议换用其他作业或检查编队配置。"
+            elif is_copilot and _is_copilot_pre_battle_failure(combined):
+                hint = _COPILOT_PRE_NAV_HINT
+            else:
+                hint = ""
             err_msg = "MAA 作业执行失败"
             clean_stderr = stderr.strip()
             if clean_stderr:
@@ -3315,6 +3325,195 @@ class MaaToolkit:
             cur_detail = self._inspect_stage_detail(cur_frame, stage_code) if cur_frame is not None else None
         return cur_frame, cur_detail
 
+    def _load_copilot_doc(self, clean_target: str, *, allow_fetch: bool = False) -> dict[str, Any] | None:
+        """Load local or cached PRTS copilot JSON (optionally fetching PRTS to cache first)."""
+        if "://" in clean_target:
+            pid = copilot_id(clean_target)
+            if not pid:
+                return None
+            for path in self._candidate_prts_paths(pid):
+                if path.suffix.lower() == ".json" and path.is_file():
+                    doc = read_json_safe(path, default=None)
+                    if isinstance(doc, dict):
+                        return doc
+            if allow_fetch:
+                resolver = getattr(self.runner, "resolve_prts_to_cache", None)
+                if callable(resolver):
+                    try:
+                        fetched = resolver(pid)
+                        if isinstance(fetched, (Path, str)):
+                            fp = Path(fetched)
+                            if fp.is_file():
+                                doc = read_json_safe(fp, default=None)
+                                if isinstance(doc, dict):
+                                    return doc
+                    except Exception:
+                        pass
+                for path in self._candidate_prts_paths(pid):
+                    if path.suffix.lower() == ".json" and path.is_file():
+                        doc = read_json_safe(path, default=None)
+                        if isinstance(doc, dict):
+                            return doc
+            return None
+        path = Path(clean_target).expanduser()
+        if path.suffix.lower() == ".json" and path.is_file():
+            doc = read_json_safe(path, default=None)
+            if isinstance(doc, dict):
+                return doc
+        return None
+
+    def _plan_copilot_support_and_fillers(
+        self,
+        clean_target: str,
+        *,
+        formation: bool,
+        support_usage: int,
+        support_unit_name: str = "",
+        user_additional: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Normalize MaaCore support flags and inject own highest-elite filler for solo/low-elite support runs.
+
+        Prevents two Arknights + MaaCore failure modes:
+        1. Solo-support copilots (0 own operators) fail to start because Arknights forbids squads
+           with no owned operator (MAA Issue #17311 / PR #18745: use ``user_additional``).
+        2. Support elite cap in Arknights is bound to the highest elite among owned operators
+           IN THE CURRENT SQUAD; injecting the account's highest-elite owned operator prevents
+           silent downscaling of borrowed E1/E2 carries when copilot own operators are lower elite.
+        """
+        cleaned_user_add: list[dict[str, Any]] = []
+        for row in user_additional or ():
+            if not isinstance(row, dict):
+                continue
+            op_name = str(row.get("name") or "").strip()
+            if not op_name:
+                continue
+            try:
+                op_skill = int(row.get("skill", 0) or 0)
+            except (TypeError, ValueError):
+                op_skill = 0
+            if op_skill not in range(4):
+                op_skill = 0
+            cleaned_user_add.append({"name": op_name, "skill": op_skill})
+
+        eff_usage = int(support_usage)
+        eff_name = str(support_unit_name or "").strip()
+        eff_add_trust = False
+        filler_reason = ""
+
+        if not formation or eff_usage <= 0:
+            return {
+                "support_usage": eff_usage,
+                "support_unit_name": "",
+                "user_additional": cleaned_user_add,
+                "add_trust": False,
+                "will_use_support": False,
+                "auto_filler_reason": "",
+            }
+
+        doc = self._load_copilot_doc(clean_target, allow_fetch=True)
+        box_rows = self.memory.get_box()
+        profile = _analyze_box_profile(box_rows)
+        owned_map: dict[str, dict[str, int | None]] = profile["owned_map"]
+        owned_names = set(owned_map.keys())
+        box_max_elite = profile["max_elite"]
+
+        required: list[str] = []
+        missing_fixed: list[str] = []
+        own_fixed: list[str] = []
+        groups_raw: list[tuple[str, list[str]]] = []
+        missing_all: list[str] = []
+        total_slots = 0
+        own_in_copilot = 0
+        copilot_own_max_elite = -1
+
+        if isinstance(doc, dict):
+            required = _names(doc.get("opers"))
+            missing_fixed = [n for n in required if n not in owned_names]
+            own_fixed = [n for n in required if n in owned_names]
+            groups_raw = [
+                (str(g.get("name") or opts[0]), opts)
+                for g in (doc.get("groups") or ())
+                if isinstance(g, dict) and (opts := _names(g.get("opers")))
+            ]
+            missing_all, _, total_slots = _missing_operators(doc, owned_names)
+            missing_groups_count = sum(1 for m in missing_all if m.startswith("组·"))
+            own_groups_count = max(0, len(groups_raw) - missing_groups_count)
+            own_in_copilot = len(own_fixed) + own_groups_count
+            if own_in_copilot > 0:
+                copilot_own_max_elite = 0
+                for name in own_fixed:
+                    e_val = owned_map[name]["elite"]
+                    if e_val is not None:
+                        copilot_own_max_elite = max(copilot_own_max_elite, int(e_val))
+
+        if eff_usage == 2 and not eff_name:
+            if len(missing_fixed) == 1:
+                eff_name = missing_fixed[0]
+            else:
+                eff_usage = 1
+        if eff_usage != 2:
+            eff_name = ""
+
+        if eff_usage in (2, 3):
+            will_use_support = True
+        elif eff_usage == 1:
+            will_use_support = bool(doc is None or len(missing_all) == 1)
+        else:
+            will_use_support = False
+
+        if will_use_support and not cleaned_user_add:
+            need_min_own = bool(doc is not None and own_in_copilot == 0)
+            need_elite_anchor = bool(
+                doc is not None
+                and box_max_elite is not None
+                and box_max_elite > copilot_own_max_elite
+                and total_slots < 12
+            )
+            if need_min_own or need_elite_anchor:
+                def _base_family(op_name: str) -> str:
+                    for sep in ("(", "（"):
+                        if sep in op_name:
+                            return op_name.split(sep, 1)[0].strip()
+                    return op_name.strip()
+
+                excluded: set[str] = set(required)
+                for _, opts in groups_raw:
+                    excluded.update(opts)
+                if eff_name:
+                    excluded.add(eff_name)
+                excluded_families = {_base_family(n) for n in excluded if n}
+
+                lookup_op = getattr(self.gamedata, "lookup_operator", None)
+                has_gd_ops = bool(getattr(self.gamedata, "_operators", None))
+
+                candidates: list[tuple[int, int, int, str]] = []
+                for op_name, info in owned_map.items():
+                    if op_name in excluded or _base_family(op_name) in excluded_families:
+                        continue
+                    if has_gd_ops and callable(lookup_op) and lookup_op(op_name) is None:
+                        continue
+                    has_paren = 1 if ("(" in op_name or "（" in op_name) else 0
+                    elite_val = int(info["elite"] or 0)
+                    level_val = int(info["level"] or 0)
+                    candidates.append((-elite_val, has_paren, -level_val, op_name))
+                candidates.sort()
+                if candidates:
+                    chosen_name = candidates[0][3]
+                    cleaned_user_add = [{"name": chosen_name, "skill": 0}]
+                    filler_reason = "solo_support_min_own" if need_min_own else "support_elite_cap_anchor"
+                elif need_min_own:
+                    eff_add_trust = True
+                    filler_reason = "solo_support_add_trust_fallback"
+
+        return {
+            "support_usage": eff_usage,
+            "support_unit_name": eff_name,
+            "user_additional": cleaned_user_add,
+            "add_trust": eff_add_trust,
+            "will_use_support": will_use_support,
+            "auto_filler_reason": filler_reason,
+        }
+
     def maa_copilot(
         self,
         target: str,
@@ -3325,6 +3524,8 @@ class MaaToolkit:
         force_replay: bool = False,
         auto_navigate: bool = True,
         *,
+        support_unit_name: str = "",
+        user_additional: list[dict[str, Any]] | None = None,
         _require_stage_detail: bool = False,
     ) -> ToolResult:
         """Execute MAA Copilot with Anti-3★-Replay Gate and automatic victory recording."""
@@ -3376,21 +3577,48 @@ class MaaToolkit:
         if stage_code and not force_replay and not _is_resource_or_farm_stage(stage_code):
             sf = self.get_stage_failure_status(stage_code)
             if sf["tripped"]:
-                return _err(
-                    ErrorCode.VERIFICATION_FAILED,
-                    f"关卡 {stage_code} 在当前干员练度下已连续失败 {sf['fail_count']} 次，已触发防死磕熔断，暂停继续重复抄作业！",
-                    t0,
-                    data={
-                        "target": clean_target,
-                        "stage_code": stage_code,
-                        "stage_breaker_tripped": True,
-                        "stage_fail_count": sf["fail_count"],
-                        "failed_targets": sf["failed_targets"],
-                        "box_fingerprint": sf["fingerprint"],
-                        **stage_meta,
-                    },
-                    hint=_LEVELING_BREAKER_HINT,
-                )
+                allow_support_breakthrough = False
+                if formation and support_usage > 0:
+                    failed_targets = {str(t) for t in (sf.get("failed_targets") or ()) if t}
+                    prior_prts_fails = sum(1 for t in failed_targets if t.startswith("prts://"))
+                    pid_check = copilot_id(clean_target)
+                    pid_failed = False
+                    if pid_check:
+                        fail_rec = self._load_failed_copilots().get(pid_check, {})
+                        pid_failed = (
+                            fail_rec.get("fingerprint") == sf.get("fingerprint")
+                            and int(fail_rec.get("fail_count", 0) or 0) > 0
+                        )
+                    if clean_target not in failed_targets and not pid_failed and prior_prts_fails < 2:
+                        allow_support_breakthrough = True
+                if not allow_support_breakthrough:
+                    return _err(
+                        ErrorCode.VERIFICATION_FAILED,
+                        f"关卡 {stage_code} 在当前干员练度下已连续失败 {sf['fail_count']} 次，已触发防死磕熔断，暂停继续重复抄作业！",
+                        t0,
+                        data={
+                            "target": clean_target,
+                            "stage_code": stage_code,
+                            "stage_breaker_tripped": True,
+                            "stage_fail_count": sf["fail_count"],
+                            "failed_targets": sf["failed_targets"],
+                            "box_fingerprint": sf["fingerprint"],
+                            **stage_meta,
+                        },
+                        hint=_LEVELING_BREAKER_HINT,
+                    )
+
+        support_plan = self._plan_copilot_support_and_fillers(
+            clean_target,
+            formation=formation,
+            support_usage=support_usage,
+            support_unit_name=support_unit_name,
+            user_additional=user_additional,
+        )
+        eff_support_usage = int(support_plan["support_usage"])
+        eff_support_name = str(support_plan["support_unit_name"])
+        eff_user_additional = list(support_plan["user_additional"])
+        eff_add_trust = bool(support_plan["add_trust"])
 
         stage_navigable = bool(
             stage_code
@@ -3406,7 +3634,13 @@ class MaaToolkit:
         use_auto_nav = bool(auto_navigate and loop_times == 1 and raid == "normal" and stage_navigable)
         args = ["copilot", clean_target, "--batch", "--raid", raid, "--loop-times", str(loop_times)]
         if formation:
-            args.extend(["--formation", "--support-unit-usage", str(support_usage)])
+            args.extend(["--formation", "--support-unit-usage", str(eff_support_usage)])
+            if eff_support_usage == 2 and eff_support_name:
+                args.extend(["--support-unit-name", eff_support_name])
+            if eff_user_additional:
+                args.extend(["--user-additional", json.dumps(eff_user_additional, ensure_ascii=False)])
+            if eff_add_trust:
+                args.append("--add-trust")
 
         def _op() -> ToolResult:
             if self._perception is not None and (use_auto_nav or stage_code):
@@ -3508,10 +3742,18 @@ class MaaToolkit:
             if err is not None:
                 err.data["auto_skipped_cutscenes"] = watcher_stats["skips"]
                 err.data["battle_progress"] = battle_progress
+                if eff_support_name:
+                    err.data["support_unit_name"] = eff_support_name
+                if eff_user_additional:
+                    err.data["user_additional"] = eff_user_additional
+                if support_plan["auto_filler_reason"]:
+                    err.data["auto_filler_reason"] = support_plan["auto_filler_reason"]
                 tail_txt = " ".join(str(x) for x in err.data.get("tail", ()))
-                combined_error = f"{err.error} {tail_txt}"
+                combined_error = f"{err.error} {err.data.get('stderr', '')} {tail_txt}"
+                is_formation_err = bool(_COPILOT_FORMATION_FAILURE_RE.search(combined_error))
                 recoverable_failure = (
                     self._hud_parser is not None
+                    and not is_formation_err
                     and (
                         (err.code == ErrorCode.MAA_FAILED and bool(_COPILOT_IN_BATTLE_RE.search(combined_error)))
                         or err.code == ErrorCode.TIMEOUT
@@ -3519,15 +3761,19 @@ class MaaToolkit:
                     )
                 )
                 if not recoverable_failure:
-                    if err.code == ErrorCode.MAA_FAILED and not _is_copilot_pre_battle_failure(combined_error):
-                        if pid:
-                            self._record_copilot_failure(pid, err.error)
-                        if stage_code and not _is_resource_or_farm_stage(stage_code):
-                            sf = self._record_stage_failure(stage_code, clean_target, err.error)
-                            err.data["stage_fail_count"] = sf["fail_count"]
-                            err.data["stage_breaker_tripped"] = sf["tripped"]
-                            if sf["tripped"] and not err.hint:
-                                err.hint = _LEVELING_BREAKER_HINT
+                    if err.code == ErrorCode.MAA_FAILED:
+                        if is_formation_err:
+                            if pid:
+                                self._record_copilot_failure(pid, err.error)
+                        elif not _is_copilot_pre_battle_failure(combined_error):
+                            if pid:
+                                self._record_copilot_failure(pid, err.error)
+                            if stage_code and not _is_resource_or_farm_stage(stage_code):
+                                sf = self._record_stage_failure(stage_code, clean_target, err.error)
+                                err.data["stage_fail_count"] = sf["fail_count"]
+                                err.data["stage_breaker_tripped"] = sf["tripped"]
+                                if sf["tripped"] and not err.hint:
+                                    err.hint = _LEVELING_BREAKER_HINT
                     return err
 
             final_meta = self.resolve_copilot_stage(clean_target) or stage_meta
@@ -3560,6 +3806,8 @@ class MaaToolkit:
             post_img_b64 = _encode_frame_jpeg_b64(post_frame)
             if self._hud_parser is not None and post_hud is None and not watcher_stats.get("saw_defeat"):
                 if err is not None and not watcher_stats.get("deploy_stalled"):
+                    if pid and err.code in (ErrorCode.MAA_FAILED, ErrorCode.TIMEOUT):
+                        self._record_copilot_failure(pid, err.error)
                     return err
                 outcome = "loading_transition" if _is_nearly_black_frame(post_frame) else "post_capture_failed"
                 return _err(
@@ -3700,6 +3948,20 @@ class MaaToolkit:
 
             if post_hud is None or post_hud.sub_state != BattleSubState.VICTORY:
                 if err is not None:
+                    if pid and err.code in (ErrorCode.MAA_FAILED, ErrorCode.TIMEOUT):
+                        self._record_copilot_failure(pid, err.error)
+                    failed_code = final_code or stage_code
+                    if (
+                        err.code == ErrorCode.MAA_FAILED
+                        and failed_code
+                        and not _is_resource_or_farm_stage(failed_code)
+                        and battle_progress.get("max_kills") is not None
+                    ):
+                        sf = self._record_stage_failure(failed_code, clean_target, err.error)
+                        err.data["stage_fail_count"] = sf["fail_count"]
+                        err.data["stage_breaker_tripped"] = sf["tripped"]
+                        if sf["tripped"] and not err.hint:
+                            err.hint = _LEVELING_BREAKER_HINT
                     return err
                 if (
                     isinstance(self.runner, (PersistentMaaCoreBackend, MaaCliBackend))
@@ -3722,7 +3984,7 @@ class MaaToolkit:
                 except Exception:
                     route_doc = None
             max_life = int(route_doc.get("max_life") or 0) if isinstance(route_doc, dict) else 0
-            used_support = bool(int(support_usage or 0) > 0)
+            used_support = bool(support_plan["will_use_support"])
             if max_life == 1 and not used_support:
                 stars = 3
             elif post_frame is not None and self._hud_parser is not None:
@@ -3795,6 +4057,9 @@ class MaaToolkit:
                     "battle_outcome": post_hud.sub_state.value if post_hud is not None else "unknown",
                     "stars": stars,
                     "used_support": used_support,
+                    **({"support_unit_name": eff_support_name} if eff_support_name else {}),
+                    **({"user_additional": eff_user_additional} if eff_user_additional else {}),
+                    **({"auto_filler_reason": support_plan["auto_filler_reason"]} if support_plan["auto_filler_reason"] else {}),
                     "cleared_recorded": bool(final_code),
                     "auto_skipped_cutscenes": watcher_stats["skips"],
                     "battle_progress": battle_progress,
@@ -4095,19 +4360,33 @@ class MaaToolkit:
             latency_ms=_elapsed_ms(t0),
         )
 
-    def find_support_carry_copilot(self, stage: str) -> dict[str, Any] | None:
-        """Find best PRTS copilot matching a friend support carry or 1-missing support run."""
-        res = self.prts_search(stage=stage, limit=8, mode="normal", prefer_support=True)
+    def find_support_carry_copilots(self, stage: str, *, max_candidates: int = 2) -> list[dict[str, Any]]:
+        """Find ranked non-failed PRTS copilots matching a friend support carry or 1-missing support run."""
+        cap = max(1, int(max_candidates))
+        res = self.prts_search(stage=stage, limit=max(8, cap * 4), mode="normal", prefer_support=True)
         if not res.ok or not isinstance(res.data, dict):
-            return None
+            return []
+        out: list[dict[str, Any]] = []
+        seen_uris: set[str] = set()
         for cand in res.data.get("candidates") or ():
             if not isinstance(cand, dict) or cand.get("failed_recently") or cand.get("is_raid"):
                 continue
             if cand.get("fit_label") == "unmet_requirement":
                 continue
+            uri = str(cand.get("uri") or "").strip()
+            if not uri or uri in seen_uris:
+                continue
             if cand.get("matches_friend_support") or (cand.get("support_eligible") and int(cand.get("missing_count", 0) or 0) <= 1):
-                return cand
-        return None
+                seen_uris.add(uri)
+                out.append(cand)
+                if len(out) >= cap:
+                    break
+        return out
+
+    def find_support_carry_copilot(self, stage: str) -> dict[str, Any] | None:
+        """Find best PRTS copilot matching a friend support carry or 1-missing support run."""
+        cands = self.find_support_carry_copilots(stage, max_candidates=1)
+        return cands[0] if cands else None
 
     def maa_utility(self, action: str, theme: str = "默认", custom_task: str = "") -> ToolResult:
         """Run MAA built-in Custom utilities, SwitchTheme, stores, events, or authorized gacha."""

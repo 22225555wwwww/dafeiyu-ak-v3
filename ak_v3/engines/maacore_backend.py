@@ -75,10 +75,27 @@ _ERROR_DETAIL_KEYS: tuple[str, ...] = (
     "subtask",
     "task",
     "taskchain",
+    "why",
     "to_be_recognized",
     "reason",
     "message",
 )
+_NATIVE_ONLY_COPILOT_SWITCHES = frozenset({"--auto-nav", "--add-trust"})
+_NATIVE_ONLY_COPILOT_VALUES = frozenset({"--support-unit-name", "--user-additional"})
+
+
+def _strip_native_only_copilot_args(args: list[str]) -> list[str]:
+    """Strip MaaCore-native-only copilot flags before falling back to ``maa-cli``."""
+    out: list[str] = []
+    it = iter(args)
+    for token in it:
+        if token in _NATIVE_ONLY_COPILOT_SWITCHES:
+            continue
+        if token in _NATIVE_ONLY_COPILOT_VALUES:
+            next(it, None)
+            continue
+        out.append(token)
+    return out
 
 
 def _normalize_event_value(value: Any) -> str:
@@ -293,8 +310,8 @@ def _copilot_task(
     if file.suffix.lower() != ".json" or not file.is_file():
         return None
 
-    switches = {"--formation", "--batch", "-v", "--verbose", "--auto-nav"}
-    values = {"--raid", "--support-unit-usage", "--loop-times"}
+    switches = {"--formation", "--batch", "-v", "--verbose", "--auto-nav", "--add-trust"}
+    values = {"--raid", "--support-unit-usage", "--loop-times", "--support-unit-name", "--user-additional"}
     flags: dict[str, Any] = {}
     rest = iter(args[2:])
     for opt in rest:
@@ -311,11 +328,41 @@ def _copilot_task(
     if raid not in RAID_MODES or count <= 0 or support not in range(4):
         return None
 
+    formation_on = bool(flags.get("--formation"))
     params: dict[str, Any] = {
-        "formation": bool(flags.get("--formation")),
+        "formation": formation_on,
         "support_unit_usage": support,
         "use_sanity_potion": False,  # HARD INVARIANT
     }
+    support_name = str(flags.get("--support-unit-name", "") or "").strip()
+    if formation_on and support == 2 and support_name:
+        params["support_unit_name"] = support_name
+    if formation_on and flags.get("--add-trust"):
+        params["add_trust"] = True
+    raw_user_add = str(flags.get("--user-additional", "") or "").strip()
+    if formation_on and raw_user_add:
+        try:
+            parsed_add = json.loads(raw_user_add)
+        except ValueError:
+            return None
+        if not isinstance(parsed_add, list):
+            return None
+        cleaned_add: list[dict[str, Any]] = []
+        for row in parsed_add:
+            if not isinstance(row, dict):
+                continue
+            op_name = str(row.get("name") or "").strip()
+            if not op_name:
+                continue
+            try:
+                op_skill = int(row.get("skill", 0) or 0)
+            except (TypeError, ValueError):
+                op_skill = 0
+            if op_skill not in range(4):
+                op_skill = 0
+            cleaned_add.append({"name": op_name, "skill": op_skill})
+        if cleaned_add:
+            params["user_additional"] = cleaned_add
     if flags.get("--auto-nav") and count == 1:
         modes = [False, True] if raid == "both" else ([True] if raid == "raid" else [False])
         params["copilot_list"] = [{"filename": str(file), "is_raid": mode} for mode in modes]
@@ -376,7 +423,7 @@ class MaaCliBackend(MaaRunnerProtocol):
         self._cancelled.clear()
         if cancel_event is not None and cancel_event.is_set():
             return -9, "", "maa-cli cancelled"
-        cli_args = [a for a in args if a != "--auto-nav"]
+        cli_args = _strip_native_only_copilot_args(args)
         env = os.environ | {"MAA_CONFIG_DIR": str(self.config_dir)} | self.env_extra
         try:
             proc = subprocess.Popen(
@@ -793,7 +840,7 @@ class PersistentMaaCoreBackend(MaaRunnerProtocol):
             return -9, "", "MaaCore 作业已取消"
         with self._state_lock:
             self._mode, self._last_error = "cli_fallback", reason
-        cli_args = [a for a in args if a != "--auto-nav"]
+        cli_args = _strip_native_only_copilot_args(args)
         self._sync_nav_resource_for_cli()
         self._sync_cli_touch_pacing()
         self._sanitize_fallback_toml_stone(cli_args)

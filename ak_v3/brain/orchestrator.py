@@ -47,6 +47,7 @@ _RESOURCE_SHORTAGE_RE = re.compile(
 _NAV_FAILED_RE = re.compile(r"(未找到节点|未解锁|章节.*未|导航.*失败|无法直达)")
 _COPILOT_MISSING_RE = re.compile(r"(无适配.*作业|未找到.*作业|copilot_missing|没有可用作业)")
 _SANITY_EXHAUSTED_RE = re.compile(r"(理智不足|理智耗尽|out_of_sanity)")
+_RESOURCE_STAGE_PREFIX_RE = re.compile(r"^(?:LS|CE|AP|SK|CA|PR)-", re.IGNORECASE)
 _OPERATOR_RESOURCE_RETRY_DELAY = timedelta(hours=2)
 _VALID_CATEGORIES = {cat.value for cat in FailureCategory}
 _VALID_SUPPORT_MODES = frozenset({"auto", "prefer", "off"})
@@ -526,9 +527,8 @@ class FixedActionExecutor:
             return False
         if mode == "prefer":
             return True
-        get_friends = getattr(self.memory, "get_friend_supports", None)
-        friends = get_friends() if callable(get_friends) else []
-        if not friends:
+        # In "auto" mode, avoid support on farmable resource stages where support blocks auto-deploy unlock.
+        if _RESOURCE_STAGE_PREFIX_RE.match(stage.strip().upper()):
             return False
         sf_fn = getattr(self.maa_toolkit, "get_stage_failure_status", None)
         if callable(sf_fn):
@@ -539,6 +539,33 @@ class FixedActionExecutor:
                 pass
         danger_val = parse_danger_level(self._stage_danger_level(stage))
         return danger_val > 0 and (danger_val - self._compute_box_avg_level()) >= 8.0
+
+    def _find_support_candidates(self, stage: str, *, max_candidates: int = 2) -> list[dict[str, Any]]:
+        """Collect up to ``max_candidates`` ranked support-carry PRTS copilots (stub-safe)."""
+        multi_fn = getattr(self.maa_toolkit, "find_support_carry_copilots", None)
+        if callable(multi_fn):
+            try:
+                raw_multi = multi_fn(stage, max_candidates=max_candidates)
+            except TypeError:
+                try:
+                    raw_multi = multi_fn(stage)
+                except Exception:
+                    raw_multi = None
+            except Exception:
+                raw_multi = None
+            if isinstance(raw_multi, list):
+                valid = [c for c in raw_multi if isinstance(c, dict) and c.get("uri")]
+                if valid:
+                    return valid[:max_candidates]
+        single_fn = getattr(self.maa_toolkit, "find_support_carry_copilot", None)
+        if callable(single_fn):
+            try:
+                cand = single_fn(stage)
+            except Exception:
+                cand = None
+            if isinstance(cand, dict) and cand.get("uri"):
+                return [cand]
+        return []
 
     def _run_push_once(self, stage: str, *, allow_auto_planner: bool, support_mode: str = "auto", max_attempts: int = 3) -> ToolResult:
         # Break support-cleared 3★ deadlock: if a stage is 3★ cleared WITH support (normal_stars==3)
@@ -557,22 +584,53 @@ class FixedActionExecutor:
                 except Exception:
                     need_auto_deploy_replay = False
 
+        support_attempts: list[dict[str, Any]] = []
         if self._should_try_friend_support(stage, support_mode):
-            find_fn = getattr(self.maa_toolkit, "find_support_carry_copilot", None)
-            if callable(find_fn):
-                try:
-                    cand = find_fn(stage)
-                except Exception:
-                    cand = None
-                if isinstance(cand, dict) and cand.get("uri"):
-                    sup_res = self.maa_toolkit.maa_copilot(
-                        target=str(cand["uri"]),
-                        formation=True,
-                        support_usage=2,
-                        auto_navigate=True,
-                    )
-                    if sup_res.ok or sup_res.code in (ErrorCode.STAGE_ALREADY_CLEARED, ErrorCode.GUARD_HALTED):
-                        return sup_res
+            candidates = self._find_support_candidates(stage, max_candidates=2)
+            copilot_fn = self.maa_toolkit.maa_copilot
+            supports_named_kw = False
+            try:
+                sig = inspect.signature(copilot_fn)
+                supports_named_kw = "support_unit_name" in sig.parameters
+            except (TypeError, ValueError):
+                supports_named_kw = False
+            for cand in candidates:
+                uri = str(cand["uri"])
+                borrowed_op = str(cand.get("borrowed_operator") or "").strip()
+                if not borrowed_op:
+                    missing_ops = cand.get("missing_opers")
+                    if isinstance(missing_ops, list) and len(missing_ops) == 1:
+                        m0 = str(missing_ops[0] or "").strip()
+                        if m0 and not m0.startswith("组·"):
+                            borrowed_op = m0
+                copilot_kwargs: dict[str, Any] = {
+                    "target": uri,
+                    "formation": True,
+                    "support_usage": 2,
+                    "auto_navigate": True,
+                }
+                if borrowed_op and supports_named_kw:
+                    copilot_kwargs["support_unit_name"] = borrowed_op
+                sup_res = copilot_fn(**copilot_kwargs)
+                support_attempts.append(
+                    {
+                        "uri": uri,
+                        "title": str(cand.get("title") or "")[:60],
+                        "borrowed_operator": borrowed_op,
+                        "ok": sup_res.ok,
+                        "code": sup_res.code.value,
+                        "error": sup_res.error,
+                    }
+                )
+                if sup_res.ok or sup_res.code in (
+                    ErrorCode.STAGE_ALREADY_CLEARED,
+                    ErrorCode.GUARD_HALTED,
+                    ErrorCode.CANCELLED,
+                ):
+                    if isinstance(sup_res.data, dict):
+                        sup_res.data.setdefault("execution_source", "support_copilot")
+                        sup_res.data["support_attempts"] = support_attempts
+                    return sup_res
         if allow_auto_planner:
             auto_kwargs: dict[str, Any] = {
                 "stage_code": stage,
@@ -581,12 +639,24 @@ class FixedActionExecutor:
             }
             if need_auto_deploy_replay:
                 auto_kwargs["force_replay"] = True
-            return self.maa_toolkit.maa_auto_battle(**auto_kwargs)
+            auto_res = self.maa_toolkit.maa_auto_battle(**auto_kwargs)
+            if isinstance(auto_res.data, dict):
+                if support_attempts:
+                    auto_res.data["execution_source"] = "auto_planner_after_support_fallback"
+                    auto_res.data["support_attempts"] = support_attempts
+                    last_sup = support_attempts[-1]
+                    auto_res.data["support_fallback_reason"] = str(last_sup.get("error") or last_sup.get("code") or "")
+                else:
+                    auto_res.data.setdefault("execution_source", "auto_planner")
+            return auto_res
+        fail_data: dict[str, Any] = {"stage": stage, "failure_category": FailureCategory.COPILOT_MISSING.value}
+        if support_attempts:
+            fail_data["support_attempts"] = support_attempts
         return ToolResult(
             ok=False,
             code=ErrorCode.VERIFICATION_FAILED,
             error=f"关卡 {stage} 缺少可用作业且未允许自动排阵",
-            data={"stage": stage, "failure_category": FailureCategory.COPILOT_MISSING.value},
+            data=fail_data,
         )
 
     # ------------------------------------------------------------------
@@ -604,6 +674,7 @@ class FixedActionExecutor:
         emit_event: Callable[[RuntimeEvent], None] | None = None,
         set_job: Callable[[str], None] | None = None,
         bypass_breaker: bool = False,
+        breaker_key_override: str = "",
     ) -> tuple[ToolResult, MissionReport]:
         """Run one atomic fixed action with P0 guard, circuit breaker, and crash-safe reporting."""
         # P0 #1: Hard SafetyGuard check before touching the device.
@@ -641,7 +712,7 @@ class FixedActionExecutor:
             return res, rep
 
         # P0 #7: Consecutive identical failure circuit breaker (blocks 3rd blind retry, auto-expires via TTL).
-        breaker_key = f"{kind}:{target.upper()}"
+        breaker_key = breaker_key_override or f"{kind}:{target.upper()}"
         with self._lock:
             self._prune_expired_breakers_locked()
             streak = self._consecutive_fails.get(breaker_key, 0)
@@ -776,6 +847,11 @@ class FixedActionExecutor:
             if treated_as_ok:
                 self._consecutive_fails.pop(breaker_key, None)
                 self._consecutive_fail_ts.pop(breaker_key, None)
+                if kind == "push_stage":
+                    base_push_key = f"push_stage:{target.upper()}"
+                    for k in (base_push_key, f"{base_push_key}:PREFER"):
+                        self._consecutive_fails.pop(k, None)
+                        self._consecutive_fail_ts.pop(k, None)
                 # Progression actions unlock previously stuck actions across domains.
                 clear_prefixes: tuple[str, ...] = ()
                 if kind in ("farm_stage", "daily_routine"):
@@ -1093,17 +1169,24 @@ class FixedActionExecutor:
             total_val = (res.data or {}).get("enemies_total") if isinstance(res.data, dict) else None
             if total_val is None and isinstance(bp, dict):
                 total_val = bp.get("enemies_total")
-            attempts.append(
-                {
-                    "source": "maa_auto_battle" if allow_auto_planner else "maa_copilot",
-                    "ok": res.ok,
-                    "code": res.code.value,
-                    "error": res.error,
-                    "kills": kills_val,
-                    "enemies_total": total_val,
-                    "latency_ms": res.latency_ms,
-                }
-            )
+            actual_source = str(
+                (res.data or {}).get("execution_source")
+                if isinstance(res.data, dict)
+                else ""
+            ) or ("maa_auto_battle" if allow_auto_planner else "maa_copilot")
+            sup_log = (res.data or {}).get("support_attempts") if isinstance(res.data, dict) else None
+            attempt_entry: dict[str, Any] = {
+                "source": actual_source,
+                "ok": res.ok,
+                "code": res.code.value,
+                "error": res.error,
+                "kills": kills_val,
+                "enemies_total": total_val,
+                "latency_ms": res.latency_ms,
+            }
+            if isinstance(sup_log, list) and sup_log:
+                attempt_entry["support_attempts"] = sup_log
+            attempts.append(attempt_entry)
             if (
                 not res.ok
                 and (res.code == ErrorCode.MODAL_OBSTRUCTED or (isinstance(res.data, dict) and res.data.get("battle_outcome") == "modal_obstructed"))
@@ -1155,6 +1238,7 @@ class FixedActionExecutor:
             stop_event=stop_event,
             emit_event=emit_event,
             set_job=set_job,
+            breaker_key_override=f"push_stage:{code}:PREFER" if norm_support == "prefer" else "",
         )
 
     def execute_raise_operator(
