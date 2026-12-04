@@ -36,6 +36,9 @@ _STAGE_CODE_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9\-])(PR-[A-D]-[12]|TR-(?:S-)?\d{1,2}|[A-Z]{1,4}\d{0,2}-[A-Z]{0,3}\d{1,2}|\d{1,2}-\d{1,2})(?![A-Za-z0-9\-])",
     re.IGNORECASE,
 )
+_STAGE_DETAIL_3STAR_OCR_RE = re.compile(r"(?:三星获得|3星获得|三星通关|3星通关)")
+_STAGE_DETAIL_LOCKED_TOKENS: tuple[str, ...] = ("未解锁", "锁定", "无法使用代理")
+_STAGE_DETAIL_3STAR_NEG_TOKENS: tuple[str, ...] = ("未获得", "未达成", "未解锁", "锁定", "未三星", "非三星")
 
 # Standard 1280x720 Arknights UI resource bar ROIs (x1, y1, x2, y2).
 _TOP_RESOURCE_ROIS: dict[str, dict[str, tuple[int, int, int, int]]] = {
@@ -637,8 +640,9 @@ def harvest_stage_detail_auto_deploy(
     *,
     gamedata: Any,
     ledger: Any,
+    expected_stage: str = "",
 ) -> dict[str, Any] | None:
-    """Passively upgrade ``stage_facts`` to 3★/auto-deploy when ``STAGE_DETAIL`` shows enabled PRTS proxy."""
+    """Passively record 3★ clear (and auto-deploy when proxy is unlocked) from ``STAGE_DETAIL``."""
     if obs is None or gamedata is None or ledger is None:
         return None
     if str(getattr(obs, "scene", "") or "").strip().upper() != "STAGE_DETAIL":
@@ -652,22 +656,37 @@ def harvest_stage_detail_auto_deploy(
 
     ocr_lines = [str(ln or "").strip() for ln in (getattr(obs, "ocr_lines", ()) or ()) if str(ln or "").strip()]
     ocr_blob = " ".join(ocr_lines)
-    if any(tok in ocr_blob for tok in ("未解锁", "锁定", "无法使用代理")):
-        return None
-
     marks = list(getattr(obs, "marks", ()) or ())
-    has_proxy_on = any(
+
+    proxy_locked = any(tok in ocr_blob for tok in _STAGE_DETAIL_LOCKED_TOKENS)
+    has_proxy_on = (not proxy_locked) and any(
         str(getattr(m, "ui_class", "") or "") == "proxy_checkbox_on"
         and float(getattr(m, "confidence", 0.0) or 0.0) >= 0.72
         and not bool(getattr(m, "dimmed", False))
         for m in marks
     )
-    if not has_proxy_on:
+    has_proxy_off = (not proxy_locked) and any(
+        str(getattr(m, "ui_class", "") or "") == "proxy_checkbox_off"
+        and float(getattr(m, "confidence", 0.0) or 0.0) >= 0.72
+        and not bool(getattr(m, "dimmed", False))
+        for m in marks
+    )
+    has_3star_ocr = bool(_STAGE_DETAIL_3STAR_OCR_RE.search(ocr_blob)) and not any(
+        tok in ocr_blob for tok in _STAGE_DETAIL_3STAR_NEG_TOKENS
+    )
+    if not (has_proxy_on or has_proxy_off or has_3star_ocr):
         return None
 
+    auto_deploy_confirmed = has_proxy_on or has_proxy_off
     lookup_fn = getattr(gamedata, "lookup_stage", None)
     if not callable(lookup_fn):
         return None
+
+    def _valid_stage_code(token: str) -> str:
+        row = lookup_fn(str(token or "").strip().upper())
+        if isinstance(row, dict) and row.get("code") and not row.get("is_story_only") and not row.get("is_tutorial"):
+            return str(row["code"])
+        return ""
 
     stage_code = ""
     for m in marks:
@@ -678,24 +697,77 @@ def harvest_stage_detail_auto_deploy(
             continue
         match = _STAGE_CODE_TOKEN_RE.search(txt)
         if match:
-            row = lookup_fn(match.group(1).upper())
-            if isinstance(row, dict) and row.get("code") and not row.get("is_story_only") and not row.get("is_tutorial"):
-                stage_code = str(row["code"])
+            stage_code = _valid_stage_code(match.group(1))
+            if stage_code:
                 break
+
+    if not stage_code and expected_stage:
+        stage_code = _valid_stage_code(expected_stage)
+
+    if not stage_code:
+        found_codes: list[str] = []
+        for ln in ocr_lines:
+            for match in _STAGE_CODE_TOKEN_RE.finditer(ln):
+                cand = _valid_stage_code(match.group(1))
+                if cand and cand not in found_codes:
+                    found_codes.append(cand)
+        if len(found_codes) == 1:
+            stage_code = found_codes[0]
+
     if not stage_code:
         return None
 
     try:
         snap = ledger.read_snapshot()
-        if stage_code.upper() in {c.upper() for c in snap.auto_deploy_codes()}:
-            return None
-        return ledger.commit_stage_result(
-            stage_code=stage_code,
-            victory=True,
-            stars=3,
-            used_support=False,
-            is_drill=False,
-            source="stage_detail_auto_deploy",
-        )
+        already_auto = stage_code.upper() in {c.upper() for c in snap.auto_deploy_codes()}
+        already_3star = stage_code.upper() in {c.upper() for c in snap.verified_3star_codes()}
+
+        commit_res: dict[str, Any] | None = None
+        if (auto_deploy_confirmed and not already_auto) or (not auto_deploy_confirmed and not already_3star):
+            commit_res = ledger.commit_stage_result(
+                stage_code=stage_code,
+                victory=True,
+                stars=3,
+                used_support=(not auto_deploy_confirmed),
+                is_drill=False,
+                source=("stage_detail_auto_deploy" if auto_deploy_confirmed else "stage_detail_3star"),
+            )
+
+        advanced_to = ""
+        adj_fn = getattr(gamedata, "adjacent_main_stages", None)
+        if callable(adj_fn):
+            nxt = (adj_fn(stage_code) or {}).get("next")
+            if isinstance(nxt, dict) and nxt.get("code"):
+                nxt_code = str(nxt["code"])
+                nxt_order = int(nxt.get("main_order") or 0)
+                stage_row = lookup_fn(stage_code)
+                stage_order = int((stage_row or {}).get("main_order") or 0) if isinstance(stage_row, dict) else 0
+                cur_stage = str(snap.to_account_snapshot().current_main_stage or "").strip()
+                cur_row = lookup_fn(cur_stage) if cur_stage else None
+                cur_order = int((cur_row or {}).get("main_order") or 0) if isinstance(cur_row, dict) else 0
+                should_advance = bool(
+                    nxt_order > 0
+                    and (
+                        not cur_stage
+                        or cur_stage.upper() == stage_code.upper()
+                        or (cur_order > 0 and stage_order >= cur_order and nxt_order > cur_order)
+                    )
+                )
+                if should_advance:
+                    adv_res = ledger.commit_telemetry(
+                        current_main_stage=nxt_code,
+                        source="stage_detail_advance",
+                        confidence=0.88,
+                    )
+                    if isinstance(adv_res, dict) and adv_res.get("ok"):
+                        advanced_to = nxt_code
+
+        if commit_res is not None:
+            if advanced_to and isinstance(commit_res, dict):
+                commit_res = {**commit_res, "advanced_main_stage": advanced_to}
+            return commit_res
+        if advanced_to:
+            return {"ok": True, "stage_code": stage_code, "advanced_main_stage": advanced_to}
+        return None
     except Exception:
         return None

@@ -1863,3 +1863,234 @@ def test_stage_driven_dynamic_planner_and_support_escalation_chain(tmp_path: Pat
     assert res_esc.data["execution_source"] == "support_copilot_after_auto_defeat"
     assert res_esc.data["support_attempts"][0]["borrowed_operator"] == "娜仁图亚"
 
+
+def test_stage_clear_recording_post_story_reconcile_and_rescue_loop_fixes(tmp_path: Path) -> None:
+    """Cover all 5 chain breaks: STAGE_DETAIL harvest/gate, post-battle story settle, prereq backfill,
+    no friend-support escalation on modal_obstructed + rescue recent_actions reset, and TR-12 flush dedupe."""
+    gd = GameDataIndex(DATA_DIR)
+    guard = SafetyGuard(tmp_path / "guard.json")
+    skills_dir = REPO_ROOT / "skills"
+
+    # 1a) STAGE_DETAIL with proxy_checkbox_off records 2-4 3★ + auto_deploy and advances current_main_stage -> S2-5!
+    mem1 = CoalaMemory(tmp_path / "mem1", gamedata=gd)
+    mem1.update_snapshot(current_main_stage="2-4")
+    obs_24_off = _obs(
+        "STAGE_DETAIL",
+        conf=0.93,
+        ocr_lines=["2-4", "企鹅物流", "三星获得", "代理指挥", "开始行动"],
+        marks=[
+            UIMark(id=1, kind="text", text="2-4", cx=820, cy=120, box=(780, 100, 860, 140)),
+            UIMark(id=2, kind="icon", ui_class="proxy_checkbox_off", confidence=0.90, cx=1050, cy=560, box=(1030, 540, 1070, 580)),
+            UIMark(id=3, kind="text", text="开始行动", cx=1120, cy=650, box=(1030, 620, 1210, 680)),
+        ],
+    )
+    h1 = harvest_stage_detail_auto_deploy(obs_24_off, gamedata=gd, ledger=mem1.ledger)
+    assert h1 is not None and h1.get("ok") is True
+    assert "2-4" in mem1.ledger.read_snapshot().auto_deploy_codes()
+    assert mem1.read_ledger_snapshot().to_account_snapshot().current_main_stage == "S2-5"
+
+    # 1b) OCR-only「三星获得」(no proxy checkbox) records 2-5 as 3★ without fabricating auto_deploy,
+    #     and maa_copilot(force_replay=False) stops with STAGE_ALREADY_CLEARED while force_replay=True proceeds!
+    obs_25_ocr3 = _obs(
+        "STAGE_DETAIL",
+        conf=0.92,
+        ocr_lines=["2-5", "三星获得", "开始行动"],
+        marks=[
+            UIMark(id=1, kind="text", text="2-5", cx=820, cy=120, box=(780, 100, 860, 140)),
+            UIMark(id=2, kind="text", text="开始行动", cx=1120, cy=650, box=(1030, 620, 1210, 680)),
+        ],
+    )
+    h2 = harvest_stage_detail_auto_deploy(obs_25_ocr3, gamedata=gd, ledger=mem1.ledger)
+    assert h2 is not None and h2.get("ok") is True
+    snap1 = mem1.read_ledger_snapshot()
+    assert "2-5" in snap1.verified_3star_codes()
+    assert "2-5" not in snap1.auto_deploy_codes()  # P0 #4 preserved!
+
+    mem_gate = CoalaMemory(tmp_path / "mem_gate", gamedata=gd)
+    mem_gate.update_snapshot(current_main_stage="2-4")
+    job_24 = tmp_path / "job_24.json"
+    job_24.write_text(json.dumps({"stage_name": "main_02-04", "actions": []}), encoding="utf-8")
+    ctrl_gate = MagicMock()
+    ctrl_gate.external_maa_busy = False
+    ctrl_gate.screencap_bgr.return_value = _blank_frame(50)
+    perc_gate = MagicMock()
+    perc_gate.observe.return_value = obs_24_off
+    runner_gate = MagicMock()
+    runner_gate.run_cli.return_value = (0, "AllTasksCompleted", "")
+    hud_gate = MagicMock()
+    hud_gate.parse_hud.return_value = BattleHUDState(sub_state=BattleSubState.VICTORY)
+    hud_gate.detect_settlement_stars.return_value = 3
+    tk_gate = MaaToolkit(
+        ctrl=ctrl_gate,
+        runner=runner_gate,
+        memory=mem_gate,
+        guard=guard,
+        gamedata=gd,
+        device_lock=DeviceLock(tmp_path / "gate.lock"),
+        maa_config_dir=tmp_path / "cfg_gate",
+        perception=perc_gate,
+        hud_parser=hud_gate,
+        sleep_fn=lambda _: None,
+    )
+    blocked = tk_gate.maa_copilot(str(job_24), auto_navigate=False, force_replay=False)
+    assert blocked.ok is False and blocked.code == ErrorCode.STAGE_ALREADY_CLEARED
+    assert runner_gate.run_cli.call_count == 0
+    assert "2-4" in mem_gate.get_3star_cleared_stages()
+    assert mem_gate.get_snapshot().current_main_stage == "S2-5"
+    replayed = tk_gate.maa_copilot(str(job_24), auto_navigate=False, force_replay=True)
+    assert replayed.ok is True and runner_gate.run_cli.call_count == 1
+
+    # 2) Post-battle story cutscene after rc=0 Copilot skips story -> waits VICTORY -> records 2-4 3★ -> advances S2-5!
+    mem_story = CoalaMemory(tmp_path / "mem_story", gamedata=gd)
+    mem_story.update_snapshot(current_main_stage="2-4")
+    ctrl_story = MagicMock()
+    ctrl_story.external_maa_busy = False
+    ctrl_story.screencap_bgr.return_value = _blank_frame(60)
+    ctrl_story.tap.return_value = True
+    perc_story = MagicMock()
+    perc_story.observe.return_value = _obs(
+        "STAGE_DETAIL",
+        conf=0.92,
+        ocr_lines=["2-4", "开始行动"],
+        marks=[
+            UIMark(id=1, kind="text", text="2-4", cx=820, cy=120, box=(780, 100, 860, 140)),
+            UIMark(id=2, kind="text", text="开始行动", cx=1120, cy=650, box=(1030, 620, 1210, 680)),
+        ],
+    )
+    runner_story = MagicMock()
+    runner_story.run_cli.return_value = (0, "AllTasksCompleted", "")
+    hud_story = MagicMock()
+    hud_story.parse_hud.side_effect = [
+        BattleHUDState(sub_state=BattleSubState.MODAL_OBSTRUCTED, modal_reason="右上角存在跳过按钮"),
+        BattleHUDState(sub_state=BattleSubState.MODAL_OBSTRUCTED, modal_reason="画面存在跳过确认弹窗"),
+        BattleHUDState(sub_state=BattleSubState.VICTORY),
+    ]
+    hud_story.detect_settlement_stars.return_value = 3
+    tk_story = MaaToolkit(
+        ctrl=ctrl_story,
+        runner=runner_story,
+        memory=mem_story,
+        guard=guard,
+        gamedata=gd,
+        device_lock=DeviceLock(tmp_path / "story.lock"),
+        maa_config_dir=tmp_path / "cfg_story",
+        perception=perc_story,
+        hud_parser=hud_story,
+        sleep_fn=lambda _: None,
+    )
+    tk_story._detect_skip_confirm = MagicMock(side_effect=[None, (960, 560)])  # type: ignore[method-assign]
+    tk_story._detect_skip_button = MagicMock(side_effect=[(1184, 53), None])  # type: ignore[method-assign]
+    res_story = tk_story.maa_copilot(str(job_24), auto_navigate=False)
+    assert res_story.ok is True
+    assert res_story.data["cleared_recorded"] is True
+    assert res_story.data["auto_skipped_cutscenes"] >= 1
+    assert "2-4" in mem_story.get_3star_cleared_stages()
+    assert mem_story.get_snapshot().current_main_stage == "S2-5"
+    tapped_coords = [c.args[:2] for c in ctrl_story.tap.call_args_list]
+    assert (1184, 53) in tapped_coords and (960, 560) in tapped_coords
+
+    # 3) reconcile_main_stage("S2-5") backfills missing 2-4 / TR-12 / 2-3 / S2-4 without fabricating 3★/auto_deploy;
+    #    reconcile_main_stage("9-1") does not invent Chapter 8 clears.
+    mem_rec = CoalaMemory(tmp_path / "mem_rec", gamedata=gd)
+    mem_rec.ledger.commit_stage_result(stage_code="2-1", victory=True, stars=3, used_support=False, source="test")
+    rec_s25 = mem_rec.ledger.reconcile_main_stage("S2-5", source="hud_roi:home", reason="test_backfill")
+    assert rec_s25["ok"] is True
+    for req_code in ("2-4", "TR-12", "2-3", "S2-4"):
+        assert req_code in rec_s25["backfilled_stages"]
+    snap_rec = mem_rec.read_ledger_snapshot()
+    assert {"2-4", "TR-12", "2-3", "S2-4"}.issubset(snap_rec.cleared_stage_codes())
+    assert "2-4" not in snap_rec.verified_3star_codes()
+    assert "2-4" not in snap_rec.auto_deploy_codes()
+    assert "S2-5" not in snap_rec.cleared_stage_codes()
+
+    mem_rec9 = CoalaMemory(tmp_path / "mem_rec9", gamedata=gd)
+    rec_91 = mem_rec9.ledger.reconcile_main_stage("9-1", source="hud_roi:home", reason="test_ch9")
+    assert rec_91["ok"] is True and rec_91["backfilled_stages"] == []
+
+    # 4) Orchestrator does NOT escalate to friend support on modal_obstructed, and record_rescue_resolved resets loop cues!
+    mem_mod = CoalaMemory(tmp_path / "mem_mod", gamedata=gd)
+    mem_mod.save_box([{"name": "阿米娅", "own": True, "rarity": 5, "elite": 0, "level": 35}])
+    maa_mod = MagicMock()
+    maa_mod.get_stage_failure_status.return_value = {"fail_count": 0, "tripped": False}
+    maa_mod.maa_auto_battle.return_value = ToolResult(
+        ok=False,
+        code=ErrorCode.VERIFICATION_FAILED,
+        error="画面被剧情弹窗遮挡",
+        data={"battle_outcome": "modal_obstructed"},
+    )
+    state_mod = RuntimeState()
+    orch_mod = FixedActionExecutor(
+        maa_toolkit=maa_mod,
+        fast_skills=None,
+        ui_toolkit=MagicMock(),
+        system1_reflex=None,
+        memory=mem_mod,
+        guard=guard,
+        gamedata=gd,
+        state_getter=lambda: state_mod,
+        state_saver=lambda s: None,
+        lock=threading.RLock(),
+    )
+    res_mod, _ = orch_mod.execute_push_stage(stage="2-4", support_mode="auto")
+    assert res_mod.ok is False
+    maa_mod.find_support_carry_copilots.assert_not_called()
+    orch_mod.record_rescue_resolved("已退出剧情并回到干净地图")
+    assert orch_mod.recent_actions(1)[0]["kind"] == "visual_rescue"
+    assert orch_mod.recent_actions(1)[0]["ok"] is True
+    assert orch_mod.recent_actions(1)[0]["status"] == "completed"
+
+    # 5) Rescue _flush_rescue_victory_if_needed skips duplicate TR-12 writes/suffix when already 3★ auto-deploy cleared!
+    mem_dedupe = CoalaMemory(tmp_path / "mem_dedupe", gamedata=gd)
+    mem_dedupe.update_snapshot(current_main_stage="2-4")
+    mem_dedupe.ledger.commit_stage_result(stage_code="TR-12", victory=True, stars=3, used_support=False, source="test")
+    rev_before = mem_dedupe.read_ledger_snapshot().revision
+    ui_tk = MagicMock()
+    ui_tk.ui_observe.return_value = ToolResult(
+        ok=True,
+        code=ErrorCode.OK,
+        data={"scene": "VICTORY_3STAR", "scene_confidence": 0.95, "ocr_lines": ["TR-12", "行动结束"]},
+    )
+    ui_tk.ui_act.return_value = ToolResult(
+        ok=True,
+        code=ErrorCode.OK,
+        data={"scene": "STAGE_MAP", "scene_confidence": 0.92, "changed": True, "ocr_lines": ["2-4", "S2-5"]},
+    )
+    reg_dedupe = ToolRegistry(
+        ui_toolkit=ui_tk,
+        battle_engine=MagicMock(),
+        maa_toolkit=MagicMock(),
+        gamedata=gd,
+        memory=mem_dedupe,
+        guard=guard,
+        skills_dir=skills_dir,
+        fast_skills=MagicMock(),
+    )
+
+    def _tc_resp(calls: list[tuple[str, dict[str, Any]]]) -> Any:
+        tcs = [
+            SimpleNamespace(id=f"c_{i}", function=SimpleNamespace(name=n, arguments=json.dumps(a, ensure_ascii=False)))
+            for i, (n, a) in enumerate(calls)
+        ]
+        return SimpleNamespace(choices=[SimpleNamespace(finish_reason="tool_calls", message=SimpleNamespace(content="", tool_calls=tcs))])
+
+    llm_dedupe = MagicMock()
+    llm_dedupe.secrets_for_redaction.return_value = ()
+    llm_dedupe.complete.side_effect = [
+        _tc_resp([("ui_observe", {})]),
+        _tc_resp([("ui_act", {"actions": [{"type": "tap", "x": 640, "y": 400}]})]),
+        _tc_resp([("finish_cycle", {"outcome": "rescue_resolved", "summary": "点掉旧结算回到地图。"})]),
+    ]
+    agent_dedupe = DafeiyuReActAgent(
+        llm_client=llm_dedupe,
+        tools=reg_dedupe,
+        memory=mem_dedupe,
+        guard=guard,
+        gamedata=gd,
+        ui_toolkit=ui_tk,
+    )
+    res_dedupe = agent_dedupe.run_cycle(mode="rescue", rescue_reason="AwardBegin")
+    assert res_dedupe.outcome == "rescue_resolved"
+    assert "已自动补记" not in res_dedupe.summary
+    assert mem_dedupe.read_ledger_snapshot().revision == rev_before
+
+

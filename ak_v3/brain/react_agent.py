@@ -1370,12 +1370,59 @@ class DafeiyuReActAgent:
             if last_res is not None:
                 _track_rescue_victory_data(getattr(last_res, "data", None))
 
+        def _advance_main_stage_after_clear(stage_code: str) -> None:
+            adj_fn = getattr(self.gamedata, "adjacent_main_stages", None)
+            if not callable(adj_fn):
+                return
+            try:
+                nxt = (adj_fn(stage_code) or {}).get("next")
+                if isinstance(nxt, dict) and nxt.get("code"):
+                    nxt_code = str(nxt["code"])
+                    nxt_order = int(nxt.get("main_order") or 0)
+                    cur_stage = ""
+                    try:
+                        cur_stage = str(self.memory.get_snapshot().current_main_stage or "").strip()
+                    except Exception:
+                        cur_stage = ""
+                    cur_order = 0
+                    if cur_stage and hasattr(self.gamedata, "lookup_stage"):
+                        crow = self.gamedata.lookup_stage(cur_stage)
+                        if isinstance(crow, dict):
+                            cur_order = int(crow.get("main_order") or 0)
+                    if (not cur_stage or cur_order <= 0 or nxt_order >= cur_order) and cur_stage.upper() != nxt_code.upper():
+                        self.memory.update_snapshot(current_main_stage=nxt_code)
+            except Exception:
+                pass
+
         def _flush_rescue_victory_if_needed(base_summary: str) -> str:
             nonlocal recorded_clear_in_cycle
             if mode != "rescue" or not saw_victory_result or recorded_clear_in_cycle or not victory_stage_code:
                 return base_summary
             ledger = getattr(self.memory, "ledger", None)
             if ledger is not None:
+                try:
+                    lsnap = ledger.read_snapshot()
+                    existing = None
+                    target_up = victory_stage_code.strip().upper()
+                    for st_row in getattr(lsnap, "stages", {}).values():
+                        if (
+                            getattr(st_row, "mode", "normal") == "normal"
+                            and str(getattr(st_row, "stage_code", "") or "").strip().upper() == target_up
+                        ):
+                            existing = st_row
+                            break
+                    if existing is not None and getattr(existing, "status", "") == "cleared":
+                        prev_stars = getattr(existing, "normal_stars", None)
+                        has_same_or_better = prev_stars is not None and (
+                            victory_stars is None or int(prev_stars) >= int(victory_stars)
+                        )
+                        has_auto_if_needed = bool(getattr(existing, "auto_deploy_unlocked", False)) or victory_stars != 3
+                        if has_same_or_better and has_auto_if_needed:
+                            recorded_clear_in_cycle = True
+                            _advance_main_stage_after_clear(victory_stage_code)
+                            return base_summary
+                except Exception:
+                    pass
                 ledger.commit_stage_result(
                     stage_code=victory_stage_code,
                     victory=True,
@@ -1388,32 +1435,29 @@ class DafeiyuReActAgent:
                 if callable(getattr(ledger, "invalidate_depot", None)):
                     ledger.invalidate_depot(reason="rescue_victory")
             else:
+                try:
+                    cmap = self.memory.get_cleared_stages_map()
+                    prev_stars = None
+                    target_up = victory_stage_code.strip().upper()
+                    for k, v in (cmap or {}).items():
+                        if str(k or "").strip().upper() == target_up:
+                            prev_stars = int(v or 0)
+                            break
+                    if prev_stars is not None and (
+                        (victory_stars is None and target_up in {str(k).strip().upper() for k in cmap})
+                        or (victory_stars is not None and prev_stars >= int(victory_stars))
+                    ):
+                        recorded_clear_in_cycle = True
+                        _advance_main_stage_after_clear(victory_stage_code)
+                        return base_summary
+                except Exception:
+                    pass
                 self.memory.record_cleared_stage(
                     victory_stage_code,
                     stars=victory_stars if victory_stars is not None else 0,
                 )
             recorded_clear_in_cycle = True
-            adj_fn = getattr(self.gamedata, "adjacent_main_stages", None)
-            if callable(adj_fn):
-                try:
-                    nxt = (adj_fn(victory_stage_code) or {}).get("next")
-                    if isinstance(nxt, dict) and nxt.get("code"):
-                        nxt_code = str(nxt["code"])
-                        nxt_order = int(nxt.get("main_order") or 0)
-                        cur_stage = ""
-                        try:
-                            cur_stage = str(self.memory.get_snapshot().current_main_stage or "").strip()
-                        except Exception:
-                            cur_stage = ""
-                        cur_order = 0
-                        if cur_stage and hasattr(self.gamedata, "lookup_stage"):
-                            crow = self.gamedata.lookup_stage(cur_stage)
-                            if isinstance(crow, dict):
-                                cur_order = int(crow.get("main_order") or 0)
-                        if not cur_stage or cur_order <= 0 or nxt_order >= cur_order:
-                            self.memory.update_snapshot(current_main_stage=nxt_code)
-                except Exception:
-                    pass
+            _advance_main_stage_after_clear(victory_stage_code)
             star_txt = f"{victory_stars}★" if victory_stars is not None else "星数待核"
             return f"{base_summary}（已自动补记 {victory_stage_code} {star_txt} 通关）"
 

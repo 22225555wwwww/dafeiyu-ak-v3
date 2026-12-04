@@ -1836,8 +1836,43 @@ class AccountLedgerService:
 
         tail_ids = {str(s.get("stage_id") or "").strip() for s in tail if s.get("stage_id")}
         tail_codes = {_norm_stage_code(str(s.get("code") or "")) for s in tail if s.get("code")}
+
+        prereq_stages: list[dict[str, str]] = []
+        prereqs_fn = getattr(gd, "stage_unlock_prereqs", None) if gd is not None else None
+        lookup_fn = getattr(gd, "lookup_stage", None) if gd is not None else None
+        if callable(prereqs_fn) and callable(lookup_fn):
+            visited_prereqs: set[str] = {canonical.upper()}
+            queue_prereqs: list[str] = [canonical]
+            seen_ids: set[str] = set()
+            steps = 0
+            while queue_prereqs and steps < 300:
+                cur_q = queue_prereqs.pop(0)
+                steps += 1
+                try:
+                    raw_prereqs = list(prereqs_fn(cur_q) or ())
+                except Exception:
+                    raw_prereqs = []
+                for pcode in raw_prereqs:
+                    p_norm = _norm_stage_code(str(pcode or ""))
+                    if not p_norm or p_norm.upper() in visited_prereqs:
+                        continue
+                    visited_prereqs.add(p_norm.upper())
+                    queue_prereqs.append(p_norm)
+                    prow = lookup_fn(p_norm)
+                    if not isinstance(prow, dict) or prow.get("is_story_only"):
+                        continue
+                    psid = str(prow.get("stage_id") or "").strip()
+                    p_canon = _norm_stage_code(str(prow.get("code") or p_norm))
+                    if not psid or not p_canon or psid in seen_ids:
+                        continue
+                    if psid in tail_ids or p_canon in tail_codes:
+                        continue
+                    seen_ids.add(psid)
+                    prereq_stages.append({"stage_id": psid, "stage_code": p_canon})
+
         now_s = _utc_iso()
         retracted: list[str] = []
+        backfilled: list[str] = []
 
         with self._tx(write=True) as conn:
             ok, msg = self._check_epoch_and_idempotency(
@@ -1873,6 +1908,7 @@ class AccountLedgerService:
                 "SELECT stage_id, stage_code FROM stage_facts WHERE server = ? AND mode = 'normal'",
                 (server,),
             ).fetchall()
+            existing_ids: set[str] = set()
             for r in rows:
                 sid = str(r["stage_id"] or "").strip()
                 scode = _norm_stage_code(str(r["stage_code"] or ""))
@@ -1882,6 +1918,26 @@ class AccountLedgerService:
                         (server, sid),
                     )
                     retracted.append(str(r["stage_code"] or sid))
+                elif sid:
+                    existing_ids.add(sid)
+
+            for item in prereq_stages:
+                psid = item["stage_id"]
+                pcode = item["stage_code"]
+                if psid in existing_ids:
+                    continue
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO stage_facts(
+                        server, stage_id, mode, stage_code, status, normal_stars,
+                        used_support, auto_deploy_unlocked, challenge_cleared,
+                        first_clear_originite_claimed, run_id, source, verified_at, updated_revision
+                    ) VALUES (?, ?, 'normal', ?, 'cleared', NULL, 0, 0, 0, 1, '', 'reconcile_prereq_inferred', ?, ?)
+                    """,
+                    (server, psid, pcode, now_s, rev),
+                )
+                existing_ids.add(psid)
+                backfilled.append(pcode)
 
             self._audit(
                 conn,
@@ -1891,7 +1947,11 @@ class AccountLedgerService:
                 decision="committed",
                 reason=reason,
                 source=source,
-                payload={"current_main_stage": canonical, "retracted_stages": retracted},
+                payload={
+                    "current_main_stage": canonical,
+                    "retracted_stages": retracted,
+                    "backfilled_stages": backfilled,
+                },
             )
 
         self._mirror_legacy_snapshot()
@@ -1900,6 +1960,7 @@ class AccountLedgerService:
             "ok": True,
             "current_main_stage": canonical,
             "retracted_stages": retracted,
+            "backfilled_stages": backfilled,
             "revision": rev,
         }
 

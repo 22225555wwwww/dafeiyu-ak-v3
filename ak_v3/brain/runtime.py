@@ -1457,6 +1457,8 @@ class AutonomousRuntime:
                     ):
                         if hasattr(self.orchestrator, "reset_failure_breakers"):
                             self.orchestrator.reset_failure_breakers()
+                        if hasattr(self.orchestrator, "record_rescue_resolved"):
+                            self.orchestrator.record_rescue_resolved(outcome.summary)
                         if strategic_mode and rescue_streak < 3:
                             rescue_streak += 1
                             self._state = self._state.model_copy(

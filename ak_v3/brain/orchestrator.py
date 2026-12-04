@@ -290,6 +290,23 @@ class FixedActionExecutor:
         with self._lock:
             return list(self._recent_actions[-max(1, limit) :])
 
+    def record_rescue_resolved(self, summary: str = "") -> None:
+        """Record a resolved visual rescue in recent_actions so Strategic Mode does not re-trigger rescue loops."""
+        clean = str(summary or "视觉救场已完成，画面已恢复安全页").strip()[:120]
+        with self._lock:
+            self._recent_actions.append(
+                {
+                    "ts": _now_iso(),
+                    "kind": "visual_rescue",
+                    "target": "screen_recovery",
+                    "ok": True,
+                    "status": "completed",
+                    "category": "",
+                    "summary": clean,
+                }
+            )
+            self._recent_actions = self._recent_actions[-10:]
+
     def _prune_expired_breakers_locked(self) -> None:
         now_m = time.monotonic()
         expired = [
@@ -740,7 +757,7 @@ class FixedActionExecutor:
             if (
                 not auto_res.ok
                 and auto_res.code not in (ErrorCode.STAGE_ALREADY_CLEARED, ErrorCode.GUARD_HALTED, ErrorCode.CANCELLED)
-                and auto_outcome not in ("in_battle_running", "in_battle_paused")
+                and auto_outcome not in ("in_battle_running", "in_battle_paused", "modal_obstructed")
                 and not support_attempts
                 and self._can_use_friend_support(stage, norm_mode)
             ):

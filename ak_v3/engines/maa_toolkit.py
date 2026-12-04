@@ -1172,6 +1172,17 @@ class MaaToolkit:
             return cv2.resize(bgr, (SCREEN_WIDTH, SCREEN_HEIGHT), interpolation=cv2.INTER_AREA)
         return bgr
 
+    def _safe_ocr_crop(self, crop: np.ndarray) -> tuple[str, float]:
+        if self._ocr is None or not getattr(self._ocr, "ready", True) or crop.size == 0:
+            return "", 0.0
+        try:
+            res = self._ocr.recognize_crop(crop)
+            if isinstance(res, (tuple, list)) and len(res) == 2:
+                return str(res[0] or ""), float(res[1] or 0.0)
+        except Exception:
+            pass
+        return "", 0.0
+
     def _detect_skip_button(self, frame_720: np.ndarray) -> tuple[int, int] | None:
         self._ensure_skip_templates()
         x1, y1, x2, y2 = _SKIP_BTN_ROI
@@ -1196,8 +1207,8 @@ class MaaToolkit:
                     gray = cv2.cvtColor(ocr_crop, cv2.COLOR_BGR2GRAY)
                     if float(np.std(gray)) < 12.0 or float(np.mean(gray >= 180)) < 0.012:
                         return None
-                txt, conf = self._ocr.recognize_crop(ocr_crop)
-                if txt and float(conf) >= 0.50 and _SKIP_BTN_TEXT_RE.search(str(txt)):
+                txt, conf = self._safe_ocr_crop(ocr_crop)
+                if txt and conf >= 0.50 and _SKIP_BTN_TEXT_RE.search(txt):
                     return _SKIP_BTN_FALLBACK_XY
         return None
 
@@ -1219,13 +1230,12 @@ class MaaToolkit:
         if self._ocr is not None and getattr(self._ocr, "ready", True):
             bx1, by1, bx2, by2 = _SKIP_CONFIRM_BANNER_ROI
             banner = frame_720[by1:by2, bx1:bx2]
-            if banner.size > 0:
-                txt, conf = self._ocr.recognize_crop(banner)
-                if txt and float(conf) >= 0.45 and _SKIP_CONFIRM_TEXT_RE.search(str(txt)):
-                    inline_xy = _detect_inline_skip_confirm_xy(frame_720)
-                    if inline_xy is not None:
-                        return inline_xy
-                    return _SKIP_CONFIRM_FALLBACK_XY
+            txt, conf = self._safe_ocr_crop(banner)
+            if txt and conf >= 0.45 and _SKIP_CONFIRM_TEXT_RE.search(txt):
+                inline_xy = _detect_inline_skip_confirm_xy(frame_720)
+                if inline_xy is not None:
+                    return inline_xy
+                return _SKIP_CONFIRM_FALLBACK_XY
         return None
 
     def _watcher_tap(self, x: int, y: int) -> bool:
@@ -2132,7 +2142,46 @@ class MaaToolkit:
         detail["ov_scene"] = ov_scene
         detail["ov_scene_conf"] = ov_conf
         detail["back_xy"] = back_xy
+        detail["obs"] = obs
+        if detail.get("matches_expected"):
+            self._last_nav_detail = detail
         return detail
+
+    def _harvest_stage_detail_if_cleared(
+        self,
+        detail: dict[str, Any] | None,
+        expected_stage: str,
+        *,
+        force_replay: bool,
+        t0: float,
+        target: str,
+        stage_meta: dict[str, Any],
+    ) -> ToolResult | None:
+        if not detail or not detail.get("matches_expected") or not expected_stage:
+            return None
+        obs = detail.get("obs")
+        ledger = getattr(self.memory, "ledger", None)
+        if obs is not None and ledger is not None and self.gamedata is not None:
+            try:
+                from ak_v3.perception.account_hud import harvest_stage_detail_auto_deploy
+
+                harvest_stage_detail_auto_deploy(
+                    obs,
+                    gamedata=self.gamedata,
+                    ledger=ledger,
+                    expected_stage=expected_stage,
+                )
+            except Exception:
+                pass
+        if not force_replay and self.memory.is_stage_3star_cleared(expected_stage):
+            return _err(
+                ErrorCode.STAGE_ALREADY_CLEARED,
+                f"关卡 {expected_stage} 已三星通关（详情页现场核验）",
+                t0,
+                data={"target": target, "harvested_on_stage_detail": True, **stage_meta},
+                hint=_REPLAY_HINT,
+            )
+        return None
 
     def _inspect_stage_detail(self, frame: np.ndarray, expected_stage: str = "") -> dict[str, Any]:
         if self._perception is not None:
@@ -2546,6 +2595,7 @@ class MaaToolkit:
         attach_snapshot: bool = True,
     ) -> tuple[list[str], int | None, str, ToolResult | None]:
         """Run deterministic sequential ``GoTerminal -> Episode/Stage`` navigation inside DeviceLock."""
+        self._last_nav_detail = None
         task_names, resolved_ep, map_search_needed, plan_err = self._plan_stage_nav(stage_code, t0)
         if plan_err is not None:
             return task_names, resolved_ep, "", plan_err
@@ -3615,6 +3665,24 @@ class MaaToolkit:
         non_battle_streak = 0
         modal_streak = 0
         zero_hp_streak = 0
+        story_skip_acted = False
+        _story_reason_prefixes = ("右上角存在跳过", "画面存在对话", "底部存在剧情")
+
+        if post_hud.sub_state == BattleSubState.MODAL_OBSTRUCTED and post_frame is not None:
+            f0 = self._normalize_720(post_frame)
+            cfm0 = self._detect_skip_confirm(f0)
+            if cfm0 is not None:
+                self._watcher_tap(*cfm0)
+                watcher_stats["skips"] = int(watcher_stats.get("skips", 0)) + 1
+                story_skip_acted = True
+            else:
+                skp0 = self._detect_skip_button(f0)
+                if skp0 is not None:
+                    self._watcher_tap(*skp0)
+                    story_skip_acted = True
+                elif str(getattr(post_hud, "modal_reason", "") or "").startswith(_story_reason_prefixes):
+                    self._watcher_tap(640, 400)
+                    story_skip_acted = True
 
         for _ in range(max_polls):
             if (time.monotonic() - start_t) >= max_wait_s:
@@ -3691,24 +3759,34 @@ class MaaToolkit:
             if confirm_xy is not None:
                 self._watcher_tap(*confirm_xy)
                 watcher_stats["skips"] = int(watcher_stats.get("skips", 0)) + 1
+                story_skip_acted = True
                 modal_streak = 0
                 non_battle_streak = 0
                 continue
             skip_xy = self._detect_skip_button(frame_720)
             if skip_xy is not None:
                 self._watcher_tap(*skip_xy)
+                story_skip_acted = True
                 modal_streak = 0
                 non_battle_streak = 0
                 continue
 
             if hud.sub_state == BattleSubState.MODAL_OBSTRUCTED:
                 modal_streak += 1
-                if modal_streak >= 4:
+                if (
+                    story_skip_acted
+                    and modal_streak in (2, 4)
+                    and str(getattr(hud, "modal_reason", "") or "").startswith(_story_reason_prefixes)
+                ):
+                    self._watcher_tap(640, 400)
+                max_modal = 6 if story_skip_acted else 4
+                if modal_streak >= max_modal:
                     return cur_frame, cur_hud, False
                 continue
 
             non_battle_streak += 1
-            if non_battle_streak >= 6:
+            max_non_battle = 8 if story_skip_acted else 6
+            if non_battle_streak >= max_non_battle:
                 return cur_frame, cur_hud, False
 
         return cur_frame, cur_hud, False
@@ -3818,18 +3896,51 @@ class MaaToolkit:
                 if use_auto_nav:
                     if cur_frame is None:
                         return _err(ErrorCode.DEVICE_DISCONNECTED, "无法截屏确认关卡详情，已停止进入作战", t0)
-                    if not (cur_detail and cur_detail["matches_expected"]):
+                    if cur_detail and cur_detail["matches_expected"]:
+                        early_cleared = self._harvest_stage_detail_if_cleared(
+                            cur_detail,
+                            stage_code,
+                            force_replay=force_replay,
+                            t0=t0,
+                            target=clean_target,
+                            stage_meta=stage_meta,
+                        )
+                        if early_cleared is not None:
+                            return early_cleared
+                    else:
                         _, _, nav_status, nav_err = self._navigate_to_stage_locked(stage_code, t0, attach_snapshot=True)
                         if nav_err is not None:
                             return nav_err
-                        if nav_status != "opened_stage_detail":
+                        if nav_status == "opened_stage_detail":
+                            early_cleared = self._harvest_stage_detail_if_cleared(
+                                getattr(self, "_last_nav_detail", None),
+                                stage_code,
+                                force_replay=force_replay,
+                                t0=t0,
+                                target=clean_target,
+                                stage_meta=stage_meta,
+                            )
+                            if early_cleared is not None:
+                                return early_cleared
+                        else:
                             post_frame = self._screencap_fresh(allow_stale=False)
                             post_detail = (
                                 self._inspect_stage_detail(post_frame, stage_code)
                                 if post_frame is not None
                                 else {"matches_expected": False, "mismatch": False, "drawer_stage": ""}
                             )
-                            if not post_detail["matches_expected"]:
+                            if post_detail["matches_expected"]:
+                                early_cleared = self._harvest_stage_detail_if_cleared(
+                                    post_detail,
+                                    stage_code,
+                                    force_replay=force_replay,
+                                    t0=t0,
+                                    target=clean_target,
+                                    stage_meta=stage_meta,
+                                )
+                                if early_cleared is not None:
+                                    return early_cleared
+                            else:
                                 snap_data, img_b64, safety_err = self._post_nav_snapshot(t0)
                                 if safety_err is not None:
                                     return safety_err
@@ -3874,6 +3985,17 @@ class MaaToolkit:
                         t0,
                         image_b64=_encode_frame_jpeg_b64(cur_frame),
                     )
+                elif cur_detail and cur_detail["matches_expected"]:
+                    early_cleared = self._harvest_stage_detail_if_cleared(
+                        cur_detail,
+                        stage_code,
+                        force_replay=force_replay,
+                        t0=t0,
+                        target=clean_target,
+                        stage_meta=stage_meta,
+                    )
+                    if early_cleared is not None:
+                        return early_cleared
 
             self._sanitize_maa_avatar_cache()
 
@@ -3968,11 +4090,26 @@ class MaaToolkit:
                     if (weak_modal or transitional_ui) and not watcher_stats.get("saw_defeat"):
                         continue
                 break
+            is_live_combat = bool(
+                post_hud is not None
+                and post_hud.sub_state == BattleSubState.FREE_COMBAT
+                and not post_hud.paused
+            )
+            is_post_battle_story = False
+            if post_hud is not None and post_hud.sub_state == BattleSubState.MODAL_OBSTRUCTED:
+                m_reason = str(getattr(post_hud, "modal_reason", "") or "")
+                if m_reason.startswith(("右上角存在跳过", "画面存在对话", "底部存在剧情")):
+                    is_post_battle_story = True
+                elif post_frame is not None:
+                    f720_post = self._normalize_720(post_frame)
+                    is_post_battle_story = bool(
+                        self._detect_skip_confirm(f720_post) is not None
+                        or self._detect_skip_button(f720_post) is not None
+                    )
             if (
                 err is None
                 and post_hud is not None
-                and post_hud.sub_state == BattleSubState.FREE_COMBAT
-                and not post_hud.paused
+                and (is_live_combat or is_post_battle_story)
                 and not watcher_stats.get("deploy_stalled")
                 and not watcher_stats.get("saw_defeat")
             ):
