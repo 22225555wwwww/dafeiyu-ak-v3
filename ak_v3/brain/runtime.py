@@ -383,6 +383,9 @@ class AutonomousRuntime:
         set_stop = getattr(battle_engine, "set_stop_checker", None)
         if callable(set_stop):
             set_stop(lambda: self._stop_event.is_set())
+        set_maa_stop = getattr(maa_toolkit, "set_stop_checker", None)
+        if callable(set_maa_stop):
+            set_maa_stop(lambda: self._stop_event.is_set())
 
         self._daily_thread = threading.Thread(
             target=self._daily_scheduler_loop,

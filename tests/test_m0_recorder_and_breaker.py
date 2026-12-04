@@ -263,35 +263,36 @@ def test_stage_failure_circuit_breaker_trips_blocks_retries_and_resets_on_levelu
     assert r1.data["stage_fail_count"] == 1
     assert r1.data["stage_breaker_tripped"] is False
 
-    # 2nd defeat even with a DIFFERENT PRTS copilot -> fail_count=2, breaker TRIPS!
+    # 2nd defeat even with a DIFFERENT PRTS copilot -> fail_count=2, soft advisory tripped=True!
     r2 = toolkit.maa_copilot("prts://1002", auto_navigate=False)
     assert r2.ok is False
     assert r2.data["stage_fail_count"] == 2
     assert r2.data["stage_breaker_tripped"] is True
-    assert "补练度" in r2.hint
+    assert "提升主力练度" in r2.hint or "助战" in r2.hint
 
-    # 3rd attempt on 1-3 with another PRTS copilot -> blocked immediately WITHOUT calling runner.run_cli!
+    # 3rd attempt on 1-3 -> soft advisory ONLY, NEVER hard-refuses execution (runner.run_cli IS called)!
     calls_before = runner.run_cli.call_count
     r3 = toolkit.maa_copilot("prts://1003", auto_navigate=False)
     assert r3.ok is False
     assert r3.code == ErrorCode.VERIFICATION_FAILED
     assert r3.data["stage_breaker_tripped"] is True
-    assert runner.run_cli.call_count == calls_before
+    assert r3.data["stage_fail_count"] == 3
+    assert runner.run_cli.call_count == calls_before + 1
 
-    # prts_search surfaces tripped state; system prompt surfaces leveling guidance.
+    # prts_search surfaces advisory state; system prompt surfaces soft leveling/support guidance.
     monkeypatch.setattr(toolkit, "_query_prts", lambda *args, **kwargs: [])
     search_res = toolkit.prts_search("1-3")
     assert search_res.ok is True
     assert search_res.data["stage_breaker_tripped"] is True
-    assert search_res.data["stage_fail_count"] == 2
-    assert "补练度" in search_res.data["training_required_hint"]
+    assert search_res.data["stage_fail_count"] == 3
+    assert "仅建议、不拦截指令" in search_res.data["training_required_hint"]
 
     fake_tools = MagicMock()
     fake_tools.maa_toolkit = toolkit
     fake_tools.list_skills.return_value = []
     agent = DafeiyuReActAgent(MagicMock(), fake_tools, mem, _safe_guard_mock(), GameDataIndex(DATA_DIR))
     sys_prompt = agent._build_system_prompt()
-    assert "卡关熔断：先拉练度再推图" in sys_prompt
+    assert "近期卡关提示" in sys_prompt
     assert "1-3" in sys_prompt
 
     # Leveling up Box resets circuit-breaker automatically!

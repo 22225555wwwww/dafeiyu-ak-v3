@@ -122,13 +122,14 @@ def test_p0_guardrails_end_to_end(tmp_path: Path) -> None:
     assert r_short.data["exp_short"] > 0 and r_short.data["lmd_short"] > 0
     assert fast.fast_levelup_operator.call_count == 0
 
-    # P0 #7: Consecutive identical failure circuit breaker blocks 3rd blind retry.
+    # P0 #7: Consecutive failures surface soft advisory counts without hard-refusing execution.
     r_p1 = reg.dispatch("push_stage", {"stage": "2-7"})
     r_p2 = reg.dispatch("push_stage", {"stage": "2-7"})
     r_p3 = reg.dispatch("push_stage", {"stage": "2-7"})
     assert r_p1.ok is False and r_p2.ok is False and r_p3.ok is False
-    assert r_p3.data.get("consecutive_failure_limit") is True
-    assert maa.maa_auto_battle.call_count == 2  # 3rd retry blocked before touching game!
+    assert r_p3.data.get("consecutive_failure_advisory") is True
+    assert r_p3.data.get("consecutive_fail_count") == 3
+    assert maa.maa_auto_battle.call_count == 3  # Never hard-blocks retries!
 
 
 def test_static_prefix_cache_and_stage_auto_kb_attachment(tmp_path: Path) -> None:

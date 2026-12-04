@@ -674,10 +674,15 @@ class ToolRegistry:
                 ),
                 _fn_tool(
                     "push_stage",
-                    "单关推进未通关的主线、教学关、资源关首通或活动关（自动走 PRTS 作业 / 离线排阵，支持借好友助战破局）。",
+                    "单关推进未通关的主线、教学关、资源关首通或活动关（自动走 PRTS 作业 / 离线排阵，支持借好友助战破局；如博士要求顺带编入指定干员，传 extra_operators）。",
                     {
                         "stage": {"type": "string", "description": "目标关卡代号，如 1-10 / 2-7 / LS-4"},
                         "support_mode": {"type": "string", "enum": ["auto", "prefer", "off"], "default": "auto"},
+                        "extra_operators": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "可选：额外指定要编入队伍的自有干员名列表（如 ['银灰']），透传给 MAA 快捷编队 user_additional。",
+                        },
                     },
                     required=["stage"],
                 ),
@@ -1119,13 +1124,25 @@ class ToolRegistry:
             stage = str(args.get("stage") or "").strip()
             if not stage:
                 raise ValueError("push_stage 需要非空 stage 关卡代号")
-            res, _ = self.mission_enqueuer.execute_push_stage(
-                stage=stage,
-                support_mode=str(args.get("support_mode") or "auto").strip().lower() or "auto",
-                allow_auto_planner=bool(args.get("allow_auto_planner", True)),
-                stop_event=stop_event,
-                emit_event=emit_event,
-            )
+            raw_extra = args.get("extra_operators")
+            extra_ops = [str(x).strip() for x in raw_extra if str(x).strip()] if isinstance(raw_extra, list) else []
+            push_kwargs: dict[str, Any] = {
+                "stage": stage,
+                "support_mode": str(args.get("support_mode") or "auto").strip().lower() or "auto",
+                "allow_auto_planner": bool(args.get("allow_auto_planner", True)),
+                "stop_event": stop_event,
+                "emit_event": emit_event,
+            }
+            if extra_ops:
+                try:
+                    sig = inspect.signature(self.mission_enqueuer.execute_push_stage)
+                    if "extra_operators" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        push_kwargs["extra_operators"] = extra_ops
+                except (TypeError, ValueError):
+                    push_kwargs["extra_operators"] = extra_ops
+            res, _ = self.mission_enqueuer.execute_push_stage(**push_kwargs)
             return res
 
         if name == "raise_operator":

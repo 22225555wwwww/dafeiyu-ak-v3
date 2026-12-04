@@ -165,12 +165,21 @@ def classify_failure(
         )
     if (
         result.code in (ErrorCode.MODAL_OBSTRUCTED, ErrorCode.DEVICE_BUSY, ErrorCode.DEVICE_DISCONNECTED)
-        or outcome in {"modal_obstructed", "deploy_stalled", "settlement_stuck", "loading_transition", "post_capture_failed", "unverified"}
+        or outcome in {
+            "modal_obstructed",
+            "deploy_stalled",
+            "settlement_stuck",
+            "loading_transition",
+            "post_capture_failed",
+            "unverified",
+            "in_battle_running",
+            "in_battle_paused",
+        }
         or (not outcome and ("遮挡" in error_text or "未知界面" in error_text))
     ):
         return (
             FailureCategory.UNKNOWN_UI_STUCK.value,
-            "本地执行遇到界面阻塞，建议调用 visual_rescue 视觉接管脱困",
+            "本地执行遇到界面阻塞或战局未结算，建议调用 visual_rescue 视觉查看并接管",
         )
 
     if _ELITE_CAP_RE.search(error_text or combined_text):
@@ -212,7 +221,7 @@ def classify_failure(
     if attribution in ("late_defeat", "late_pressure_or_unknown"):
         return FailureCategory.COMBAT_LATE_DEFEAT.value, "尾波高压惜败，建议略微提升核心输出或借好友助战"
     if attribution in ("mid_defeat", "mid_collapse") or outcome == "defeat" or bool(data.get("stage_breaker_tripped")):
-        return FailureCategory.COMBAT_MID_DEFEAT.value, "作战战败或已触发防死磕熔断，停止硬凹并优先提升核心练度/借好友助战"
+        return FailureCategory.COMBAT_MID_DEFEAT.value, "作战战败（可尝试借好友强力助战、换阵容或提升核心练度）"
 
     if _RESOURCE_SHORTAGE_RE.search(error_text):
         if kind == "raise_operator" and not _SANITY_EXHAUSTED_RE.search(error_text):
@@ -567,12 +576,21 @@ class FixedActionExecutor:
                 return [cand]
         return []
 
-    def _run_push_once(self, stage: str, *, allow_auto_planner: bool, support_mode: str = "auto", max_attempts: int = 3) -> ToolResult:
+    def _run_push_once(
+        self,
+        stage: str,
+        *,
+        allow_auto_planner: bool,
+        support_mode: str = "auto",
+        max_attempts: int = 3,
+        extra_operators: Sequence[str] | None = None,
+    ) -> ToolResult:
         # Break support-cleared 3★ deadlock: if a stage is 3★ cleared WITH support (normal_stars==3)
         # but auto_deploy_unlocked==0, support_mode=="off" must pass force_replay=True so maa_auto_battle
         # replays without support instead of returning STAGE_ALREADY_CLEARED!
         need_auto_deploy_replay = False
-        if str(support_mode or "").strip().lower() == "off":
+        norm_mode = str(support_mode or "auto").strip().lower()
+        if norm_mode == "off":
             read_ledger_fn = getattr(self.memory, "read_ledger_snapshot", None)
             if callable(read_ledger_fn):
                 try:
@@ -584,16 +602,28 @@ class FixedActionExecutor:
                 except Exception:
                     need_auto_deploy_replay = False
 
+        extra_user_add: list[dict[str, Any]] = []
+        seen_extra: set[str] = set()
+        for raw_op in extra_operators or ():
+            name = str(raw_op or "").strip()
+            if name and name not in seen_extra:
+                seen_extra.add(name)
+                extra_user_add.append({"name": name, "skill": 0})
+
         support_attempts: list[dict[str, Any]] = []
-        if self._should_try_friend_support(stage, support_mode):
+        last_sup_res: ToolResult | None = None
+        if self._should_try_friend_support(stage, norm_mode):
             candidates = self._find_support_candidates(stage, max_candidates=2)
             copilot_fn = self.maa_toolkit.maa_copilot
             supports_named_kw = False
+            supports_user_add_kw = False
             try:
                 sig = inspect.signature(copilot_fn)
                 supports_named_kw = "support_unit_name" in sig.parameters
+                supports_user_add_kw = "user_additional" in sig.parameters
             except (TypeError, ValueError):
                 supports_named_kw = False
+                supports_user_add_kw = False
             for cand in candidates:
                 uri = str(cand["uri"])
                 borrowed_op = str(cand.get("borrowed_operator") or "").strip()
@@ -611,7 +641,13 @@ class FixedActionExecutor:
                 }
                 if borrowed_op and supports_named_kw:
                     copilot_kwargs["support_unit_name"] = borrowed_op
+                if extra_user_add and supports_user_add_kw:
+                    copilot_kwargs["user_additional"] = [
+                        row for row in extra_user_add if row["name"] != borrowed_op
+                    ]
                 sup_res = copilot_fn(**copilot_kwargs)
+                last_sup_res = sup_res
+                sup_outcome = str((sup_res.data or {}).get("battle_outcome") or "") if isinstance(sup_res.data, dict) else ""
                 support_attempts.append(
                     {
                         "uri": uri,
@@ -619,18 +655,32 @@ class FixedActionExecutor:
                         "borrowed_operator": borrowed_op,
                         "ok": sup_res.ok,
                         "code": sup_res.code.value,
+                        "battle_outcome": sup_outcome,
                         "error": sup_res.error,
                     }
                 )
-                if sup_res.ok or sup_res.code in (
-                    ErrorCode.STAGE_ALREADY_CLEARED,
-                    ErrorCode.GUARD_HALTED,
-                    ErrorCode.CANCELLED,
+                if (
+                    sup_res.ok
+                    or sup_res.code in (
+                        ErrorCode.STAGE_ALREADY_CLEARED,
+                        ErrorCode.GUARD_HALTED,
+                        ErrorCode.CANCELLED,
+                    )
+                    or sup_outcome in ("in_battle_running", "in_battle_paused")
                 ):
                     if isinstance(sup_res.data, dict):
                         sup_res.data.setdefault("execution_source", "support_copilot")
                         sup_res.data["support_attempts"] = support_attempts
                     return sup_res
+
+        # When support_mode=="prefer" and support copilots were actually attempted, return the honest
+        # support result instead of silently falling through to 0-support auto_battle and masking it.
+        if norm_mode == "prefer" and last_sup_res is not None:
+            if isinstance(last_sup_res.data, dict):
+                last_sup_res.data.setdefault("execution_source", "support_copilot")
+                last_sup_res.data["support_attempts"] = support_attempts
+            return last_sup_res
+
         if allow_auto_planner:
             auto_kwargs: dict[str, Any] = {
                 "stage_code": stage,
@@ -711,33 +761,11 @@ class FixedActionExecutor:
             )
             return res, rep
 
-        # P0 #7: Consecutive identical failure circuit breaker (blocks 3rd blind retry, auto-expires via TTL).
+        # Track consecutive failures purely as a soft advisory signal (never hard-refuse execution).
         breaker_key = breaker_key_override or f"{kind}:{target.upper()}"
         with self._lock:
             self._prune_expired_breakers_locked()
-            streak = self._consecutive_fails.get(breaker_key, 0)
-        if not bypass_breaker and streak >= 2:
-            err_msg = (
-                f"连续失败熔断：{kind}({target}) 已连续失败 {streak} 次，严禁第 {streak + 1} 次原样硬试！"
-                "请立即换路（先领奖凑抽/扫已三星资源本/借好友助战/查知识库与攻略/调用 visual_rescue 或休眠）。"
-            )
-            res = ToolResult(
-                ok=False,
-                code=ErrorCode.VERIFICATION_FAILED,
-                error=err_msg,
-                data={"consecutive_failure_limit": True, "fail_count": streak, "action": kind, "target": target},
-                hint="CONSECUTIVE_FAILURE_LIMIT：必须更换策略或目标。",
-            )
-            rep = MissionReport(
-                mission_id=_new_mission_id(),
-                kind=kind,
-                target=target,
-                status="failed",
-                failure_category=FailureCategory.COMBAT_MID_DEFEAT.value if kind == "push_stage" else FailureCategory.UNKNOWN_UI_STUCK.value,
-                summary=err_msg,
-                timestamp=_now_iso(),
-            )
-            return res, rep
+            prior_streak = self._consecutive_fails.get(breaker_key, 0)
 
         # Single active slot in RuntimeState.mission_queue for clean WebUI display (NO multi-step backlog).
         item = MissionItem(
@@ -953,6 +981,12 @@ class FixedActionExecutor:
         # Attach structured report metadata to ToolResult so the Brain sees exact truth immediately.
         enriched_data = dict(res.data) if isinstance(res.data, dict) else {}
         enriched_data["mission_status"] = report.status
+        if not treated_as_ok:
+            cur_streak = self._consecutive_fails.get(breaker_key, prior_streak)
+            if cur_streak > 0:
+                enriched_data["consecutive_fail_count"] = cur_streak
+            if cur_streak >= 2:
+                enriched_data["consecutive_failure_advisory"] = True
         if report.failure_category:
             enriched_data.setdefault("failure_category", report.failure_category)
         if report.suggested_next and not res.hint:
@@ -1147,6 +1181,7 @@ class FixedActionExecutor:
         stage: str,
         support_mode: str = "auto",
         allow_auto_planner: bool = True,
+        extra_operators: Sequence[str] | None = None,
         stop_event: threading.Event | None = None,
         emit_event: Callable[[RuntimeEvent], None] | None = None,
         set_job: Callable[[str], None] | None = None,
@@ -1156,11 +1191,16 @@ class FixedActionExecutor:
         norm_support = str(support_mode or "auto").strip().lower()
         if norm_support not in _VALID_SUPPORT_MODES:
             norm_support = "auto"
+        clean_extra = [str(op).strip() for op in (extra_operators or ()) if str(op).strip()]
 
         def _run() -> tuple[ToolResult, list[dict[str, Any]]]:
             attempts: list[dict[str, Any]] = []
             res = self._run_push_once(
-                code, allow_auto_planner=allow_auto_planner, support_mode=norm_support, max_attempts=3
+                code,
+                allow_auto_planner=allow_auto_planner,
+                support_mode=norm_support,
+                max_attempts=3,
+                extra_operators=clean_extra,
             )
             bp = (res.data or {}).get("battle_progress") if isinstance(res.data, dict) else None
             kills_val = (res.data or {}).get("kills") if isinstance(res.data, dict) else None
@@ -1221,7 +1261,11 @@ class FixedActionExecutor:
                     if not getattr(burst, "any_changed", False):
                         break
                     res = self._run_push_once(
-                        code, allow_auto_planner=allow_auto_planner, support_mode=norm_support, max_attempts=2
+                        code,
+                        allow_auto_planner=allow_auto_planner,
+                        support_mode=norm_support,
+                        max_attempts=2,
+                        extra_operators=clean_extra,
                     )
                     attempts.append({"source": "reflex_retry", "ok": res.ok, "code": res.code.value, "error": res.error})
                     if res.ok or res.code != ErrorCode.MODAL_OBSTRUCTED:
@@ -1233,7 +1277,12 @@ class FixedActionExecutor:
         return self._run_single_action(
             kind="push_stage",
             target=code,
-            params={"stage": code, "support_mode": norm_support, "allow_auto_planner": allow_auto_planner},
+            params={
+                "stage": code,
+                "support_mode": norm_support,
+                "allow_auto_planner": allow_auto_planner,
+                **({"extra_operators": clean_extra} if clean_extra else {}),
+            },
             runner=_run,
             stop_event=stop_event,
             emit_event=emit_event,

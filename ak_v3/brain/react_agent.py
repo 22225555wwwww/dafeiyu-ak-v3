@@ -628,15 +628,14 @@ class DafeiyuReActAgent:
                 for code, entry in sorted(active_failures.items()):
                     if isinstance(entry, dict) and entry.get("tripped"):
                         cnt = int(entry.get("fail_count", 0) or 0)
-                        breaker_lines.append(f"- 关卡 {code} 当前练度已连续失败 {cnt} 次（已熔断禁止继续死磕抄作业）")
+                        breaker_lines.append(f"- 关卡 {code} 当前练度近期已连续失败 {cnt} 次（仅作策略参考，不拦截博士指令）")
         breaker_section = (
-            "\n【⚠️ 卡关熔断：先拉练度再推图】\n"
+            "\n【⚠️ 近期卡关提示（建议换路，不拦截指令）】\n"
             + "\n".join(breaker_lines)
-            + "\n请严格按以下顺序先补练度后再重新挑战：\n"
-            "1. 先用 `maa_daily(modules=['award'])` 与 `ui_act` 领取任务、见习、邮件红点奖励获取作战记录与龙门币；\n"
-            "2. 用 `maa_navigate(target='operators')` + `ui_act` 给主力干员喂作战记录升级（或调用 `maa_train_operator` 精英化/升技能），"
-            "完成后**必须调用 `maa_scan_box` 刷新 Box**（练度变化后熔断自动解除）；\n"
-            "3. 若作战记录/龙门币耗尽，先刷已解锁的 `LS`/`CE` 资源关或未通关的 `TR` 教学关。\n"
+            + "\n无人巡航时建议优先换路（如博士明确指定打该关则直接按指令执行）：\n"
+            "1. 优先尝试借好友助战破局（`push_stage(stage=..., support_mode='prefer')`）；\n"
+            "2. 领取任务/见习/邮件奖励并用 `raise_operator` 提升主力练度后刷新 Box；\n"
+            "3. 若作战记录/龙门币耗尽，先刷已 3★ 解锁的 `LS`/`CE` 资源关或未通关的 `TR` 教学关。\n"
             if breaker_lines
             else ""
         )

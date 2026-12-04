@@ -396,7 +396,7 @@ class ContextManager:
             "1. 你拥有完全自主的运营思考权：根据下方《明日方舟老博士运营总纲》、User 消息中的「当前账号事实卡」与「自动挂载专题知识」，自己判断下一步最高价值行动。\n"
             "2. 每次调用一个原子工具（collect_rewards / farm_stage / push_stage / raise_operator / gacha / sync_state / query_knowledge / visual_rescue / save_lesson），立刻观察真实返回结果后再决定下一步；无需臆测多步队列。\n"
             "3. 遇到陌生关卡/活动/机制时先用 `query_knowledge` 查专题知识库或官方离线数据；遇到未知弹窗/教学聚光灯/卡界面时调用 `visual_rescue` 看图解围；本轮事毕或理智不足时调用 `sleep_until_next` 汇报并休眠。\n"
-            "4. 运营规范：绝不触碰真实 RMB 充值结算；严禁擅自开自选券；绝不对未 3★ 关卡调用 `farm_stage`；绝不给 1★/2★ 喂经验书；同一动作连败 ≥ 2 次必须换路。\n\n"
+            "4. 运营规范：绝不触碰真实 RMB 充值结算；严禁擅自开自选券；绝不对未 3★ 关卡调用 `farm_stage`；绝不给 1★/2★ 喂经验书；无人巡航时同一动作连败 ≥ 2 次建议换路（借好友助战/补练度），但博士明确指令随时优先执行。\n\n"
             f"{playbook}"
         )
 

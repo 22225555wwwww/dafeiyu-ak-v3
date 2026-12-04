@@ -104,10 +104,10 @@ _REPLAY_HINT = "该关卡已三星通关，禁止重复刷取；请推进下一�
 _STAGE_FAILURE_BREAKER_THRESHOLD = 2
 _RESOURCE_STAGE_PREFIX_RE = re.compile(r"^(?:LS|CE|AP|SK|CA|PR)-", re.IGNORECASE)
 _LEVELING_BREAKER_HINT = (
-    "请立即切换补练度流程：① 先用 maa_daily(modules=['award']) 与 ui_act 领取任务、见习与邮件奖励获取作战记录和龙门币；"
-    "② 进干员页（maa_navigate(target='operators') + ui_act）给主力干员喂作战记录升级，或调用 maa_train_operator 精英化/升技能，"
-    "完成后必须调用 maa_scan_box 刷新 Box；③ 若经验书/龙门币不足，先刷已解锁的 LS/CE 资源本或未通教学关 TR。"
-    "重新扫描 Box 确认练度变化后熔断自动解除！"
+    "该关在当前练度下已多次未通过，建议优先切换策略（仅建议、不拦截指令）："
+    "① 借好友强力助战破局（push_stage 设 support_mode='prefer'）；"
+    "② 领取任务/邮件奖励并用 raise_operator 提升主力练度后刷新 Box；"
+    "③ 刷已 3★ 解锁的 LS/CE 资源本攒经验书与龙门币。"
 )
 
 
@@ -991,6 +991,21 @@ class MaaToolkit:
         self._stage_failures_path = base_dir / "stage_failures.json"
         self._daily_module_guard_path = base_dir / "daily_module_guard.json"
         self._daily_guard_lock = threading.Lock()
+        self._stop_checker: Callable[[], bool] | None = None
+
+    def set_stop_checker(self, checker: Callable[[], bool] | None) -> None:
+        """Register an external stop-signal callback (e.g. AutonomyRuntime stop event)."""
+        self._stop_checker = checker
+
+    def _is_stop_requested(self) -> bool:
+        if self.guard.is_halted():
+            return True
+        if callable(self._stop_checker):
+            try:
+                return bool(self._stop_checker())
+            except Exception:
+                return False
+        return False
 
     def _load_daily_module_guard(self) -> dict[str, Any]:
         today = _arknights_game_day()
@@ -3410,17 +3425,16 @@ class MaaToolkit:
         eff_add_trust = False
         filler_reason = ""
 
-        if not formation or eff_usage <= 0:
-            return {
-                "support_usage": eff_usage,
-                "support_unit_name": "",
-                "user_additional": cleaned_user_add,
-                "add_trust": False,
-                "will_use_support": False,
-                "auto_filler_reason": "",
-            }
+        def _base_family(op_name: str) -> str:
+            for sep in ("(", "（"):
+                if sep in op_name:
+                    return op_name.split(sep, 1)[0].strip()
+            return op_name.strip()
 
-        doc = self._load_copilot_doc(clean_target, allow_fetch=True)
+        lookup_op = getattr(self.gamedata, "lookup_operator", None)
+        has_gd_ops = bool(getattr(self.gamedata, "_operators", None))
+
+        doc = self._load_copilot_doc(clean_target, allow_fetch=bool(formation and (eff_usage > 0 or user_additional)))
         box_rows = self.memory.get_box()
         profile = _analyze_box_profile(box_rows)
         owned_map: dict[str, dict[str, int | None]] = profile["owned_map"]
@@ -3456,64 +3470,105 @@ class MaaToolkit:
                     if e_val is not None:
                         copilot_own_max_elite = max(copilot_own_max_elite, int(e_val))
 
-        if eff_usage == 2 and not eff_name:
-            if len(missing_fixed) == 1:
-                eff_name = missing_fixed[0]
-            else:
-                eff_usage = 1
-        if eff_usage != 2:
+        if not formation or eff_usage <= 0:
             eff_name = ""
-
-        if eff_usage in (2, 3):
-            will_use_support = True
-        elif eff_usage == 1:
-            will_use_support = bool(doc is None or len(missing_all) == 1)
-        else:
             will_use_support = False
+        else:
+            if eff_usage == 2 and not eff_name:
+                if len(missing_fixed) == 1:
+                    eff_name = missing_fixed[0]
+                else:
+                    eff_usage = 1
+            if eff_usage != 2:
+                eff_name = ""
 
-        if will_use_support and not cleaned_user_add:
-            need_min_own = bool(doc is not None and own_in_copilot == 0)
-            need_elite_anchor = bool(
-                doc is not None
-                and box_max_elite is not None
-                and box_max_elite > copilot_own_max_elite
-                and total_slots < 12
-            )
-            if need_min_own or need_elite_anchor:
-                def _base_family(op_name: str) -> str:
-                    for sep in ("(", "（"):
-                        if sep in op_name:
-                            return op_name.split(sep, 1)[0].strip()
-                    return op_name.strip()
+            if eff_usage in (2, 3):
+                will_use_support = True
+            elif eff_usage == 1:
+                will_use_support = bool(doc is None or len(missing_all) == 1)
+            else:
+                will_use_support = False
 
-                excluded: set[str] = set(required)
-                for _, opts in groups_raw:
-                    excluded.update(opts)
-                if eff_name:
-                    excluded.add(eff_name)
-                excluded_families = {_base_family(n) for n in excluded if n}
+        excluded: set[str] = set(required)
+        for _, opts in groups_raw:
+            excluded.update(opts)
+        if eff_name:
+            excluded.add(eff_name)
+        excluded_families = {_base_family(n) for n in excluded if n}
 
-                lookup_op = getattr(self.gamedata, "lookup_operator", None)
-                has_gd_ops = bool(getattr(self.gamedata, "_operators", None))
+        # Canonicalize & filter caller-supplied user_additional (e.g. extra_operators=["银灰"]).
+        normalized_user_add: list[dict[str, Any]] = []
+        seen_add_families: set[str] = set()
+        for row in cleaned_user_add:
+            raw_name = row["name"]
+            canon_name = raw_name
+            if callable(lookup_op):
+                try:
+                    gd_row = lookup_op(raw_name)
+                    if isinstance(gd_row, dict) and gd_row.get("name"):
+                        canon_name = str(gd_row["name"]).strip()
+                except Exception:
+                    pass
+            fam = _base_family(canon_name)
+            if not canon_name or canon_name in excluded or fam in excluded_families or fam in seen_add_families:
+                continue
+            if owned_names and canon_name not in owned_names:
+                continue
+            if total_slots + len(normalized_user_add) >= 12:
+                break
+            seen_add_families.add(fam)
+            normalized_user_add.append({"name": canon_name, "skill": row["skill"]})
+        cleaned_user_add = normalized_user_add
 
-                candidates: list[tuple[int, int, int, str]] = []
-                for op_name, info in owned_map.items():
-                    if op_name in excluded or _base_family(op_name) in excluded_families:
-                        continue
-                    if has_gd_ops and callable(lookup_op) and lookup_op(op_name) is None:
-                        continue
-                    has_paren = 1 if ("(" in op_name or "（" in op_name) else 0
-                    elite_val = int(info["elite"] or 0)
-                    level_val = int(info["level"] or 0)
-                    candidates.append((-elite_val, has_paren, -level_val, op_name))
-                candidates.sort()
-                if candidates:
-                    chosen_name = candidates[0][3]
-                    cleaned_user_add = [{"name": chosen_name, "skill": 0}]
-                    filler_reason = "solo_support_min_own" if need_min_own else "support_elite_cap_anchor"
-                elif need_min_own:
-                    eff_add_trust = True
-                    filler_reason = "solo_support_add_trust_fallback"
+        if not formation or not will_use_support:
+            return {
+                "support_usage": eff_usage,
+                "support_unit_name": "",
+                "user_additional": cleaned_user_add if formation else [],
+                "add_trust": False,
+                "will_use_support": False,
+                "auto_filler_reason": "",
+            }
+
+        # Compute effective own operators & max elite including caller-supplied user_additional.
+        eff_own_count = own_in_copilot + len(cleaned_user_add)
+        eff_own_max_elite = copilot_own_max_elite
+        for row in cleaned_user_add:
+            info = owned_map.get(row["name"])
+            if info is not None:
+                e_val = info.get("elite")
+                eff_own_max_elite = max(eff_own_max_elite, int(e_val or 0))
+            elif eff_own_max_elite < 0:
+                eff_own_max_elite = 0
+
+        need_min_own = bool(doc is not None and eff_own_count == 0)
+        need_elite_anchor = bool(
+            doc is not None
+            and box_max_elite is not None
+            and box_max_elite > eff_own_max_elite
+            and (total_slots + len(cleaned_user_add)) < 12
+        )
+        if need_min_own or need_elite_anchor:
+            all_excl_families = excluded_families | seen_add_families
+            all_excl_names = excluded | {r["name"] for r in cleaned_user_add}
+            candidates: list[tuple[int, int, int, str]] = []
+            for op_name, info in owned_map.items():
+                if op_name in all_excl_names or _base_family(op_name) in all_excl_families:
+                    continue
+                if has_gd_ops and callable(lookup_op) and lookup_op(op_name) is None:
+                    continue
+                has_paren = 1 if ("(" in op_name or "（" in op_name) else 0
+                elite_val = int(info["elite"] or 0)
+                level_val = int(info["level"] or 0)
+                candidates.append((-elite_val, has_paren, -level_val, op_name))
+            candidates.sort()
+            if candidates:
+                chosen_name = candidates[0][3]
+                cleaned_user_add.append({"name": chosen_name, "skill": 0})
+                filler_reason = "solo_support_min_own" if need_min_own else "support_elite_cap_anchor"
+            elif need_min_own:
+                eff_add_trust = True
+                filler_reason = "solo_support_add_trust_fallback"
 
         return {
             "support_usage": eff_usage,
@@ -3523,6 +3578,140 @@ class MaaToolkit:
             "will_use_support": will_use_support,
             "auto_filler_reason": filler_reason,
         }
+
+    def _wait_for_live_battle_settle(
+        self,
+        post_frame: np.ndarray | None,
+        post_hud: BattleHUDState,
+        watcher_stats: dict[str, Any],
+        *,
+        max_wait_s: float = 240.0,
+        poll_interval_s: float = 2.0,
+    ) -> tuple[np.ndarray | None, BattleHUDState | None, bool]:
+        """Wait for an active live battle to naturally finish after MAA finishes scripted actions.
+
+        Many solo-carry PRTS copilots (e.g. infinite-duration skills ending with ``SpeedUp`` and
+        no trailing ``SkillDaemon``) finish ``BattleProcessTask`` cleanly while the battle is still
+        in progress. Instead of falsely aborting mid-battle, poll until ``VICTORY`` or ``DEFEAT``
+        while skipping post-battle story cutscenes and respecting stop/guard signals.
+        """
+        if self._hud_parser is None:
+            return post_frame, post_hud, False
+
+        logger.info(
+            "MAA copilot finished scripted actions while battle is live (hp=%s, enemies_left=%s/%s); "
+            "waiting up to %.0fs for settlement",
+            post_hud.hp,
+            post_hud.enemies_left,
+            post_hud.enemies_total,
+            max_wait_s,
+        )
+        start_t = time.monotonic()
+        max_polls = max(1, int(max_wait_s / max(0.5, poll_interval_s)))
+        cur_frame = post_frame
+        cur_hud: BattleHUDState | None = post_hud
+        prev_sig = (post_hud.sub_state, post_hud.dp, post_hud.hp, post_hud.enemies_left, post_hud.paused)
+        noop_same_streak = 0
+        non_battle_streak = 0
+        modal_streak = 0
+        zero_hp_streak = 0
+
+        for _ in range(max_polls):
+            if (time.monotonic() - start_t) >= max_wait_s:
+                break
+            if self._is_stop_requested():
+                return cur_frame, cur_hud, True
+
+            sleep_t0 = time.monotonic()
+            slices = max(1, int(round(poll_interval_s / 0.5)))
+            slice_s = poll_interval_s / float(slices)
+            for _ in range(slices):
+                if self._is_stop_requested():
+                    return cur_frame, cur_hud, True
+                self._sleep(slice_s)
+            sleep_elapsed = time.monotonic() - sleep_t0
+
+            if self._is_stop_requested():
+                return cur_frame, cur_hud, True
+
+            fresh = self._screencap_fresh(allow_stale=False)
+            if fresh is None or not isinstance(fresh, np.ndarray) or fresh.size == 0:
+                non_battle_streak += 1
+                if non_battle_streak >= 6:
+                    break
+                continue
+            frame_720 = self._normalize_720(fresh)
+            if _is_nearly_black_frame(frame_720):
+                non_battle_streak = min(non_battle_streak + 1, 4)
+                continue
+
+            hud = self._hud_parser.parse_hud(frame_720)
+            cur_frame = fresh
+            cur_hud = hud
+
+            if hud.sub_state == BattleSubState.VICTORY:
+                watcher_stats["saw_victory"] = True
+                return cur_frame, cur_hud, False
+            if hud.sub_state == BattleSubState.DEFEAT:
+                watcher_stats["saw_defeat"] = True
+                return cur_frame, cur_hud, False
+
+            if hud.sub_state == BattleSubState.FREE_COMBAT:
+                non_battle_streak = 0
+                modal_streak = 0
+                if hud.hp == 0 and hud.enemies_total and hud.enemies_left:
+                    zero_hp_streak += 1
+                    if zero_hp_streak >= 2:
+                        watcher_stats["confirmed_zero_hp"] = True
+                else:
+                    zero_hp_streak = 0
+                if hud.enemies_total and hud.enemies_total > 0 and hud.enemies_left is not None:
+                    kills = max(0, int(hud.enemies_total) - int(hud.enemies_left))
+                    prev_k = watcher_stats.get("max_kills")
+                    watcher_stats["max_kills"] = kills if prev_k is None else max(int(prev_k), kills)
+                    watcher_stats["enemies_total"] = int(hud.enemies_total)
+                if hud.hp is not None:
+                    prev_hp = watcher_stats.get("min_hp")
+                    watcher_stats["min_hp"] = int(hud.hp) if prev_hp is None else min(int(prev_hp), int(hud.hp))
+
+                if hud.paused:
+                    return cur_frame, cur_hud, False
+
+                sig = (hud.sub_state, hud.dp, hud.hp, hud.enemies_left, hud.paused)
+                if sleep_elapsed < 0.05 and sig == prev_sig:
+                    noop_same_streak += 1
+                    if noop_same_streak >= 3:
+                        return cur_frame, cur_hud, False
+                else:
+                    noop_same_streak = 0
+                prev_sig = sig
+                continue
+
+            confirm_xy = self._detect_skip_confirm(frame_720)
+            if confirm_xy is not None:
+                self._watcher_tap(*confirm_xy)
+                watcher_stats["skips"] = int(watcher_stats.get("skips", 0)) + 1
+                modal_streak = 0
+                non_battle_streak = 0
+                continue
+            skip_xy = self._detect_skip_button(frame_720)
+            if skip_xy is not None:
+                self._watcher_tap(*skip_xy)
+                modal_streak = 0
+                non_battle_streak = 0
+                continue
+
+            if hud.sub_state == BattleSubState.MODAL_OBSTRUCTED:
+                modal_streak += 1
+                if modal_streak >= 4:
+                    return cur_frame, cur_hud, False
+                continue
+
+            non_battle_streak += 1
+            if non_battle_streak >= 6:
+                return cur_frame, cur_hud, False
+
+        return cur_frame, cur_hud, False
 
     def maa_copilot(
         self,
@@ -3583,40 +3772,6 @@ class MaaToolkit:
                 ErrorCode.STAGE_ALREADY_CLEARED, f"关卡 {stage_code} 已三星通关", t0,
                 data={"target": clean_target, **stage_meta}, hint=_REPLAY_HINT,
             )
-
-        if stage_code and not force_replay and not _is_resource_or_farm_stage(stage_code):
-            sf = self.get_stage_failure_status(stage_code)
-            if sf["tripped"]:
-                allow_support_breakthrough = False
-                if formation and support_usage > 0:
-                    failed_targets = {str(t) for t in (sf.get("failed_targets") or ()) if t}
-                    prior_prts_fails = sum(1 for t in failed_targets if t.startswith("prts://"))
-                    pid_check = copilot_id(clean_target)
-                    pid_failed = False
-                    if pid_check:
-                        fail_rec = self._load_failed_copilots().get(pid_check, {})
-                        pid_failed = (
-                            fail_rec.get("fingerprint") == sf.get("fingerprint")
-                            and int(fail_rec.get("fail_count", 0) or 0) > 0
-                        )
-                    if clean_target not in failed_targets and not pid_failed and prior_prts_fails < 2:
-                        allow_support_breakthrough = True
-                if not allow_support_breakthrough:
-                    return _err(
-                        ErrorCode.VERIFICATION_FAILED,
-                        f"关卡 {stage_code} 在当前干员练度下已连续失败 {sf['fail_count']} 次，已触发防死磕熔断，暂停继续重复抄作业！",
-                        t0,
-                        data={
-                            "target": clean_target,
-                            "stage_code": stage_code,
-                            "stage_breaker_tripped": True,
-                            "stage_fail_count": sf["fail_count"],
-                            "failed_targets": sf["failed_targets"],
-                            "box_fingerprint": sf["fingerprint"],
-                            **stage_meta,
-                        },
-                        hint=_LEVELING_BREAKER_HINT,
-                    )
 
         support_plan = self._plan_copilot_support_and_fillers(
             clean_target,
@@ -3813,6 +3968,47 @@ class MaaToolkit:
                     if (weak_modal or transitional_ui) and not watcher_stats.get("saw_defeat"):
                         continue
                 break
+            if (
+                err is None
+                and post_hud is not None
+                and post_hud.sub_state == BattleSubState.FREE_COMBAT
+                and not post_hud.paused
+                and not watcher_stats.get("deploy_stalled")
+                and not watcher_stats.get("saw_defeat")
+            ):
+                post_frame, post_hud, wait_cancelled = self._wait_for_live_battle_settle(
+                    post_frame,
+                    post_hud,
+                    watcher_stats,
+                )
+                max_k = watcher_stats.get("max_kills")
+                tot_k = watcher_stats.get("enemies_total")
+                battle_progress = {
+                    "max_kills": max_k,
+                    "enemies_total": tot_k,
+                    "kill_ratio": (
+                        round(float(max_k) / float(tot_k), 3)
+                        if (max_k is not None and tot_k)
+                        else None
+                    ),
+                    "min_hp": watcher_stats.get("min_hp"),
+                    "pause_recoveries": int(watcher_stats.get("pause_recoveries", 0)),
+                }
+                if wait_cancelled:
+                    return _err(
+                        ErrorCode.CANCELLED,
+                        "等待战斗结算期间收到停止信号",
+                        t0,
+                        data={
+                            "target": clean_target,
+                            "battle_outcome": "cancelled",
+                            "cleared_recorded": False,
+                            "auto_skipped_cutscenes": watcher_stats["skips"],
+                            "battle_progress": battle_progress,
+                            **final_meta,
+                        },
+                        image_b64=_encode_frame_jpeg_b64(post_frame),
+                    )
             post_img_b64 = _encode_frame_jpeg_b64(post_frame)
             if self._hud_parser is not None and post_hud is None and not watcher_stats.get("saw_defeat"):
                 if err is not None and not watcher_stats.get("deploy_stalled"):
@@ -4344,7 +4540,7 @@ class MaaToolkit:
             )
         sf = self.get_stage_failure_status(str(level["code"]))
         if sf["tripped"] and not tut_hint:
-            tut_hint = f"关卡 {level['code']} 当前练度已连续失败 {sf['fail_count']} 次触发防死磕熔断：{_LEVELING_BREAKER_HINT}"
+            tut_hint = f"关卡 {level['code']} 当前练度已连续失败 {sf['fail_count']} 次（仅参考提示，不拦截指令）：{_LEVELING_BREAKER_HINT}"
         resp_data: dict[str, Any] = {
             "stage_id": stage_id,
             "stage_code": str(level["code"]),
@@ -4750,23 +4946,6 @@ class MaaToolkit:
                 hint=_REPLAY_HINT,
             )
 
-        if not force_replay and not _is_resource_or_farm_stage(code):
-            sf = self.get_stage_failure_status(code)
-            if sf["tripped"]:
-                return _err(
-                    ErrorCode.VERIFICATION_FAILED,
-                    f"关卡 {code} 在当前干员练度下已连续失败 {sf['fail_count']} 次，已触发防死磕熔断，暂停继续自动开打！",
-                    t0,
-                    data={
-                        "stage_code": code,
-                        "stage_breaker_tripped": True,
-                        "stage_fail_count": sf["fail_count"],
-                        "failed_targets": sf["failed_targets"],
-                        "box_fingerprint": sf["fingerprint"],
-                    },
-                    hint=_LEVELING_BREAKER_HINT,
-                )
-
         if not isinstance(actions, list) or not actions:
             return _err(ErrorCode.BAD_ARGS, "actions 必须是非空动作字典列表", t0)
 
@@ -4988,23 +5167,6 @@ class MaaToolkit:
                 data={"stage_code": code},
                 hint=_REPLAY_HINT,
             )
-
-        if not force_replay and not _is_resource_or_farm_stage(code):
-            sf = self.get_stage_failure_status(code)
-            if sf["tripped"]:
-                return _err(
-                    ErrorCode.VERIFICATION_FAILED,
-                    f"关卡 {code} 在当前干员练度下已连续失败 {sf['fail_count']} 次，已触发防死磕熔断，暂停继续自动开打！",
-                    t0,
-                    data={
-                        "stage_code": code,
-                        "stage_breaker_tripped": True,
-                        "stage_fail_count": sf["fail_count"],
-                        "failed_targets": sf["failed_targets"],
-                        "box_fingerprint": sf["fingerprint"],
-                    },
-                    hint=_LEVELING_BREAKER_HINT,
-                )
 
         attempts_budget = max(1, min(3, int(max_attempts)))
         planner = TacticalAutoPlanner(self.gamedata)
@@ -5236,8 +5398,7 @@ class MaaToolkit:
                     image_b64=res.image_b64,
                 )
 
-            breaker_tripped = bool((res.data or {}).get("stage_breaker_tripped"))
-            if res.code in (ErrorCode.GUARD_HALTED, ErrorCode.SAFETY_BLOCKED) or breaker_tripped or outcome != "defeat":
+            if res.code in (ErrorCode.GUARD_HALTED, ErrorCode.SAFETY_BLOCKED) or outcome != "defeat":
                 err_hint = (
                     "MAA 编队阶段发生瞬时界面识别异常（不代表干员不在 Box，严禁降级到编队页用裸坐标盲点开始行动或干员卡片！）。请先确认退回关卡详情页后直接重试 maa_auto_battle；仅在确实缺失干员时再回干员页重扫 Box。"
                     if "BattleFormationTask" in str(res.error or "")

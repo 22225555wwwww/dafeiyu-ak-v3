@@ -1408,25 +1408,26 @@ def test_support_chain_4_tripped_stage_allows_bounded_untried_support_breakthrou
         sleep_fn=lambda _: None,
     )
 
-    # Simulate S2-3 already failed twice with local 0-support auto_battle plans (tripping breaker!).
+    # Simulate S2-3 already failed twice with local 0-support auto_battle plans (advisory tripped=True).
     tk._record_stage_failure("S2-3", "/tmp/S2-3_variant_a.json", "作战失败/理智返还")
     tk._record_stage_failure("S2-3", "/tmp/S2-3_variant_c.json", "作战失败/理智返还")
     assert tk.get_stage_failure_status("S2-3")["tripped"] is True
 
-    # 0-support copilot MUST stay blocked.
+    # Stage failures are soft advisory hints ONLY — neither 0-support nor support-carry copilots are hard-refused!
     r_no_sup = tk.maa_copilot("prts://50613", formation=True, support_usage=0, auto_navigate=False)
-    assert r_no_sup.ok is False and r_no_sup.data.get("stage_breaker_tripped") is True
+    assert r_no_sup.ok is True
 
-    # Untried support-carry copilot MUST be allowed through to attempt breakthrough!
+    tk._record_stage_failure("S2-3", "/tmp/S2-3_variant_a.json", "作战失败/理智返还")
+    tk._record_stage_failure("S2-3", "/tmp/S2-3_variant_c.json", "作战失败/理智返还")
     r_sup = tk.maa_copilot("prts://50613", formation=True, support_usage=2, auto_navigate=False)
     assert r_sup.ok is True
 
-    # If the support copilot itself is recorded as failed, a 2nd run on the same tripped stage MUST be blocked!
+    # Even if the same support copilot previously failed, re-running is still allowed (never hard-refused).
     tk._record_stage_failure("S2-3", "/tmp/S2-3_variant_a.json", "作战失败/理智返还")
     tk._record_stage_failure("S2-3", "/tmp/S2-3_variant_c.json", "作战失败/理智返还")
     tk._record_copilot_failure("50613", "BattleProcessTask")
     r_sup_repeat = tk.maa_copilot("prts://50613", formation=True, support_usage=2, auto_navigate=False)
-    assert r_sup_repeat.ok is False and r_sup_repeat.data.get("stage_breaker_tripped") is True
+    assert r_sup_repeat.ok is True
 
 
 def test_support_chain_5_orchestrator_auto_support_multi_candidate_and_breaker_scope(tmp_path: Path) -> None:
@@ -1559,4 +1560,145 @@ def test_safety_guard_disabled_by_default_and_mall_cleanup_returns_home(tmp_path
     res_daily = toolkit.maa_daily(["award", "mall"])
     assert res_daily.ok is True
     ui_nav.navigate.assert_called_once_with("home")
+
+
+def test_copilot_waits_for_live_battle_settle_and_never_falls_through_mid_battle(tmp_path: Path) -> None:
+    from ak_v3.contracts import BattleHUDState, BattleSubState
+    from ak_v3.brain.tools import ToolRegistry
+
+    gd = GameDataIndex(DATA_DIR)
+    mem = CoalaMemory(tmp_path / "mem", gamedata=gd)
+    mem.save_box(
+        [
+            {"name": "阿米娅", "rarity": 5, "elite": 0, "level": 39, "own": True},
+            {"name": "银灰", "rarity": 6, "elite": 0, "level": 38, "own": True},
+        ]
+    )
+    guard = SafetyGuard(tmp_path / "guard.json")
+    cache_dir = tmp_path / "prts_cache"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "50613.json").write_text(
+        json.dumps(
+            {
+                "stage_name": "sub_02-03",
+                "opers": [{"name": "娜仁图亚", "skill": 1}],
+                "actions": [
+                    {"type": "Deploy", "name": "娜仁图亚", "location": [6, 2], "direction": "Right"},
+                    {"type": "SpeedUp"},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 1) Copilot without trailing SkillDaemon finishes while battle is live (FREE_COMBAT, paused=False):
+    #    _wait_for_live_battle_settle MUST poll through combat -> VICTORY and record 3★ clear!
+    ctrl = MagicMock()
+    ctrl.external_maa_busy = False
+    ctrl.screencap_bgr.return_value = np.full((720, 1280, 3), 90, dtype=np.uint8)
+    runner = MagicMock()
+    runner.prts_cache_dir = cache_dir
+    runner.run_cli.return_value = (0, "AllTasksCompleted", "")
+    hud_parser = MagicMock()
+    hud_parser.parse_hud.side_effect = [
+        BattleHUDState(dp=25, hp=5, enemies_left=65, enemies_total=72, paused=False, sub_state=BattleSubState.FREE_COMBAT),
+        BattleHUDState(dp=55, hp=5, enemies_left=30, enemies_total=72, paused=False, sub_state=BattleSubState.FREE_COMBAT),
+        BattleHUDState(dp=90, hp=5, enemies_left=5, enemies_total=72, paused=False, sub_state=BattleSubState.FREE_COMBAT),
+        BattleHUDState(sub_state=BattleSubState.VICTORY),
+    ]
+    hud_parser.detect_settlement_stars.return_value = 3
+    tk = MaaToolkit(
+        ctrl=ctrl,
+        runner=runner,
+        memory=mem,
+        guard=guard,
+        gamedata=gd,
+        device_lock=DeviceLock(tmp_path / "dev.lock"),
+        maa_config_dir=tmp_path / "maa_cfg",
+        prts_cache_dir=cache_dir,
+        hud_parser=hud_parser,
+        sleep_fn=lambda _: None,
+    )
+    res_win = tk.maa_copilot(
+        "prts://50613",
+        formation=True,
+        support_usage=2,
+        support_unit_name="娜仁图亚",
+        user_additional=[{"name": "银灰", "skill": 0}],
+        auto_navigate=False,
+    )
+    assert res_win.ok is True
+    assert res_win.data["stars"] == 3
+    assert res_win.data["used_support"] is True
+    assert res_win.data["user_additional"] == [{"name": "银灰", "skill": 0}]
+    assert res_win.data["battle_progress"]["max_kills"] == 67
+    assert "--user-additional" in runner.run_cli.call_args.args[0]
+    assert "银灰" in runner.run_cli.call_args.args[0][runner.run_cli.call_args.args[0].index("--user-additional") + 1]
+
+    # 2) Orchestrator MUST NOT fall through to maa_auto_battle on in_battle_running or support_mode="prefer",
+    #    and ToolRegistry MUST pass extra_operators=["银灰"] all the way into maa_copilot(user_additional=...).
+    maa_mock = MagicMock()
+    maa_mock.get_stage_failure_status.return_value = {"fail_count": 2, "tripped": True}
+    maa_mock.find_support_carry_copilots.return_value = [
+        {"uri": "prts://50613", "title": "娜仁图亚单人", "missing_opers": ["娜仁图亚"]},
+    ]
+    captured_copilot_kwargs: list[dict[str, Any]] = []
+
+    def _fake_copilot(
+        target: str,
+        formation: bool = True,
+        support_usage: int = 0,
+        auto_navigate: bool = True,
+        *,
+        support_unit_name: str = "",
+        user_additional: list[dict[str, Any]] | None = None,
+    ) -> ToolResult:
+        captured_copilot_kwargs.append(
+            {"target": target, "support_unit_name": support_unit_name, "user_additional": user_additional}
+        )
+        return ToolResult(
+            ok=False,
+            code=ErrorCode.VERIFICATION_FAILED,
+            error="战斗尚未结束",
+            data={"battle_outcome": "in_battle_running"},
+        )
+
+    maa_mock.maa_copilot = _fake_copilot
+    state = RuntimeState()
+    orch = FixedActionExecutor(
+        maa_toolkit=maa_mock,
+        fast_skills=None,
+        ui_toolkit=MagicMock(),
+        system1_reflex=None,
+        memory=mem,
+        guard=guard,
+        gamedata=gd,
+        state_getter=lambda: state,
+        state_saver=lambda s: None,
+        lock=threading.RLock(),
+    )
+    reg = ToolRegistry(
+        ui_toolkit=MagicMock(),
+        battle_engine=MagicMock(),
+        maa_toolkit=maa_mock,
+        gamedata=gd,
+        memory=mem,
+        guard=guard,
+        skills_dir=tmp_path / "skills",
+        mission_enqueuer=orch,
+    )
+    r_push = reg.dispatch("push_stage", {"stage": "S2-3", "support_mode": "prefer", "extra_operators": ["银灰"]})
+    assert r_push.ok is False
+    assert r_push.data.get("battle_outcome") == "in_battle_running"
+    assert maa_mock.maa_auto_battle.call_count == 0
+    assert captured_copilot_kwargs and captured_copilot_kwargs[0]["user_additional"] == [{"name": "银灰", "skill": 0}]
+
+    # 3) Repeating push_stage 3+ times NEVER hard-refuses with consecutive_failure_limit; surfaces soft advisory instead.
+    r_push2 = reg.dispatch("push_stage", {"stage": "S2-3", "support_mode": "prefer", "extra_operators": ["银灰"]})
+    r_push3 = reg.dispatch("push_stage", {"stage": "S2-3", "support_mode": "prefer", "extra_operators": ["银灰"]})
+    assert len(captured_copilot_kwargs) == 3
+    assert r_push3.data.get("consecutive_failure_advisory") is True
+    assert r_push3.data.get("consecutive_fail_count") == 3
+    assert not r_push3.data.get("consecutive_failure_limit")
 
